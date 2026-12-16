@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstDate, istDateKey } from "@/lib/ist-date-time";
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState, useMemo } from "react";
 import {
@@ -460,7 +462,7 @@ function AssemblyRequestsPage() {
                         <span className="flex items-center gap-1">
                           <Clock className="size-3.5" /> Required by:{" "}
                           <strong className="text-foreground">
-                            {new Date(req.requiredDate || req.required_date).toLocaleDateString()}
+                            {formatIstDate(req.requiredDate || req.required_date)}
                           </strong>
                         </span>
                         {req.assignedWarehouseName || req.assigned_warehouse_name ? (
@@ -515,14 +517,14 @@ function AssemblyRequestsPage() {
                               )}
                               {matCreated && (
                                 <span className="inline-flex items-center px-1.5 py-0.2 text-[9px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 rounded">
-                                  ✓ CODE: {it.materialCode || it.material_code}
+                                  ✓ CODE: {displayMaterialCode(it.materialCode || it.material_code)}
                                 </span>
                               )}
                               <span>
-                                {it.materialName ||
+                                {displayMaterialCode(it.materialName ||
                                   it.material_name ||
                                   it.materialCode ||
-                                  it.material_code}
+                                  it.material_code)}
                                 :{" "}
                                 <strong>
                                   {reqQty} {it.uom}
@@ -578,7 +580,7 @@ function AssemblyRequestsPage() {
                         Created
                       </p>
                       <p className="text-xs font-bold tabular-nums">
-                        {new Date(req.createdAt || req.created_at).toLocaleDateString()}
+                        {formatIstDate(req.createdAt || req.created_at)}
                       </p>
                       {req.status === "PICKED_UP" && (
                         <Button
@@ -648,7 +650,7 @@ function AssemblyRequestsPage() {
                 <Label className="text-xs font-bold text-muted-foreground">Required Date</Label>
                 <Input
                   type="date"
-                  min={new Date().toISOString().split("T")[0]}
+                  min={istDateKey()}
                   value={formData.required_date}
                   onChange={(e) => setFormData({ ...formData, required_date: e.target.value })}
                   className="h-9 rounded-xl text-xs"
@@ -812,9 +814,9 @@ function AssemblyRequestsPage() {
                               {masterMaterials.map((m) => (
                                 <SelectItem key={m.id || m.code} value={m.id || m.code}>
                                   <span className="font-mono font-bold text-primary">
-                                    {m.material_code || m.code}
+                                    {displayMaterialCode(m.material_code || m.code)}
                                   </span>{" "}
-                                  — {m.material_name || m.name} · Avail: {m.available_quantity ?? 0} {m.uom}
+                                  — {displayMaterialCode(m.material_name || m.name)} · Avail: {m.available_quantity ?? 0} {m.uom}
                                 </SelectItem>
                               ))}
                             </SelectContent>
@@ -956,9 +958,7 @@ function AssemblyRequestsPage() {
                 <div>
                   <span className="text-muted-foreground">Required Date:</span>{" "}
                   <strong className="text-foreground">
-                    {new Date(
-                      selectedRequest.requiredDate || selectedRequest.required_date,
-                    ).toLocaleDateString()}
+                    {formatIstDate(selectedRequest.requiredDate || selectedRequest.required_date)}
                   </strong>
                 </div>
                 <div>
@@ -1003,10 +1003,10 @@ function AssemblyRequestsPage() {
                         <div className="space-y-1">
                           <div className="flex items-center gap-1.5">
                             <p className="font-semibold text-foreground">
-                              {it.materialName ||
+                              {displayMaterialCode(it.materialName ||
                                 it.material_name ||
                                 it.materialCode ||
-                                it.material_code}
+                                it.material_code)}
                             </p>
                             {isCustomLine && (
                               <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[9px] font-bold px-1.5 py-0">
@@ -1015,12 +1015,12 @@ function AssemblyRequestsPage() {
                             )}
                             {matCreated && (
                               <Badge className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[9px] font-bold px-1.5 py-0">
-                                ✓ Created ({it.materialCode || it.material_code})
+                                ✓ Created ({displayMaterialCode(it.materialCode || it.material_code)})
                               </Badge>
                             )}
                           </div>
                           <p className="font-mono text-[10px] text-muted-foreground">
-                            {it.materialCode || it.material_code}
+                            {displayMaterialCode(it.materialCode || it.material_code)}
                             {it.variantCode || it.variant_code
                               ? ` · ${it.variantCode || it.variant_code}`
                               : ""}

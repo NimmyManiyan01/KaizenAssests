@@ -17,14 +17,21 @@ from app.config.settings import get_settings
 from app.database.base import Base
 
 # Import every module's models so Base.metadata is fully populated.
+from app.common.persistence import models as common_models  # noqa: F401
+from app.common.persistence import material_packages  # noqa: F401
 from app.events import outbox_model  # noqa: F401
 from app.modules.receiving.infrastructure.persistence import models as receiving_models  # noqa: F401
 from app.modules.returns.infrastructure.persistence import models as returns_models  # noqa: F401
 from app.modules.notification.infrastructure.persistence import models as notification_models  # noqa: F401
 from app.modules.gate.infrastructure.persistence import models as gate_models  # noqa: F401
+from app.modules.hse import models as hse_models  # noqa: F401
 from app.modules.dock.infrastructure.persistence import models as dock_models  # noqa: F401
 from app.modules.assembly.infrastructure.persistence import models as assembly_models  # noqa: F401
 from app.modules.warehouse.infrastructure.persistence import models as warehouse_models  # noqa: F401
+from app.modules.storage.infrastructure.persistence import models as storage_models  # noqa: F401
+from app.modules.quarantine.infrastructure.persistence import models as quarantine_models  # noqa: F401
+from app.modules.dispatch.infrastructure.persistence import models as dispatch_models  # noqa: F401
+from app.modules.admin.infrastructure.persistence import models as admin_models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

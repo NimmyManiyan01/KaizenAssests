@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstDateTime } from "@/lib/ist-date-time";
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -143,7 +145,7 @@ export function AssemblyRequisitionsPanel({ onUpdated, refreshKey = 0, showRefre
                       {request.product_name || "Finished good"} × {productionQuantity}{" "}
                       {request.uom || "PCS"}
                       {" → "}
-                      {firstItem.material_name || firstItem.material_code} × {bomQuantityPerUnit}{" "}
+                      {displayMaterialCode(firstItem.material_name || firstItem.material_code)} × {bomQuantityPerUnit}{" "}
                       {firstItem.uom || ""}/{request.uom || "PCS"}
                       {" → Required "}
                       {firstItem.requested_quantity ?? firstItem.quantity ?? 0}{" "}
@@ -161,7 +163,7 @@ export function AssemblyRequisitionsPanel({ onUpdated, refreshKey = 0, showRefre
                       Issued under {request.issue_transaction.issue_number} by{" "}
                       {request.issue_transaction.issued_by || "Warehouse"}
                       {request.issue_transaction.issued_at
-                        ? ` on ${new Date(request.issue_transaction.issued_at).toLocaleString()}`
+                        ? ` on ${formatIstDateTime(request.issue_transaction.issued_at)}`
                         : ""}
                       .
                     </p>
@@ -208,8 +210,8 @@ export function AssemblyRequisitionsPanel({ onUpdated, refreshKey = 0, showRefre
                             className="border-b border-slate-100 text-slate-700 transition-colors hover:bg-blue-50/50 last:border-0 dark:border-slate-800 dark:text-slate-200 dark:hover:bg-blue-950/20"
                           >
                             <td className="px-3 py-2.5 font-medium">
-                              <span className="block font-semibold text-primary">{item.material_code}</span>
-                              <span className="mt-0.5 block text-sm">{item.material_name}</span>
+                              <span className="block font-semibold text-primary">{displayMaterialCode(item.material_code)}</span>
+                              <span className="mt-0.5 block text-sm">{displayMaterialCode(item.material_name)}</span>
                             </td>
                             <td className="px-3 py-2.5 tabular-nums">{item.requested_quantity}</td>
                             <td className="px-3 py-2.5">

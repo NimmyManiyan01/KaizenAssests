@@ -5,27 +5,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import secrets
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
 
 
 ALGORITHM = "pbkdf2_sha256"
-DEFAULT_ITERATIONS = 600_000
-SALT_BYTES = 16
+_hasher = PasswordHasher()
 
 
-def hash_password(password: str, *, iterations: int = DEFAULT_ITERATIONS) -> str:
+def hash_password(password: str) -> str:
     if not password:
         raise ValueError("Password must not be empty")
-    salt = secrets.token_bytes(SALT_BYTES)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
-    return "$".join(
-        (
-            ALGORITHM,
-            str(iterations),
-            base64.urlsafe_b64encode(salt).decode("ascii").rstrip("="),
-            base64.urlsafe_b64encode(digest).decode("ascii").rstrip("="),
-        )
-    )
+    return _hasher.hash(password)
 
 
 def _decode(value: str) -> bytes:
@@ -33,6 +24,15 @@ def _decode(value: str) -> bytes:
 
 
 def verify_password(password: str, encoded: str) -> bool:
+    if encoded.startswith("$argon2id$"):
+        try:
+            return _hasher.verify(encoded, password)
+        except (VerificationError, InvalidHashError):
+            return False
+    return _verify_pbkdf2(password, encoded)
+
+
+def _verify_pbkdf2(password: str, encoded: str) -> bool:
     try:
         algorithm, iteration_text, salt_text, digest_text = encoded.split("$", 3)
         if algorithm != ALGORITHM:
@@ -53,9 +53,13 @@ def is_legacy_sha256(encoded: str) -> bool:
 
 
 def verify_with_legacy(password: str, encoded: str) -> tuple[bool, bool]:
-    """Return (valid, needs_rehash), accepting legacy SHA-256 only for migration."""
+    """Return (valid, needs_rehash) for current and legacy password hashes."""
+    if encoded.startswith("$argon2id$"):
+        valid = verify_password(password, encoded)
+        return valid, valid and _hasher.check_needs_rehash(encoded)
     if encoded.startswith(f"{ALGORITHM}$"):
-        return verify_password(password, encoded), False
+        valid = _verify_pbkdf2(password, encoded)
+        return valid, valid
     if is_legacy_sha256(encoded):
         legacy = hashlib.sha256(password.encode("utf-8")).hexdigest()
         valid = hmac.compare_digest(legacy, encoded.lower())

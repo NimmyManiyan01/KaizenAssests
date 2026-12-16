@@ -1,8 +1,11 @@
+import { displayAssemblyMaterial, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { SiteOperationFilters } from "@/components/wms/site-operation-filters";
+import { useSiteOperationFilters } from "@/lib/site-operation-filters";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { AppShell } from "@/components/wms/app-shell";
-import { getUserInfo, requireRole } from "@/lib/auth-utils";
+import { requireRole } from "@/lib/auth-utils";
 import { api, type AssemblyQcChecklist, type AssemblyQualityInspectionItem } from "@/lib/api-client";
 import { DamagePhoto } from "@/components/wms/damage-photo";
 import { Textarea } from "@/components/ui/textarea";
@@ -103,6 +106,9 @@ function readQcPhoto(file: File): Promise<string> {
 }
 
 function AssemblyQualityPage() {
+  const siteFilters = useSiteOperationFilters();
+  const { matches: matchesSiteScope } = siteFilters;
+  const readOnly = siteFilters.role === "SITE_MANAGER";
   const navigate = useNavigate();
   const [inspections, setInspections] = useState<AssemblyQualityInspectionItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -189,7 +195,6 @@ function AssemblyQualityPage() {
       const res = await api.performAssemblyQualityInspection({
         order_id: inspectItem.order_id,
         authorized_person_confirmed: true,
-        inspector_name: getUserInfo()?.full_name || getUserInfo()?.username || "Authorized QC User",
         passed_quantity: passedQty,
         failed_quantity: failedUnits.length,
         rework_quantity: 0,
@@ -218,14 +223,15 @@ function AssemblyQualityPage() {
     const q = search.toLowerCase().trim();
     return inspections.filter(
       (i) =>
+        matchesSiteScope(i) &&
         (statusFilter === "ALL" ||
           qualityGroup(i) === (statusFilter === "PENDING" ? "PENDING_INSPECTION" : statusFilter)) &&
         (!q ||
-          [i.order_number, i.product_name, i.product_code].some((value) =>
-            value?.toLowerCase().includes(q),
+          [i.order_number, i.product_name, i.product_code, ...(i.source_package_codes ?? [])].some((value) =>
+            matchesMaterialDisplay(value, q),
           )),
     );
-  }, [inspections, search, statusFilter]);
+  }, [inspections, search, statusFilter, matchesSiteScope]);
   const [listPage, setListPage] = useState(1);
   const listPageCount = Math.max(1, Math.ceil(filteredInspections.length / 10));
   const currentListPage = Math.min(listPage, listPageCount);
@@ -271,6 +277,7 @@ function AssemblyQualityPage() {
       }
     >
       <div className="space-y-6">
+        <SiteOperationFilters filters={siteFilters} />
         {/* Main Work Center Table Card */}
         <div className="rounded-2xl border border-border/70 bg-card p-5 shadow-soft space-y-4">
           {/* Header & Controls */}
@@ -429,7 +436,7 @@ function AssemblyQualityPage() {
                           {item.product_name}
                         </div>
                         <div className="text-[11px] text-muted-foreground font-mono mt-0.5">
-                          {item.product_code}
+                          {displayAssemblyMaterial(item.product_code, item.source_package_codes)}
                         </div>
                       </td>
 
@@ -472,7 +479,7 @@ function AssemblyQualityPage() {
                       <td className="py-3.5 px-3 whitespace-nowrap">
                         <div className="flex flex-wrap items-center justify-center gap-2">
                           {getQcStatusBadge(qualityGroup(item))}
-                          {qualityGroup(item) === "PENDING_INSPECTION" && (
+                          {!readOnly && qualityGroup(item) === "PENDING_INSPECTION" && (
                             <Button
                               type="button"
                               size="sm"

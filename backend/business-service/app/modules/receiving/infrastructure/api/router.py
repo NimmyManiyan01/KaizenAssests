@@ -5,12 +5,16 @@ import re
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from pathlib import PurePath
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from sqlalchemy import select, text
+from fastapi.responses import Response
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.orm import selectinload
 
 from app.common.email_utils import render_premium_email, send_email
+from app.common.business_time import IST
 from app.config.settings import get_settings
 from app.database.session import UnitOfWork, get_uow
 from app.modules.receiving.application.commands import (
@@ -26,8 +30,6 @@ from app.modules.receiving.application.use_cases import (
     GetGrnContextUseCase,
 )
 from app.modules.receiving.infrastructure.api.schemas import (
-    BatchQuantityRequest,
-    BatchWithQrResponse,
     CompleteGrnRequest,
     CompleteGrnResponse,
     ConfirmGrnRequest,
@@ -66,11 +68,13 @@ from app.modules.receiving.infrastructure.persistence.models import (
     GrnBatchQrModel,
     GrnDamageLotModel,
     GrnDamageQrModel,
+    GrnDocumentModel,
     GrnLineModel,
     GrnModel,
 )
 from app.modules.gate.infrastructure.persistence.models import SupplierDamageClaimModel
 from app.common.persistence.models import (
+    AsnLineModel,
     AsnModel,
     MaterialModel,
     MaterialVariantModel,
@@ -81,16 +85,61 @@ from app.common.persistence.models import (
 from app.modules.storage.infrastructure.persistence.models import HandlingUnitModel
 from sqlalchemy import cast, or_, select, String
 from sqlalchemy.orm import selectinload
-from app.security.dependencies import CurrentUser, get_current_user, require_permission
+from app.security.dependencies import CurrentUser, get_current_user, get_verified_document_user, require_permission
+from app.modules.gate.infrastructure.api.damage_claims import supplier_id_for_user
+from app.modules.warehouse.infrastructure.persistence.models import WarehouseModel
+from app.services.grn_documents import read_grn_document, save_grn_document
+from app.common.material_identity import find_registered_material_qr
+from app.common.persistence.material_packages import identities
+from app.common.persistence.material_packages import packages as material_packages
 
 router = APIRouter(
     prefix="/api/receiving/grn",
     tags=["receiving"],
 )
 
-UPLOAD_DIR = os.path.join(os.getcwd(), "media_uploads", "grn_documents")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+@router.get("/package-child-identities")
+async def get_package_child_identities(
+    grn_id: uuid.UUID,
+    item_codes: list[str] = Query(default=[]),
+    uow: UnitOfWork = Depends(get_uow),
+    _user=Depends(require_permission("receiving:read")),
+):
+    """Return registered Material Master child QR identities for GRN inspection."""
+    db = uow.session
+    grn = await db.get(GrnModel, grn_id)
+    if grn is None:
+        raise HTTPException(status_code=404, detail="GRN not found")
+    result = []
+    for code in dict.fromkeys(value.strip() for value in item_codes if value.strip()):
+        line = await db.scalar(select(GrnLineModel).where(
+            GrnLineModel.grn_id == grn.id,
+            func.upper(GrnLineModel.item_code) == code.upper(),
+        ))
+        package_id = line.material_package_id if line else None
+        if package_id is None and grn.asn_id:
+            package_id = await db.scalar(select(AsnLineModel.material_id).where(
+                AsnLineModel.asn_id == grn.asn_id,
+                func.upper(AsnLineModel.item_code) == code.upper(),
+                AsnLineModel.material_id.is_not(None),
+            ))
+        if package_id is None:
+            package_id = await db.scalar(select(material_packages.c.material_id).join(
+                MaterialModel, MaterialModel.id == material_packages.c.material_id,
+            ).where(func.upper(MaterialModel.material_code) == code.upper()))
+        children = []
+        if package_id:
+            rows = (await db.execute(select(
+                identities.c.payload, identities.c.name, identities.c.quantity, identities.c.uom,
+            ).where(identities.c.material_id == package_id, identities.c.kind == "CHILD")
+             .order_by(identities.c.position))).all()
+            children = [{"payload": row.payload, "name": row.name,
+                         "quantity": row.quantity, "uom": row.uom} for row in rows]
+        result.append({"code": code, "children": children})
+    return result
+
+UPLOAD_DIR = os.path.join(os.getcwd(), "media_uploads", "grn_documents")
 
 # ============================================================================
 # LIST GRNS
@@ -100,12 +149,12 @@ def get_grn_wizard_progress(grn) -> tuple[int, int]:
     if not grn:
         return 1, 0
     st = getattr(grn, "status", "")
-    if st in ("COMPLETED", "POSTED"):
-        return 6, 6
+    if st in ("COMPLETED", "POSTED", "GRN_POSTED", "RECEIVING_COMPLETE"):
+        return 4, 4
     if st == "PARTIALLY_COMPLETED":
-        return 6, 5
+        return 4, 3
     if getattr(grn, "batches", None) and len(grn.batches) > 0:
-        return 5, 4
+        return 4, 3
     if getattr(grn, "lines", None) and len(grn.lines) > 0:
         return 3, 2
     return 1, 0
@@ -557,6 +606,7 @@ async def update_quality_inspection(
             grn_id=uuid.UUID(grn_id),
             quality_data=[line.model_dump() for line in request.lines],
         )
+        await repo.create_or_get_damage_lots_for_grn(grn.id, _user.username)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -583,79 +633,18 @@ async def update_quality_inspection(
 
 
 # ============================================================================
-# PAGE 5 & 6 - BATCH CREATION & BATCH QR
-# ============================================================================
-
-@router.post("/lines/{grn_line_id}/batches", response_model=list[BatchWithQrResponse])
-async def create_batches_for_line(
-    grn_line_id: str,
-    batches: list[BatchQuantityRequest],
-    uow: UnitOfWork = Depends(get_uow),
-    user: CurrentUser = Depends(get_current_user),
-    _perm=Depends(require_permission("receiving:write")),
-) -> list[BatchWithQrResponse]:
-    repo = SqlAlchemyGrnRepository(uow.session)
-    try:
-        created_batches = await repo.create_batches_for_line(
-            grn_line_id=uuid.UUID(grn_line_id),
-            batch_quantities=[b.batch_quantity for b in batches],
-            created_by=user.username or "System User",
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    # Fetch line and QR safely without triggering un-awaited relationship lazy loading
-    res_line = await uow.session.execute(
-        select(GrnLineModel).where(GrnLineModel.id == uuid.UUID(grn_line_id))
-    )
-    line_obj = res_line.scalar_one_or_none()
-
-    qr_by_batch: dict = {}
-    if line_obj:
-        qr_result = await uow.session.execute(
-            select(GrnBatchQrModel).where(GrnBatchQrModel.batch_id.in_([b.id for b in created_batches]))
-        )
-        qr_by_batch = {qr.batch_id: qr for qr in qr_result.scalars().all()}
-
-    result = []
-    for b in created_batches:
-        batch_qr = qr_by_batch.get(b.id)
-        result.append(
-            BatchWithQrResponse(
-                batch=GrnBatchResponse(
-                    batch_id=str(b.id),
-                    grn_line_id=str(b.grn_line_id),
-                    batch_number=b.batch_number,
-                    batch_quantity=b.batch_quantity,
-                    created_by=b.created_by,
-                    created_at=b.created_at,
-                ),
-                qr=(GrnBatchQrResponse(
-                    qr_id=str(batch_qr.id), item_code=batch_qr.item_code,
-                    batch_id=str(b.id), qr_code=batch_qr.qr_code,
-                    qr_payload=batch_qr.qr_payload, generated_at=batch_qr.generated_at,
-                ) if batch_qr else None),
-            )
-        )
-    return result
-
-
 # ============================================================================
 # PAGE 6B - DAMAGED GOODS QR GENERATION
 # ============================================================================
 
-@router.post("/{grn_id}/damage-qrs", response_model=list[GrnDamageLotResponse])
-async def generate_damage_qrs_for_grn(
+@router.post("/{grn_id}/damage-qrs", response_model=list[GrnDamageLotResponse], include_in_schema=False)
+async def save_damage_lots_for_grn(
     grn_id: str,
     uow: UnitOfWork = Depends(get_uow),
     user: CurrentUser = Depends(get_current_user),
     _perm=Depends(require_permission("receiving:write")),
 ) -> list[GrnDamageLotResponse]:
-    """
-    Generate or fetch Damaged Goods Lots & QRs for lines with damaged/rejected quantities.
-    Rule: Do not generate if damaged/rejected quantity is 0.
-    One Damage Lot = One Damage QR. Reuse existing if already created.
-    """
+    """Compatibility endpoint for recording lots and returning historical labels."""
     repo = SqlAlchemyGrnRepository(uow.session)
     damage_lots = await repo.create_or_get_damage_lots_for_grn(
         grn_id=uuid.UUID(grn_id),
@@ -1076,7 +1065,7 @@ async def notify_vendor_damage(
     vendor_email_sent = False
     vendor_email_error = None
     supplier_status = "NOT_CONFIGURED"
-    timestamp_tag = datetime.now().strftime("%I:%M:%S %p")
+    timestamp_tag = datetime.now(IST).strftime("%I:%M:%S %p %Z")
     subject_line = f"⚠️ WMS Damaged Goods Notice [{timestamp_tag}]: {grn_number} (PO: {po_number})"
 
     if vendor_email and email_regex.match(vendor_email):
@@ -1140,7 +1129,7 @@ async def notify_vendor_damage(
     procurement_email_error = None
     procurement_status = "NOT_CONFIGURED"
     procurement_subject = f"WMS Damaged Goods Notification - {grn_number} (PO: {po_number})"
-    reported_at_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    reported_at_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S %Z")
 
     procurement_intro = (
         f"Dear Procurement Team,\n\n"
@@ -1236,30 +1225,116 @@ async def notify_vendor_damage(
 # PAGE 7 - DOCUMENTS
 # ============================================================================
 
+def _require_grn_document_permission(user: CurrentUser, *, write: bool = False) -> None:
+    roles = {role.upper() for role in user.roles}
+    if roles.intersection({"ADMIN", "GRN", "GRN_MANAGER", "RECEIVING"}):
+        return
+    required = "receiving:write" if write else "receiving:read"
+    if required not in user.permissions:
+        raise HTTPException(status_code=403, detail="GRN document permission required")
+
+
+async def _require_grn_document_scope(grn, user: CurrentUser, uow: UnitOfWork, *, write: bool = False) -> None:
+    roles = {role.upper() for role in user.roles}
+    # The receiving permission check already authorizes these operational roles
+    # for their GRN work. Keep document upload/read aligned with that scope.
+    if roles.intersection({"ADMIN", "GRN", "GRN_MANAGER", "RECEIVING"}):
+        return
+    if "SUPPLIER" in roles:
+        if not write:
+            supplier_id = await supplier_id_for_user(user, uow)
+            if supplier_id is not None:
+                owners = {
+                    owner for owner in (
+                        await uow.session.scalar(select(AsnModel.supplier_id).where(AsnModel.id == grn.asn_id))
+                        if grn.asn_id else None,
+                        await uow.session.scalar(select(PurchaseOrderModel.supplier_id).where(PurchaseOrderModel.id == grn.po_id))
+                        if grn.po_id else None,
+                    ) if owner is not None
+                }
+                if owners == {supplier_id}:
+                    return
+    elif grn.warehouse_id:
+        claims = user.raw_claims or {}
+        assigned_warehouse_ids = {
+            str(claims.get(key) or "").strip().casefold()
+            for key in ("warehouse_ref_id", "warehouse_id", "warehouse_code", "warehouse_name")
+            if claims.get(key)
+        }
+        try:
+            warehouse_ref = uuid.UUID(str(claims.get("warehouse_ref_id")))
+        except (ValueError, TypeError, AttributeError):
+            warehouse_ref = None
+        if warehouse_ref:
+            warehouse = await uow.session.get(WarehouseModel, warehouse_ref)
+            if warehouse:
+                assigned_warehouse_ids.update(
+                    str(value).strip().casefold()
+                    for value in (warehouse.id, warehouse.warehouse_id, warehouse.warehouse_code, warehouse.warehouse_name)
+                    if value is not None
+                )
+        if grn.warehouse_id.strip().casefold() in assigned_warehouse_ids:
+            return
+    raise HTTPException(status_code=404, detail="GRN document not found")
+
+
+def _grn_document_content_path(doc) -> str:
+    return f"/api/receiving/grn/{doc.grn_id}/documents/{doc.id}/content"
+
+
+@router.get("/{grn_id}/documents/{document_id}/content")
+async def download_grn_document(
+    grn_id: uuid.UUID,
+    document_id: uuid.UUID,
+    user: CurrentUser = Depends(get_verified_document_user),
+    uow: UnitOfWork = Depends(get_uow),
+) -> Response:
+    _require_grn_document_permission(user)
+    document = await uow.session.scalar(select(GrnDocumentModel).where(
+        GrnDocumentModel.id == document_id, GrnDocumentModel.grn_id == grn_id,
+    ))
+    if document is None:
+        raise HTTPException(status_code=404, detail="GRN document not found")
+    grn = await uow.session.get(GrnModel, grn_id)
+    if grn is None:
+        raise HTTPException(status_code=404, detail="GRN document not found")
+    await _require_grn_document_scope(grn, user, uow)
+    try:
+        contents = await read_grn_document(document.file_path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="GRN document not found") from None
+    media_type = {
+        ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+    }.get(PurePath(document.file_name).suffix.lower(), "application/octet-stream")
+    return Response(contents, media_type=media_type, headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(document.file_name, safe='')}",
+    })
+
+
 @router.post("/{grn_id}/documents", response_model=GrnDocumentResponse)
 async def upload_grn_document(
-    grn_id: str,
+    grn_id: uuid.UUID,
     document_type: str = Form(...),
     file: UploadFile = File(...),
     uow: UnitOfWork = Depends(get_uow),
-    user: CurrentUser = Depends(get_current_user),
-    _perm=Depends(require_permission("receiving:write")),
+    user: CurrentUser = Depends(get_verified_document_user),
 ) -> GrnDocumentResponse:
-    file_ext = os.path.splitext(file.filename or "document.pdf")[1]
-    saved_filename = f"doc_{uuid.UUID(grn_id).hex[:8]}_{uuid.uuid4().hex[:4]}{file_ext}"
-    filepath = os.path.join(UPLOAD_DIR, saved_filename)
-    contents = await file.read()
-    with open(filepath, "wb") as f:
-        f.write(contents)
-
-    rel_path = f"/media/grn_documents/{saved_filename}"
+    _require_grn_document_permission(user, write=True)
+    grn = await uow.session.get(GrnModel, grn_id)
+    if grn is None:
+        raise HTTPException(status_code=404, detail="GRN not found")
+    await _require_grn_document_scope(grn, user, uow, write=True)
+    reference = await save_grn_document(await file.read())
 
     repo = SqlAlchemyGrnRepository(uow.session)
     doc = await repo.add_document(
-        grn_id=uuid.UUID(grn_id),
+        grn_id=grn_id,
         document_type=document_type.upper(),
-        file_name=file.filename or saved_filename,
-        file_path=rel_path,
+        file_name=file.filename or "document",
+        file_path=reference,
         uploaded_by=user.username or "System User",
     )
 
@@ -1268,7 +1343,7 @@ async def upload_grn_document(
         grn_id=str(doc.grn_id),
         document_type=doc.document_type,
         file_name=doc.file_name,
-        file_path=doc.file_path,
+        file_path=_grn_document_content_path(doc),
         uploaded_by=doc.uploaded_by,
         uploaded_at=doc.uploaded_at,
     )
@@ -1334,7 +1409,8 @@ async def complete_grn(
                     for line in grn.lines or []:
                         damaged = line.damaged_quantity or Decimal("0")
                         rejected = line.rejected_quantity or Decimal("0")
-                        if damaged <= 0 and rejected <= 0:
+                        damaged_components = list(line.rejected_sub_materials or [])
+                        if damaged <= 0 and rejected <= 0 and not damaged_components:
                             continue
 
                         existing = (
@@ -1350,6 +1426,10 @@ async def complete_grn(
                         claim_number = f"DC-{claim_sequence:05d}"
                         claim_sequence += 1
                         created_at = grn.posted_at or datetime.utcnow()
+                        component_notice = "; ".join(
+                            f"{entry.get('name') or 'Component'} [{entry.get('qr_payload') or entry.get('code')}]"
+                            for entry in damaged_components
+                        )
                         uow.session.add(
                             SupplierDamageClaimModel(
                                 claim_number=claim_number,
@@ -1367,8 +1447,8 @@ async def complete_grn(
                                 user_role="SUPPLIER",
                                 title=f"Damage Return {claim_number}",
                                 message=(
-                                    f"GRN {grn.grn_number}: damaged/rejected material "
-                                    "requires your response."
+                                    f"GRN {grn.grn_number}: "
+                                    + (f"damaged component(s) require your response: {component_notice}." if component_notice else "damaged/rejected material requires your response.")
                                 ),
                                 link="/damage-claims",
                             )
@@ -1454,12 +1534,185 @@ async def confirm(
 # QR SCAN RESULT / LOOKUP ENDPOINT (MUST BE BEFORE /{grn_id} TO AVOID UUID CONFLICT)
 # ============================================================================
 
+@router.get("/{grn_id}/material-labels")
+async def get_existing_material_labels(
+    grn_id: uuid.UUID,
+    uow: UnitOfWork = Depends(get_uow),
+    _user=Depends(require_permission("receiving:read")),
+):
+    db = uow.session
+    grn = await db.get(GrnModel, grn_id)
+    if grn is None:
+        raise HTTPException(404, "GRN not found")
+    line_package_codes = {}
+    grn_lines = (await db.execute(select(GrnLineModel).where(GrnLineModel.grn_id == grn_id))).scalars().all()
+    for line in grn_lines:
+        package_id = line.material_package_id
+        if package_id is None and grn.asn_id:
+            package_id = await db.scalar(select(material_packages.c.material_id)
+                .join(MaterialModel, MaterialModel.id == material_packages.c.material_id)
+                .join(AsnModel, AsnModel.supplier_id == material_packages.c.supplier_id)
+                .join(AsnLineModel, AsnLineModel.asn_id == AsnModel.id)
+                .where(
+                    AsnModel.id == grn.asn_id,
+                    func.upper(func.trim(AsnLineModel.item_code)) == line.item_code.strip().upper(),
+                    func.upper(func.trim(MaterialModel.material_code)) == line.item_code.strip().upper(),
+                    or_(AsnLineModel.material_id == material_packages.c.material_id, AsnLineModel.material_id.is_(None)),
+                ).limit(1))
+        if package_id is not None:
+            line_package_codes[package_id] = line
+    registered = []
+    if line_package_codes:
+        registered_rows = (await db.execute(select(
+            identities.c.material_id, identities.c.kind, identities.c.payload,
+            identities.c.name, identities.c.quantity, identities.c.uom,
+        ).where(
+            identities.c.material_id.in_(line_package_codes.keys()),
+            identities.c.kind.in_(["PARENT", "CHILD"]),
+        ).order_by(case((identities.c.kind == "PARENT", 0), else_=1), identities.c.position))).all()
+        registered = [
+            (row, line_package_codes[row.material_id]) for row in registered_rows
+        ]
+    batch_labels = (await db.execute(select(GrnBatchQrModel, GrnBatchModel, GrnLineModel).join(
+        GrnBatchModel, GrnBatchModel.id == GrnBatchQrModel.batch_id,
+    ).join(GrnLineModel, GrnLineModel.id == GrnBatchModel.grn_line_id).where(GrnLineModel.grn_id == grn_id))).all()
+    damage_labels = (await db.execute(select(GrnDamageQrModel, GrnDamageLotModel, GrnLineModel).join(
+        GrnDamageLotModel, GrnDamageLotModel.id == GrnDamageQrModel.damage_lot_id,
+    ).join(GrnLineModel, GrnLineModel.id == GrnDamageLotModel.grn_line_id).where(GrnLineModel.grn_id == grn_id))).all()
+    return [
+        {"type": row.kind, "title": (line.material_name or row.name or line.item_code) if row.kind == "PARENT" else row.name,
+         "qr_id": row.payload, "payload": row.payload,
+         "material_code": line.item_code, "material_name": line.material_name or row.name,
+         "quantity": line.received_quantity if row.kind == "PARENT" else row.quantity,
+         "uom": (line.uom or "SET") if row.kind == "PARENT" else (row.uom or "PCS")}
+        for row, line in registered
+    ] + [
+        {"type": "BATCH", "title": batch.batch_number, "qr_id": qr.qr_code, "payload": qr.qr_payload,
+         "material_code": line.item_code, "material_name": line.material_name, "quantity": batch.batch_quantity, "uom": line.uom}
+        for qr, batch, line in batch_labels if qr.qr_payload
+    ] + [
+        {"type": "QUARANTINE", "title": lot.damage_lot_number, "qr_id": qr.qr_code, "payload": qr.qr_payload,
+         "material_code": line.item_code, "material_name": line.material_name, "quantity": lot.damaged_quantity, "uom": lot.uom}
+        for qr, lot, line in damage_labels if qr.qr_payload
+    ]
+
+
 @router.get("/qr-lookup", response_model=QrScanLookupResponse)
 async def lookup_qr_code(
     code: str = Query(..., description="Scanned QR code ID, payload, or identifier"),
     uow: UnitOfWork = Depends(get_uow),
     _user: CurrentUser = Depends(get_current_user),
 ) -> QrScanLookupResponse:
+    registered = await find_registered_material_qr(uow.session, code)
+    if registered:
+        await require_permission("receiving:read")(_user)
+        db = uow.session
+        qrs = (await db.execute(select(
+            identities.c.kind, identities.c.payload, identities.c.quantity,
+            identities.c.uom, identities.c.name,
+        ).where(
+            identities.c.material_id == registered.material_id,
+        ).order_by(identities.c.position))).all()
+        line = await db.scalar(
+            select(GrnLineModel)
+            .join(GrnModel, GrnModel.id == GrnLineModel.grn_id)
+            .outerjoin(AsnLineModel, and_(
+                AsnLineModel.asn_id == GrnModel.asn_id,
+                func.upper(func.trim(AsnLineModel.item_code)) == func.upper(func.trim(GrnLineModel.item_code)),
+            ))
+            .where(or_(
+                GrnLineModel.material_package_id == registered.material_id,
+                AsnLineModel.material_id == registered.material_id,
+            ))
+            .order_by(GrnModel.created_at.desc())
+            .limit(1)
+        )
+        grn = await db.get(GrnModel, line.grn_id) if line else None
+        damaged_components = list(line.rejected_sub_materials or []) if line else []
+        damaged_component_packages = {
+            int(entry.get("package_number", 0)) for entry in damaged_components
+            if entry.get("package_number") is not None
+        }
+        legacy_package_damage = min(
+            Decimal(str(line.damaged_quantity or 0)), Decimal(len(damaged_component_packages)),
+        ) if line else Decimal("0")
+        package_damaged_quantity = max(
+            Decimal(str(line.damaged_quantity or 0)) - legacy_package_damage, Decimal("0"),
+        ) if line else Decimal("0")
+        package_received_quantity = Decimal(str(line.received_quantity or 0)) if line else Decimal("0")
+        package_rejected_quantity = Decimal(str(line.rejected_quantity or 0)) if line else Decimal("0")
+        package_held_quantity = Decimal(str(line.held_quantity or 0)) if line else Decimal("0")
+        package_accepted_quantity = max(
+            package_received_quantity - package_damaged_quantity - package_rejected_quantity - package_held_quantity,
+            Decimal("0"),
+        )
+        child_identities = [row for row in qrs if row.kind == "CHILD"]
+        child_identity_by_payload = {row.payload: row for row in child_identities}
+        component_details = []
+        for entry in damaged_components:
+            payload = str(entry.get("qr_payload") or entry.get("code") or "")
+            child_identity = child_identity_by_payload.get(payload)
+            component_details.append({
+                "name": str(entry.get("name") or (child_identity.name if child_identity else None) or "Damaged component"),
+                "qr_payload": payload,
+                "quantity": float(child_identity.quantity or 1) if child_identity else 1.0,
+                "uom": (child_identity.uom if child_identity else None) or "PCS",
+            })
+        damaged_component_count = sum(
+            Decimal(str(entry.get("quantity", 1) or 1)) for entry in component_details
+        )
+        total_component_quantity = sum(
+            (Decimal(str(row.quantity or 1)) for row in child_identities), Decimal("0"),
+        )
+        accepted_component_quantity = max(total_component_quantity - damaged_component_count, Decimal("0"))
+        package_uom = (line.uom if line else None) or ("SET" if registered.kind == "PARENT" else "PCS")
+        component_uom = next((row.uom for row in child_identities if row.uom), "PCS")
+        component_damage_summary = "; ".join(
+            f"{entry['name']} ({entry['qr_payload']})" for entry in component_details
+        )
+        if package_damaged_quantity > 0:
+            stock_status = "QUARANTINED"
+        elif grn and package_accepted_quantity > 0 and component_details:
+            stock_status = "AVAILABLE_WITH_COMPONENT_DAMAGE"
+        elif grn and package_accepted_quantity > 0:
+            stock_status = "AVAILABLE"
+        else:
+            stock_status = "RECEIPT_POSTED" if grn else "REGISTERED"
+        if component_details:
+            summary = (
+                f"{package_received_quantity:g} {package_uom} received; "
+                f"{accepted_component_quantity:g} {component_uom} accepted; "
+                f"{damaged_component_count:g} {component_uom} damaged and reported to the supplier: {component_damage_summary}."
+            )
+        else:
+            summary = f"Registered {registered.kind.lower()} QR for {registered.master_code}. Receiving quantities refer to the whole package."
+        return QrScanLookupResponse(
+            qr_id=registered.payload, qr_payload=registered.payload,
+            identity_kind=registered.kind,
+            component_name=registered.name if registered.kind == "CHILD" else None,
+            component_quantity=float(registered.quantity) if registered.kind == "CHILD" and registered.quantity is not None else None,
+            component_uom=registered.uom if registered.kind == "CHILD" else None,
+            received_quantity_uom=package_uom,
+            accepted_quantity_uom=component_uom if component_details else package_uom,
+            damaged_quantity_uom=package_uom,
+            rejected_quantity_uom=package_uom,
+            damaged_component_quantity=float(damaged_component_count),
+            damaged_component_uom="PCS",
+            damaged_components=component_details,
+            parent_qr=next(row.payload for row in qrs if row.kind == "PARENT"),
+            child_qrs=[row.payload for row in qrs if row.kind == "CHILD"],
+            grn_number=grn.grn_number if grn else "", po_number=(grn.po_number or "") if grn else "",
+            material_code=registered.master_code, material_name=registered.name or registered.master_name,
+            uom=package_uom, supplier_name=(grn.supplier_name or "") if grn else "",
+            batch_quantity=registered.quantity,
+            received_quantity=float(package_received_quantity),
+            accepted_quantity=float(accepted_component_quantity if component_details else package_accepted_quantity),
+            damaged_quantity=float(package_damaged_quantity),
+            rejected_quantity=float(package_rejected_quantity),
+            inspection_status=(line.quality_result or "PENDING") if line else "PENDING",
+            stock_status=stock_status,
+            summary=summary,
+        )
     scanned_raw = code.strip()
     if not scanned_raw:
         raise HTTPException(status_code=400, detail="QR code cannot be empty")
@@ -1549,7 +1802,7 @@ async def lookup_qr_code(
     for key in search_keys:
         dmg_qr_conds = [
             GrnDamageQrModel.qr_code.ilike(key),
-            GrnDamageQrModel.item_code.ilike(key),
+            GrnDamageQrModel.qr_payload == key,
         ]
         if _is_uuid(key):
             dmg_qr_conds.append(GrnDamageQrModel.id == uuid.UUID(key))
@@ -1590,7 +1843,7 @@ async def lookup_qr_code(
         for key in search_keys:
             b_qr_conds = [
                 GrnBatchQrModel.qr_code.ilike(key),
-                GrnBatchQrModel.item_code.ilike(key),
+                GrnBatchQrModel.qr_payload == key,
             ]
             if _is_uuid(key):
                 b_qr_conds.append(GrnBatchQrModel.id == uuid.UUID(key))
@@ -1798,10 +2051,9 @@ async def lookup_qr_code(
         summary_text = f"{good_qty:.0f} {uom_val} accepted and moved to available stock."
 
     resolved_qr_id = (
-        parsed_qr_id
-        or (matched_damage_qr.qr_code if matched_damage_qr else None)
+        (matched_damage_qr.qr_code if matched_damage_qr else None)
         or (matched_batch_qr.qr_code if matched_batch_qr else None)
-        or (f"DMG-{grn_obj.grn_number if grn_obj else 'GRN-2026-001'}-{item_code}-01" if is_damaged else f"QR-MAT-{item_code}")
+        or scanned_raw
     )
 
     receipt_date_str = (
@@ -1812,6 +2064,7 @@ async def lookup_qr_code(
 
     return QrScanLookupResponse(
         qr_id=resolved_qr_id,
+        qr_payload=(matched_damage_qr or matched_batch_qr).qr_payload if matched_damage_qr or matched_batch_qr else None,
         grn_number=grn_obj.grn_number if grn_obj else (parsed_grn_num or "GRN-2026-001"),
         po_number=po_number,
         material_code=item_code,
@@ -2015,7 +2268,7 @@ async def get_grn_detail(
                 grn_id=str(doc.grn_id),
                 document_type=doc.document_type,
                 file_name=doc.file_name,
-                file_path=doc.file_path,
+                file_path=_grn_document_content_path(doc),
                 uploaded_by=doc.uploaded_by,
                 uploaded_at=doc.uploaded_at,
             )

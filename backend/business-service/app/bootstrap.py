@@ -27,7 +27,7 @@ async def bootstrap_system_data() -> None:
     Idempotent: will not overwrite or duplicate existing administrator or warehouse records.
     """
     settings = get_settings()
-    if not settings.auto_bootstrap_admin:
+    if not settings.auto_bootstrap_admin or not settings.local_demo_mode:
         logger.debug("Auto bootstrap of system data is disabled via settings")
         return
 
@@ -104,11 +104,12 @@ async def bootstrap_system_data() -> None:
             elif restored_default_dock:
                 gate_default_dock.status = "AVAILABLE"
 
-            # 2. Check if an administrator user already exists
+            # 2. Check if the single local demo System Admin exists. Never
+            # restore or create operational accounts during startup.
             admin_stmt = select(UserAccountModel).where(
                 or_(
                     func.lower(UserAccountModel.username) == settings.admin_username.strip().lower(),
-                    func.upper(UserAccountModel.role).in_(["ADMIN", "SUPER_ADMIN", "SUPERUSER"]),
+                    func.upper(UserAccountModel.role) == "SYSTEM_ADMIN",
                 )
             ).limit(1)
             admin_res = await session.execute(admin_stmt)
@@ -123,7 +124,7 @@ async def bootstrap_system_data() -> None:
                     full_name=settings.admin_full_name.strip(),
                     email=settings.admin_email.strip().lower(),
                     password_hash=hash_password(settings.admin_password),
-                    role="ADMIN",
+                    role="SYSTEM_ADMIN",
                     applications=["WMS", "AMS"],
                     page_permissions={},
                     status="ACTIVE",
@@ -131,11 +132,13 @@ async def bootstrap_system_data() -> None:
                 )
                 session.add(admin_account)
                 logger.info(
-                    "Bootstrap: Seeded default administrator '%s' (%s) with role ADMIN",
+                    "Bootstrap: Seeded local demo System Admin '%s' (%s)",
                     admin_account.username,
                     admin_account.employee_id,
                 )
             else:
+                if existing_admin.role == "SYSTEM_ADMIN" and existing_admin.system_admin_recovery_id is None:
+                    existing_admin.system_admin_recovery_id = existing_admin.id
                 logger.debug("Bootstrap: Administrator account '%s' already exists", existing_admin.username)
 
             await session.commit()

@@ -4,6 +4,7 @@ from datetime import datetime, timezone, date
 from enum import Enum
 import uuid
 import re
+from app.common.business_time import ist_today
 
 class DriverStatus(str, Enum):
     AVAILABLE = "AVAILABLE"
@@ -55,7 +56,7 @@ class Driver:
         normalized_license = license_number.upper().replace(" ", "").replace("-", "")
         if not re.fullmatch(r"[A-Z]{2}\d{2}(?:19|20)\d{2}\d{7}", normalized_license):
             raise ValueError("Invalid Indian driving license number format")
-        if not license_expiry_date or license_expiry_date < date.today():
+        if not license_expiry_date or license_expiry_date < ist_today():
             raise ValueError("A valid, non-expired license expiry date is required")
         return cls(
             id=driver_id or str(uuid.uuid4()),

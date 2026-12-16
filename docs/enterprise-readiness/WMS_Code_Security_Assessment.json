@@ -1,0 +1,890 @@
+[
+  {
+    "id": "AUTH-01",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:339 backend/business-service/app/security/passwords.py:55 backend/business-service/app/security/oidc.py:110. Staff and supplier credential checks exist. OIDC verifies provider tokens and links existing staff.",
+    "gap": "Keep provider deployment and user-facing handoff open. Review legacy credential links.",
+    "priority": "High",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "AUTH-02",
+    "status": "Verified",
+    "evidence": "backend/business-service/app/security/passwords.py:16 backend/business-service/app/security/router.py:417. Argon2id writes and transparent legacy upgrade.",
+    "gap": "Track legacy hashes until retired and plan mixed-version rollout.",
+    "priority": "High",
+    "tests": "Prior local backend run passed Argon2id and legacy verification tests at backend/business-service/tests/test_health_and_security.py:35 and backend/business-service/tests/test_health_and_security.py:45. No audit rerun."
+  },
+  {
+    "id": "AUTH-03",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/security/passwords.py:12. Argon2id library generates salts for new hashes. Legacy SHA-256 still accepted for upgrade.",
+    "gap": "Add a same-password/different-hash test and retire remaining legacy hashes.",
+    "priority": "Medium",
+    "tests": "Existing Argon2id and legacy verification tests at backend/business-service/tests/test_health_and_security.py:35 and backend/business-service/tests/test_health_and_security.py:45. They do not directly prove this specific control. No audit rerun."
+  },
+  {
+    "id": "AUTH-04",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/admin/infrastructure/api/router.py:47 backend/business-service/app/security/router.py:62 backend/business-service/app/security/router.py:554. Admin creation bounds password length. Login and password-change contracts differ.",
+    "gap": "Apply a consistent policy to creation and changes, and cap authentication input without breaking existing passwords.",
+    "priority": "High",
+    "tests": "Existing Argon2id and legacy verification tests at backend/business-service/tests/test_health_and_security.py:35 and backend/business-service/tests/test_health_and_security.py:45. They do not directly prove this specific control. No audit rerun."
+  },
+  {
+    "id": "AUTH-05",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/security/router.py:205 backend/business-service/app/security/router.py:269. Staff session and refresh credentials use secrets.token_urlsafe.",
+    "gap": "Verify all credential issuance paths and browser handling.",
+    "priority": "High",
+    "tests": "Prior local test at backend/business-service/tests/test_staff_refresh.py:18 covered staff refresh rotation/reuse with in-memory SQLite. No PostgreSQL concurrency or live browser refresh was verified in this audit."
+  },
+  {
+    "id": "AUTH-06",
+    "status": "Partial",
+    "evidence": "frontend/src/lib/auth-utils.ts:37 backend/business-service/app/security/router.py:205 backend/business-service/app/security/router.py:269. Bearer tokens are tab-scoped. Server stores hashes.",
+    "gap": "Session storage remains accessible to page scripts. Review an HttpOnly design with CSRF protection.",
+    "priority": "High",
+    "tests": "Client helper tests at frontend/tests/auth.test.tsx:10 and frontend/tests/auth.test.tsx:41 were present and passed in a prior run. They do not establish backend authorization or full browser lifecycle coverage."
+  },
+  {
+    "id": "AUTH-07",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/security/dependencies.py:132 backend/business-service/app/security/dependencies.py:196 backend/business-service/app/security/router.py:199. Server checks expiry and revocation on relational sessions and expiry on legacy fallback.",
+    "gap": "Extend evidence to legacy and supplier edge cases.",
+    "priority": "High",
+    "tests": "Existing refresh test sets an expired access session at backend/business-service/tests/test_staff_refresh.py:18. This is renewal coverage. Direct expiry rejection was not confirmed here."
+  },
+  {
+    "id": "AUTH-08",
+    "status": "Missing",
+    "evidence": "backend/business-service/app/security/dependencies.py:196 backend/business-service/app/modules/warehouse/infrastructure/persistence/models.py:226. Session model tracks last activity but the checked staff session query uses expiry rather than an idle cutoff.",
+    "gap": "Enforce and test an idle timeout separately from absolute expiry.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "AUTH-09",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:280 backend/business-service/app/config/settings.py:49 frontend/src/lib/api-client.ts:133. Staff rotation consumes hashed tokens and revokes on reuse. Client coalesces same-tab refresh.",
+    "gap": "Flag defaults off. Verify PostgreSQL concurrency and local browser flow after approved activation.",
+    "priority": "High",
+    "tests": "Prior local test at backend/business-service/tests/test_staff_refresh.py:18 covered staff refresh rotation/reuse with in-memory SQLite. No PostgreSQL concurrency or live browser refresh was verified in this audit."
+  },
+  {
+    "id": "AUTH-10",
+    "status": "Verified",
+    "evidence": "backend/business-service/app/security/router.py:694 backend/business-service/app/security/router.py:807 backend/business-service/app/security/router.py:851. Session revocation and legacy hash removal support logout and device/session controls.",
+    "gap": "Extend verification to all logout variants and concurrent refresh.",
+    "priority": "High",
+    "tests": "Prior isolated baseline recorded login, protected-route and logout checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138. No audit rerun. This does not establish broader route or role coverage."
+  },
+  {
+    "id": "AUTH-11",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:339 backend/business-service/app/security/router.py:390 backend/business-service/app/modules/assistant/infrastructure/api/router.py:27. Staff account failures can trigger lockout. Anonymous assistant has its own limiter.",
+    "gap": "Add auth-specific per-source and per-identity throttling that also covers supplier and unknown-account attempts.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "AUTH-12",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:390 backend/business-service/app/config/settings.py:59. Staff failure counters and timed lockout exist.",
+    "gap": "Test concurrent failure increments, supplier parity, and recovery from lockout.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "AUTH-13",
+    "status": "Missing",
+    "evidence": "backend/business-service/app/security/router.py:554 backend/business-service/app/modules/admin/infrastructure/api/router.py:298. A credential change and admin management exist. A complete self-service reset flow was not identified.",
+    "gap": "Define single-use expiring recovery and revoke active sessions on reset.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "AUTH-14",
+    "status": "Present unverified",
+    "evidence": "frontend/src/lib/auth-utils.ts:26 frontend/src/lib/auth-utils.ts:37. Remember-me argument is intentionally ignored for persistence and credentials stay in sessionStorage.",
+    "gap": "Verify reload and tab close behavior. Align checkbox copy with actual behavior.",
+    "priority": "Medium",
+    "tests": "Client helper tests at frontend/tests/auth.test.tsx:10 and frontend/tests/auth.test.tsx:41 were present and passed in a prior run. They do not establish backend authorization or full browser lifecycle coverage."
+  },
+  {
+    "id": "AUTH-15",
+    "status": "Deferred",
+    "evidence": "backend/business-service/app/security/router.py:432 backend/business-service/app/security/oidc.py:110 frontend/src/routes/login.tsx:292. OIDC backend is staged. Current password flow has no MFA after the isolated trial was removed by request.",
+    "gap": "Revisit local MFA and recovery only when approved. Collect client policy before enabling provider MFA.",
+    "priority": "High",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "AUTH-16",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:109 backend/business-service/app/security/router.py:115 backend/business-service/app/security/router.py:579 frontend/src/routes/login.tsx:59. Signed links check scope and expiry. A legacy frontend path decodes credential-shaped link data.",
+    "gap": "Remove credential-in-URL compatibility and require one-time consumption or documented replay policy.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "AUTH-17",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/dependencies.py:208 backend/business-service/app/security/router.py:554 backend/business-service/app/modules/admin/infrastructure/api/router.py:346. Staff session lookup filters active accounts. Session revocation routes exist.",
+    "gap": "Verify password changes and disablement revoke every affected refresh/access family. Review supplier parity.",
+    "priority": "High",
+    "tests": "Prior isolated baseline recorded login, protected-route and logout checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138. No audit rerun. This does not establish broader route or role coverage."
+  },
+  {
+    "id": "RBAC-01",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/dependencies.py:558 backend/business-service/app/modules/admin/infrastructure/api/router.py:40 backend/business-service/app/modules/receiving/infrastructure/api/router.py:327. Roles and permission dependencies protect selected routes.",
+    "gap": "Build a role-to-route matrix and cover all sensitive mutations.",
+    "priority": "High",
+    "tests": "Prior isolated baseline recorded login, protected-route and logout checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138. No audit rerun. This does not establish broader route or role coverage."
+  },
+  {
+    "id": "RBAC-02",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/dependencies.py:237 backend/business-service/app/modules/reporting/router.py:156 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2851. Warehouse and module permissions exist. Stock adjustment relies on current-user dependency.",
+    "gap": "Require a dedicated stock-adjust capability and validate allowed operational roles.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "RBAC-03",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/auth_enforcement.py:39 backend/business-service/app/middleware/auth_enforcement.py:114 backend/business-service/app/modules/search_router.py:18. Middleware rejects absent credentials. For a nonpublic route it can pass through based on bearer presence.",
+    "gap": "Require verified identity for every nonpublic route and explicitly review exemptions.",
+    "priority": "High",
+    "tests": "Prior isolated baseline recorded login, protected-route and logout checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138. No audit rerun. This does not establish broader route or role coverage."
+  },
+  {
+    "id": "RBAC-04",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/receiving/infrastructure/api/router.py:327 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2851. Receiving enforces permissions. Adjustment handler identifies a user without an explicit write permission check.",
+    "gap": "Add scoped endpoint permission checks and regression cases.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "RBAC-05",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/reporting/router.py:195 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2870 backend/business-service/app/modules/search_router.py:27. Reporting scopes its queries. The adjustment lookup filters codes without a caller warehouse predicate.",
+    "gap": "Verify same-role access across resources and add scope to mutation predicates.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "RBAC-06",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/admin/infrastructure/api/router.py:40 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2851 frontend/src/lib/auth-utils.ts:179. Admin dependency checks role, and frontend guards route access.",
+    "gap": "Cover role elevation with negative backend tests including stock mutation permissions.",
+    "priority": "High",
+    "tests": "Client helper tests at frontend/tests/auth.test.tsx:10 and frontend/tests/auth.test.tsx:41 were present and passed in a prior run. They do not establish backend authorization or full browser lifecycle coverage."
+  },
+  {
+    "id": "RBAC-07",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/reporting/router.py:372 backend/business-service/app/modules/gate/infrastructure/api/router.py:5624 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2870. Report detail uses report scope. Other object fetches and adjustment predicates need a per-resource review.",
+    "gap": "Require ownership or warehouse checks on every object lookup and test sibling resources.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "RBAC-08",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/dependencies.py:32 backend/business-service/app/security/dependencies.py:71 backend/business-service/app/middleware/auth_enforcement.py:114 frontend/src/lib/api-client.ts:227. Header identity fallback is test-gated; normal routes can resolve identity from the bearer token.",
+    "gap": "Eliminate ambiguous trusted-header pathways and test forged headers with invalid credentials.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "RBAC-09",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/warehouse/context.py:6 backend/business-service/app/modules/reporting/router.py:195 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2870. Warehouse context and report scoping exist. Adjustment lookups lack an explicit actor scope filter.",
+    "gap": "Apply resolved warehouse and supplier scope in every sensitive data predicate.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "RBAC-10",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/search_router.py:18 backend/business-service/app/modules/reporting/router.py:247 backend/business-service/app/modules/reporting/router.py:351. Reports use role/supplier scope and pagination. Global search has no current-user dependency in its signature.",
+    "gap": "Require verified identity and scoped search queries.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "RBAC-11",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/admin/infrastructure/api/router.py:47 backend/business-service/app/modules/admin/infrastructure/api/router.py:66 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:170. Selected writes use explicit fields. Adjustment rejects extras.",
+    "gap": "Review broad update DTOs and enforce a separate writable-field allowlist on privileged fields.",
+    "priority": "Medium",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-01",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:170 backend/business-service/app/modules/gate/infrastructure/api/dto.py:69. Adjustment and receiving workflows enforce required fields. Gate create DTO permits several identifiers to be absent.",
+    "gap": "Define required combinations for each workflow and cover omitted/null variants.",
+    "priority": "Medium",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-02",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:170 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:155. Typed quantity/identifier DTOs exist. Cycle count submissions use lists of arbitrary dictionaries.",
+    "gap": "Replace untyped nested rows incrementally and test malformed shapes.",
+    "priority": "Medium",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-03",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:160 backend/business-service/app/modules/notification/infrastructure/api/router.py:162 backend/business-service/app/modules/admin/infrastructure/api/router.py:47. Adjustment and admin fields are bounded. Notification content fields are plain strings.",
+    "gap": "Add field and collection bounds matching persistence and UI constraints.",
+    "priority": "Medium",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-04",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:170 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2894 backend/business-service/app/modules/returns/infrastructure/api/schemas.py:7. Adjustment checks nonzero deltas and resulting range. Return request quantity has no positive constraint at the schema boundary.",
+    "gap": "Define signed versus positive semantics per mutation and verify extremes.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-05",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:191 backend/business-service/app/modules/admin/infrastructure/api/router.py:47 backend/business-service/app/modules/gate/infrastructure/api/dto.py:42. Evidence URL validation exists. Admin email is length-only and PO dates are string fields.",
+    "gap": "Use typed values where parsable formats are required and preserve supported aliases.",
+    "priority": "Medium",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-06",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:92 backend/business-service/app/modules/dispatch/infrastructure/api/dto.py:16. Adjustment uses the same seven reason values in validation and listing. Dispatch DTO documents some enums as strings.",
+    "gap": "Define shared enumerations at those request boundaries.",
+    "priority": "Medium",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-07",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:176 backend/business-service/app/modules/storage/infrastructure/persistence/models.py:416 backend/business-service/app/modules/returns/infrastructure/api/schemas.py:7. Adjustment enforces 18 digits and four decimal places. Other Decimal request fields do not consistently specify scale.",
+    "gap": "Align persisted decimal contracts and prove boundary rounding behavior in each workflow.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-08",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/gate/infrastructure/api/dto.py:51 backend/business-service/app/modules/gate/infrastructure/api/dto.py:84 backend/business-service/app/modules/dispatch/infrastructure/api/dto.py:23. Gate model validators reject some missing field combinations. Dispatch resolution DTO has no visible conditional replacement-field validator.",
+    "gap": "Define request-only constraints separately from database-dependent workflow checks.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "VAL-09",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:170 backend/business-service/app/security/router.py:62 backend/business-service/app/common/api_model.py:16. Adjustment and auth reject extra keys. Shared API model exposes alias behavior without global extra rejection.",
+    "gap": "Adopt extra rejection per endpoint after checking payload compatibility.",
+    "priority": "Medium",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-10",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/reporting/router.py:351 backend/business-service/app/modules/search_router.py:18. Reporting search length and page size are bounded. Global search defines a minimum length without an explicit upper bound.",
+    "gap": "Standardize query lengths, page sizes, and sensible offset bounds.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "VAL-11",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2876 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2894 backend/business-service/app/modules/assembly/infrastructure/api/router.py:1231. Location, batch, quantity, and BOM checks exist at workflow boundaries.",
+    "gap": "Review remaining state transitions and verify invalid transitions stage no business writes.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "VAL-12",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/persistence/models.py:149 backend/business-service/app/modules/storage/infrastructure/persistence/models.py:406 backend/business-service/app/modules/warehouse/infrastructure/persistence/models.py:199. Models use FK/unique/check constraints in selected tables. Adjustment reason and nonzero rules are application-enforced.",
+    "gap": "Document deliberate application-only checks and add DB backstops where invariants must hold across writers.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "INJ-01",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2870 backend/business-service/app/modules/search_router.py:27 backend/business-service/app/modules/reporting/router.py:326. Reviewed ORM filters bind user-controlled values. No project-wide SQL review result was located.",
+    "gap": "Inspect all textual SQL and identifier interpolation. Centralize dynamic allowlists.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "INJ-02",
+    "status": "Partial",
+    "evidence": "frontend/src/server.ts:31 frontend/src/routes/assembly.finished-goods.tsx:278 frontend/src/lib/auth-utils.ts:37. React rendering and a CSP offer defenses. The CSP permits unsafe inline/eval and the print path uses HTML rendering.",
+    "gap": "Review print/HTML sinks and nonce-based CSP. Keep tokens out of script-accessible storage where feasible.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "INJ-03",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:433 backend/business-service/app/security/router.py:448 backend/business-service/app/security/oidc.py:100 frontend/src/lib/api-client.ts:220. API normally uses bearer headers. OIDC callback binds state via a SameSite browser cookie.",
+    "gap": "Verify callback CSRF and any cookie-authenticated mutations before integrating frontend handoff.",
+    "priority": "High",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "INJ-04",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/oidc.py:38 backend/business-service/app/security/oidc.py:112 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:191. OIDC destinations are provider constants; adjustment evidence stores URLs without fetching them.",
+    "gap": "Inventory all fetch destinations including connectors and verify redirect and destination restrictions wherever URLs are user-influenced.",
+    "priority": "High",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "INJ-05",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/modules/gate/infrastructure/services/ocr_service.py:148 backend/business-service/app/modules/gate/infrastructure/services/ocr_service.py:169. OCR launches an executable with argument separation and sends document data over stdin.",
+    "gap": "Validate executable/config boundaries and confirm remaining subprocess call sites follow the same model.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "INJ-06",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/receiving/infrastructure/api/router.py:1248 backend/business-service/app/main.py:452 backend/business-service/app/modules/gate/infrastructure/api/router.py:5624. GRN filenames are generated using UUID fragments and an extension. Media uses a static root.",
+    "gap": "Review every upload/download path and cap accepted filename inputs. Verify traversal rejection through controlled route tests.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "INJ-07",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/modules/notification/infrastructure/api/router.py:74 backend/business-service/app/modules/notification/application/use_cases.py:18 backend/business-service/app/security/oidc.py:100. Sampled webhook and callback inputs use JSON parsing and structured models.",
+    "gap": "Review parsers for unsafe object reconstruction and add malformed or oversized data tests.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "INJ-08",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/modules/reporting/router.py:319 backend/business-service/app/modules/reporting/router.py:365. Reporting sanitizes spreadsheet-sensitive cells before CSV writing.",
+    "gap": "Verify delimiter/leading whitespace variants and confirm other export paths use the same sanitizer.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "API-01",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/auth_enforcement.py:39 backend/business-service/app/middleware/auth_enforcement.py:114 backend/business-service/app/modules/search_router.py:18. Global middleware checks credential presence. Global search lacks verified-user dependency.",
+    "gap": "Require credential verification centrally or on every nonpublic route, then test missing and invalid tokens.",
+    "priority": "Critical",
+    "tests": "Prior isolated baseline recorded login, protected-route and logout checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138. No audit rerun. This does not establish broader route or role coverage."
+  },
+  {
+    "id": "API-02",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/admin/infrastructure/api/router.py:40 backend/business-service/app/modules/receiving/infrastructure/api/router.py:327 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2851. Admin and receiving permissions are enforced in their dependencies. Coverage is uneven in inventory.",
+    "gap": "Require role plus resource authorization on every sensitive operation.",
+    "priority": "High",
+    "tests": "Prior isolated baseline recorded login, protected-route and logout checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138. No audit rerun. This does not establish broader route or role coverage."
+  },
+  {
+    "id": "API-03",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/assistant/infrastructure/api/router.py:21 backend/business-service/app/modules/assistant/infrastructure/api/router.py:27 backend/business-service/app/security/router.py:390. Anonymous assistant limits requests in-process; staff has failure lockout.",
+    "gap": "Add shared rate limits to high-risk endpoints and test multi-worker behavior.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "API-04",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/assistant/domain/schemas.py:25 backend/business-service/app/modules/notification/infrastructure/api/router.py:57 backend/business-service/app/modules/gate/infrastructure/api/router.py:2184. Assistant schema bounds message/history; webhook and OCR read request data into memory.",
+    "gap": "Add early byte/part limits for JSON and upload routes and verify oversized requests fail before parsing/storage.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "API-05",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/reporting/router.py:351 backend/business-service/app/modules/reporting/router.py:359 backend/business-service/app/modules/search_router.py:18. Reports cap pages and export row limits. Global search does not explicitly bound query length.",
+    "gap": "Apply consistent resource limits and inspect unbounded list/export paths.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "API-06",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/main.py:404 backend/business-service/app/config/settings.py:174 backend/business-service/app/middleware/auth_enforcement.py:63 backend/business-service/app/middleware/error_handler.py:24. Main CORS middleware uses configured origins; error paths independently allow broader hostname matching.",
+    "gap": "Use one exact allowlist on success and failure paths, with a denied-origin regression test.",
+    "priority": "High",
+    "tests": "Earlier isolated startup checked one allowed login CORS preflight. No rejected-origin or error-path verification was executed in this audit."
+  },
+  {
+    "id": "API-07",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2850 backend/business-service/app/security/router.py:279 backend/business-service/app/security/router.py:432. Routes bind methods explicitly. Refresh uses POST and the OIDC callback uses GET.",
+    "gap": "Test rejected methods and ensure GET endpoints have only intentional protocol-side state changes.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "API-08",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/gate/infrastructure/api/router.py:4120 backend/business-service/app/modules/notification/infrastructure/api/router.py:57 backend/business-service/app/modules/receiving/infrastructure/api/router.py:1248. Some routes inspect MIME. Webhook parses raw bytes and document upload saves the supplied stream.",
+    "gap": "Enforce the expected media types and validate actual file content.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "API-09",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/error_handler.py:70 backend/business-service/app/middleware/error_handler.py:81 backend/business-service/app/middleware/error_handler.py:98. Global handlers map exceptions to responses. Database handlers can return exception text.",
+    "gap": "Send stable safe error codes to the client and retain sanitized diagnostics internally.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "API-10",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/oidc.py:84 backend/business-service/app/security/oidc.py:110 backend/business-service/app/security/dependencies.py:558. OIDC requests identity scope and WMS has internal permissions. A general third-party scope/API-key policy was not identified.",
+    "gap": "Define required integration scopes before exposing customer API credentials.",
+    "priority": "Medium",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "API-11",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/notification/infrastructure/api/router.py:37 backend/business-service/app/modules/notification/infrastructure/api/router.py:57 backend/business-service/app/modules/notification/application/use_cases.py:18 backend/business-service/app/modules/notification/infrastructure/persistence/repository_impl.py:18. Webhook checks HMAC over raw body and hands off to event ingestion.",
+    "gap": "Add a replay window and verify duplicate delivery idempotency and fail-closed secret handling.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "API-12",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:487 backend/business-service/app/security/router.py:448 backend/business-service/app/modules/admin/infrastructure/api/router.py:298 backend/business-service/app/modules/reporting/router.py:326. Supplier auth and reports shape responses. Staff and OIDC handlers build dictionaries manually.",
+    "gap": "Define response contracts and test sensitive-field exclusion by role and failure path.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-01",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/gate/infrastructure/api/router.py:4120 backend/business-service/app/modules/receiving/infrastructure/api/router.py:1248. Gate evidence checks an image MIME prefix. GRN documents preserve the filename extension.",
+    "gap": "Enforce a file-type/extension allowlist in every upload route, especially same-origin media.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-02",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/gate/infrastructure/services/ocr_service.py:129 backend/business-service/app/modules/gate/infrastructure/api/router.py:4120 backend/business-service/app/modules/gate/infrastructure/api/router.py:4259 backend/business-service/app/modules/receiving/infrastructure/api/router.py:1251. ANPR decodes images in OCR. Several evidence paths trust MIME type and save bytes.",
+    "gap": "Inspect bytes and re-encode accepted images or validate document signatures and dimensions.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-03",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/gate/infrastructure/api/router.py:4072 backend/business-service/app/modules/gate/infrastructure/api/router.py:4123 backend/business-service/app/modules/receiving/infrastructure/api/router.py:1251. Multipart schemas distinguish single and multiple uploads. Sampled handlers read full file bytes.",
+    "gap": "Specify and test per-file size, count, total size, and image resource limits.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-04",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/receiving/infrastructure/api/router.py:1248 backend/business-service/app/modules/gate/infrastructure/api/router.py:4127. GRN documents use generated storage names; original uploaded names may remain metadata.",
+    "gap": "Verify random path naming and safe header encoding separately from metadata storage.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-05",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/receiving/infrastructure/api/router.py:469 backend/business-service/app/modules/receiving/infrastructure/api/router.py:1246 backend/business-service/app/modules/gate/infrastructure/api/router.py:4073. Receiving and gate uploads require write or verification permissions. The sampled gate lookup fetches the record by ID.",
+    "gap": "Require action-specific upload permission and object scope consistently.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-06",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/main.py:449 backend/business-service/app/middleware/auth_enforcement.py:39 backend/business-service/app/modules/receiving/infrastructure/api/router.py:1255 backend/business-service/app/modules/gate/infrastructure/api/router.py:5624. Gate-pass download checks a permission. GRN files are published under the public static media prefix.",
+    "gap": "Serve private evidence through a verified-user route with document-level authorization.",
+    "priority": "Critical",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-07",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/main.py:449 backend/business-service/app/modules/receiving/infrastructure/api/router.py:1248 backend/business-service/app/modules/gate/infrastructure/api/router.py:5646. Static media serves uploaded content without server-side execution. Some files can be inline responses.",
+    "gap": "Separate active content from the app origin and use explicit attachment and content-type policies.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-08",
+    "status": "Missing",
+    "evidence": "backend/business-service/app/modules/receiving/infrastructure/api/router.py:1251 backend/business-service/app/modules/gate/infrastructure/api/router.py:4123. Sampled upload handlers save or persist bytes. No application malware-verdict hook was identified.",
+    "gap": "Decide accepted document types and add quarantine/verdict handling for externally supplied documents.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "FILE-09",
+    "status": "Missing",
+    "evidence": "backend/business-service/app/modules/receiving/infrastructure/api/router.py:1255 backend/business-service/app/main.py:452 backend/business-service/app/security/router.py:115. GRN references are direct paths. Signed quotation login links are a separate feature.",
+    "gap": "Use authorized downloads or short-lived object-scoped links where sharing is required.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "CRYPTO-01",
+    "status": "Verified",
+    "evidence": "backend/business-service/app/security/passwords.py:26 backend/business-service/app/security/passwords.py:55 backend/business-service/app/security/router.py:417. Argon2id verification accepts legacy hashes for migration and requests rehash on success.",
+    "gap": "Measure and retire legacy formats when possible.",
+    "priority": "High",
+    "tests": "Prior local backend run passed Argon2id and legacy verification tests at backend/business-service/tests/test_health_and_security.py:35 and backend/business-service/tests/test_health_and_security.py:45. No audit rerun."
+  },
+  {
+    "id": "CRYPTO-02",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:205 backend/business-service/app/security/router.py:269 backend/business-service/app/modules/warehouse/infrastructure/persistence/models.py:252 frontend/src/lib/auth-utils.ts:37. Database access and refresh credentials are hashed; browser bearer credentials remain accessible to scripts.",
+    "gap": "Verify every session writer and review browser credential isolation.",
+    "priority": "High",
+    "tests": "Prior local test at backend/business-service/tests/test_staff_refresh.py:18 covered staff refresh rotation/reuse with in-memory SQLite. No PostgreSQL concurrency or live browser refresh was verified in this audit."
+  },
+  {
+    "id": "CRYPTO-03",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/security/router.py:205 backend/business-service/app/security/router.py:269 backend/business-service/app/security/oidc.py:84. Session and OIDC state material use secrets.token_urlsafe.",
+    "gap": "Document all credential generators and check alternative issuance paths.",
+    "priority": "High",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "CRYPTO-04",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/config/settings.py:29 backend/business-service/app/config/settings.py:104 backend/business-service/app/bootstrap.py:24 .gitignore:8. Environment overrides and ignored local env files exist. Source settings still include development credential defaults.",
+    "gap": "Remove credential defaults from deployable settings and scan tracked files with redacted reporting.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "CRYPTO-05",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/config/settings.py:14 backend/business-service/app/config/settings.py:51 backend/business-service/app/config/settings.py:153. Settings load process environment and optional dotenv files; OIDC secrets use SecretStr.",
+    "gap": "Validate required configuration and enforce absent/invalid-secret failure in production-like mode.",
+    "priority": "High",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "CRYPTO-06",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/config/settings.py:51 backend/business-service/app/middleware/error_handler.py:95 backend/business-service/app/middleware/error_handler.py:100 frontend/src/routes/login.tsx:50. OIDC secret settings use SecretStr. Exception diagnostics can include URLs and database error text.",
+    "gap": "Redact URLs, headers, credentials, and driver parameters consistently.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "CRYPTO-07",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/router.py:433 backend/business-service/app/security/oidc.py:61 frontend/src/lib/auth-utils.ts:37. OIDC state cookie is HttpOnly and SameSite=Lax with HTTPS-dependent Secure. Main bearer storage is tab storage.",
+    "gap": "Verify cookie flags and callback behavior, then decide browser session design.",
+    "priority": "High",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "CRYPTO-08",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/passwords.py:9 backend/business-service/app/security/oidc.py:77 backend/business-service/app/security/oidc.py:110 backend/business-service/app/security/router.py:109. Uses Argon2, Fernet, JOSE, and HMAC. Key configuration varies by path.",
+    "gap": "Review key provenance and rotation, and eliminate unsafe fallbacks for signed links.",
+    "priority": "High",
+    "tests": "Prior local backend run passed Argon2id and legacy verification tests at backend/business-service/tests/test_health_and_security.py:35 and backend/business-service/tests/test_health_and_security.py:45. No audit rerun."
+  },
+  {
+    "id": "CRYPTO-09",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/security/oidc.py:112 backend/business-service/app/security/jwt.py:37 backend/business-service/app/config/settings.py:194. OIDC uses fixed HTTPS endpoints and HTTPX defaults. Production-like database settings require certificate-verifying modes.",
+    "gap": "Verify certificate failure and DSN handling on each outbound path using local fixtures.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "DB-01",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2870 backend/business-service/app/modules/reporting/router.py:326 backend/business-service/app/modules/search_router.py:27. Reviewed queries use SQLAlchemy expressions and bound literals for user input.",
+    "gap": "Complete a text/raw-SQL review and add query-boundary tests for sensitive filters.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "DB-02",
+    "status": "Verified",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2910 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2964 backend/business-service/app/database/session.py:63. Stock, adjustment and movement flush inside the same request transaction.",
+    "gap": "Keep the PostgreSQL success and fault-injection regression with this workflow. Expand to other stock movements.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "DB-03",
+    "status": "Verified",
+    "evidence": "backend/business-service/app/database/session.py:63 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2964 backend/business-service/app/middleware/error_handler.py:70. Unit of Work rolls back on errors, including database integrity errors.",
+    "gap": "Retain a late-failure rollback test and extend it to other critical transactions.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "DB-04",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2876 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2889 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2909 backend/business-service/app/security/router.py:290. Row locks serialize balance changes and refresh. Adjustment numbering still uses row count.",
+    "gap": "Replace count-based numbering and test concurrent requests on PostgreSQL.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "DB-05",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/persistence/models.py:149 backend/business-service/app/modules/storage/infrastructure/persistence/models.py:406 backend/business-service/app/modules/warehouse/infrastructure/persistence/models.py:199. Models and migrations use primary keys, composite uniqueness, FKs and checks. Adjustment relies on application invariants for reason and quantity.",
+    "gap": "Define which business invariants must survive alternate writers and add schema constraints selectively.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "DB-06",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:332 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:347 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2851 backend/business-service/app/modules/storage/infrastructure/persistence/models.py:321. Transfer supports confirmation ID and payload matching. Adjustment lacks a comparable request key.",
+    "gap": "Make retry semantics explicit and add idempotency for sensitive non-repeatable mutations.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "DB-07",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/admin/infrastructure/api/router.py:374 backend/business-service/tests/test_default_dock_policy.py:9 backend/business-service/app/modules/warehouse/infrastructure/persistence/models.py:215. Admin user control and protected default-dock behavior exist; some models maintain occupancy history.",
+    "gap": "Inventory delete paths and verify permission, retention, and business-history preservation.",
+    "priority": "High",
+    "tests": "Default-dock tests at backend/business-service/tests/test_default_dock_policy.py:9 exist. No comprehensive deletion verification or execution in this audit."
+  },
+  {
+    "id": "DB-08",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2937 backend/business-service/app/modules/storage/infrastructure/persistence/models.py:312 backend/business-service/app/modules/storage/infrastructure/api/inventory_router.py:2909. Adjustment writes a movement alongside updated stock. Verification covered one workflow.",
+    "gap": "Verify ledger reconciliation, duplicate adjustments, and consistency across receiving, transfer, and dispatch.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "DB-09",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/modules/reporting/router.py:195 backend/business-service/app/modules/search_router.py:18 backend/business-service/app/modules/warehouse/context.py:6. Reporting resolves scope. Global search and some writes lack equivalent coverage.",
+    "gap": "Apply resource scope at query boundaries and document whether tenant-level segregation is required.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "DB-10",
+    "status": "Partial",
+    "evidence": "backend/business-service/alembic/versions/20261210_staff_refresh.py:15 backend/business-service/alembic/versions/f8c2452d24bd_merge_storage_receiving_and_assembly_qc_.py:15 docs/enterprise-readiness/02-database/alembic-migration-history.md:83. Alembic has upgrade/downgrade revisions and an earlier two-head repair.",
+    "gap": "Require single-head checks and upgrade/downgrade evidence for each new revision on the isolated database.",
+    "priority": "High",
+    "tests": "Earlier migration graph and bootstrap evidence at docs/enterprise-readiness/02-database/alembic-migration-history.md:83 and docs/enterprise-readiness/02-database/alembic-migration-history.md:105. Staff refresh SQL was generated offline previously. No migration or test execution in this audit."
+  },
+  {
+    "id": "DB-11",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/config/settings.py:194 backend/business-service/app/database/session.py:24 docs/enterprise-readiness/00-environment-setup/baseline-verification.md:61. Application uses a configured database URL and pooled sessions. Earlier baseline records a restricted local role.",
+    "gap": "Verify effective runtime application grants separately from migrations. Prove disallowed operations with approved local checks.",
+    "priority": "High",
+    "tests": "Prior isolated baseline recorded login, protected-route and logout checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138. No audit rerun. This does not establish broader route or role coverage."
+  },
+  {
+    "id": "LOG-01",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/audit_log.py:71 backend/business-service/app/middleware/audit_log.py:81 backend/business-service/app/security/router.py:388. Audit captures auth endpoints and attaches identity where resolved.",
+    "gap": "Cover OIDC and refresh outcomes consistently, including failures and lockout.",
+    "priority": "High",
+    "tests": "Prior isolated baseline recorded login, protected-route and logout checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138. No audit rerun. This does not establish broader route or role coverage."
+  },
+  {
+    "id": "LOG-02",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/auth_enforcement.py:128 backend/business-service/app/middleware/audit_log.py:63 backend/business-service/app/middleware/audit_log.py:92 backend/business-service/app/security/dependencies.py:558. Middleware logs missing credentials. Audit records mutation outcomes, including failures within its boundary.",
+    "gap": "Explicitly capture authorization denials on reads and ensure middleware ordering records rejected attempts.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "LOG-03",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/audit_log.py:56 backend/business-service/app/middleware/audit_log.py:86 backend/business-service/app/modules/reporting/router.py:359. Audit records selected API mutations; GET is deliberately skipped, including reporting export by this middleware.",
+    "gap": "Explicitly audit sensitive exports, revocation, and privileged changes consistently.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "LOG-04",
+    "status": "Missing",
+    "evidence": "backend/business-service/app/modules/admin/infrastructure/persistence/models.py:12 backend/business-service/app/middleware/audit_log.py:45 backend/business-service/app/modules/admin/infrastructure/api/router.py:290. Audit rows have a read interface and a normal insert path. No application append-only or tamper-detection mechanism was identified.",
+    "gap": "Enforce write-only insertion for the application audit writer and verify modification/deletion denial.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "LOG-05",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/audit_log.py:45 backend/business-service/app/middleware/audit_log.py:103. Audit uses an asynchronous background task and logs persistence failures.",
+    "gap": "Persist critical events durably with their business transaction or an outbox.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "LOG-06",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/logging/logger.py:29 backend/business-service/app/logging/logger.py:57 backend/business-service/app/config/settings.py:24. JSON formatter and correlation injection exist; configuration selects formatting.",
+    "gap": "Verify JSON events and confirm redaction, correlation, and app-wide logging configuration.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "LOG-07",
+    "status": "Present unverified",
+    "evidence": "backend/business-service/app/middleware/request_context.py:35 backend/business-service/app/logging/logger.py:17 backend/business-service/app/middleware/audit_log.py:92. Request context propagates request and correlation IDs to responses and audit records.",
+    "gap": "Validate accepted incoming ID shape and test propagation on success and errors.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "LOG-08",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/error_handler.py:95 backend/business-service/app/middleware/error_handler.py:100 backend/business-service/app/middleware/audit_log.py:92 frontend/src/routes/login.tsx:50. Audit metadata excludes request body in the inspected path. Error logging can include full URLs or driver errors.",
+    "gap": "Redact token-bearing query parameters and sensitive driver diagnostics at the logger boundary.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "LOG-09",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/main.py:413 backend/business-service/app/middleware/error_handler.py:53 backend/business-service/app/middleware/error_handler.py:98. FastAPI installs global exception handlers for domain, driver, and unexpected errors.",
+    "gap": "Keep stable public messages and regress exception paths with synthetic inputs.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "LOG-10",
+    "status": "Partial",
+    "evidence": "backend/business-service/app/middleware/auth_enforcement.py:114 backend/business-service/app/security/router.py:282 backend/business-service/app/security/oidc.py:77 backend/business-service/app/modules/notification/infrastructure/api/router.py:50. OIDC and refresh reject absent configuration; auth middleware can pass through bearer presence alone.",
+    "gap": "Prove invalid credentials, missing config and downstream errors fail closed for every protected path.",
+    "priority": "High",
+    "tests": "Prior local backend run passed simulated OIDC state and signed-token tests at backend/business-service/tests/test_staff_oidc.py:25 and backend/business-service/tests/test_staff_oidc.py:42. No live provider verification or audit rerun."
+  },
+  {
+    "id": "TEST-01",
+    "status": "Missing",
+    "evidence": ".github/workflows/ci.yml:46 .github/workflows/ci.yml:60. CI runs Ruff and pytest. No Bandit job was identified in repository workflows.",
+    "gap": "Introduce a reviewed Bandit baseline and a documented triage threshold.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "TEST-02",
+    "status": "Missing",
+    "evidence": ".github/workflows/ci.yml:60 .github/workflows/ci.yml:88. Python and JavaScript lint checks exist; no Semgrep workflow was identified.",
+    "gap": "Add a scoped source scan and review findings by application risk.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "TEST-03",
+    "status": "Missing",
+    "evidence": ".github/workflows/ci.yml:46 backend/business-service/requirements.txt:1. Python dependencies are declared and installed in CI. No dependency audit step was identified.",
+    "gap": "Add a dependency vulnerability audit with a remediation policy.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "TEST-04",
+    "status": "Missing",
+    "evidence": ".github/workflows/ci.yml:83 frontend/package-lock.json:1. Frontend dependencies use npm and a lockfile; CI has no explicit npm advisory audit step.",
+    "gap": "Add an advisory audit and distinguish runtime from development findings.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "TEST-05",
+    "status": "Missing",
+    "evidence": ".gitignore:8 backend/business-service/app/config/settings.py:104 .github/workflows/ci.yml:46. Env patterns are ignored. No tracked-file secret scanning workflow was identified.",
+    "gap": "Add redacted tracked-file scanning and a rotation process for confirmed leaks.",
+    "priority": "High",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "TEST-06",
+    "status": "Verified",
+    "evidence": "docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138 docs/enterprise-readiness/02-database/alembic-migration-history.md:174 backend/business-service/tests/test_stock_adjustment_validation.py:61. Prior isolated work exercised login, authorization and inventory validation. This audit did not run it again.",
+    "gap": "Maintain repeatable read-only and rollback-safe test fixtures by control.",
+    "priority": "Medium",
+    "tests": "Prior isolated login/protected-route checks at docs/enterprise-readiness/00-environment-setup/baseline-verification.md:138 and 27 synthetic PostgreSQL stock-adjustment cases during the preceding implementation. No audit rerun."
+  },
+  {
+    "id": "TEST-07",
+    "status": "Missing",
+    "evidence": ".github/workflows/ci.yml:97 docs/enterprise-readiness/WMS_Code_Security_Tracker.html:3. Build validation exists. No completed isolated ZAP/Burp run or workflow was identified.",
+    "gap": "Decide on an isolated authenticated passive baseline in a separately approved runtime phase.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  },
+  {
+    "id": "TEST-08",
+    "status": "Verified",
+    "evidence": "backend/business-service/tests/test_stock_adjustment_validation.py:20 backend/business-service/tests/test_stock_adjustment_validation.py:61. Adjustment regression tests assert 422 and no inventory query for invalid inputs. OIDC tests cover invalid claims.",
+    "gap": "Expand the verified negative-input pattern to other request DTOs.",
+    "priority": "Medium",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "TEST-09",
+    "status": "Partial",
+    "evidence": "frontend/tests/auth.test.tsx:41 backend/business-service/app/security/dependencies.py:558 docs/enterprise-readiness/00-environment-setup/baseline-verification.md:146. Client role helper tests and prior admin checks exist. Prior baseline calls out missing cross-role evidence.",
+    "gap": "Add server-side low-role and cross-resource denial tests for critical endpoints.",
+    "priority": "High",
+    "tests": "Client helper tests at frontend/tests/auth.test.tsx:10 and frontend/tests/auth.test.tsx:41 were present and passed in a prior run. They do not establish backend authorization or full browser lifecycle coverage."
+  },
+  {
+    "id": "TEST-10",
+    "status": "Verified",
+    "evidence": "backend/business-service/tests/test_health_and_security.py:35 backend/business-service/tests/test_staff_oidc.py:25 backend/business-service/tests/test_staff_refresh.py:18. Existing tests cover Argon2/legacy, OIDC and refresh replay. Prior executions covered these limited paths.",
+    "gap": "Add lockout, supplier, logout/refresh concurrency, and production-like guard tests.",
+    "priority": "Medium",
+    "tests": "Prior local test runs covered Argon2id/legacy verification at backend/business-service/tests/test_health_and_security.py:35, simulated OIDC at backend/business-service/tests/test_staff_oidc.py:25 and SQLite refresh replay at backend/business-service/tests/test_staff_refresh.py:18. No audit rerun."
+  },
+  {
+    "id": "TEST-11",
+    "status": "Partial",
+    "evidence": ".github/workflows/ci.yml:64 backend/business-service/tests/test_stock_adjustment_validation.py:61 backend/business-service/tests/test_staff_refresh.py:18. CI runs backend and frontend tests; current working tree adds security-specific cases.",
+    "gap": "Require approved security suites and PostgreSQL integration coverage where real transactions matter.",
+    "priority": "High",
+    "tests": "Prior isolated stock-adjustment run exercised actual PostgreSQL requests in rollback-only transactions, including success, rejected inputs, late failure and SQL classification. Regression source at backend/business-service/tests/test_stock_adjustment_validation.py:61. No audit rerun."
+  },
+  {
+    "id": "TEST-12",
+    "status": "Partial",
+    "evidence": "docs/PHASE_0_ARCHITECTURE_DISCOVERY_REPORT.md:195 docs/PHASE_0_ARCHITECTURE_DISCOVERY_REPORT.md:247 docs/enterprise-readiness/WMS_Code_Security_Tracker.html:3. Architecture describes app boundaries and auth routing. A maintained abuse-case threat model was not identified.",
+    "gap": "Map principals, data flows, trust boundaries and abuse cases to the tracker IDs.",
+    "priority": "Medium",
+    "tests": "No matching executed evidence located. Not executed in this audit."
+  }
+]

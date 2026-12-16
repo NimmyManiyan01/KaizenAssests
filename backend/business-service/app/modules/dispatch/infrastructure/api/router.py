@@ -318,6 +318,10 @@ async def get_dispatch(
     order = await uc.get_dispatch(dispatch_id)
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dispatch order not found")
+    if (_user.raw_claims.get("account_role") == "SITE_MANAGER"
+            and order.warehouse_id not in {"ASSEMBLY", "ASSEMBLY-WH"}
+            and order.dispatch_type != "SUPPLIER_FINISHED_GOODS"):
+        raise HTTPException(status_code=404, detail="Dispatch order not found")
     drivers, vehicles = await _dispatch_party_names(db, [order])
     return _to_dispatch_dto(order, driver_name=drivers.get(str(order.driver_id)), vehicle_number=vehicles.get(str(order.vehicle_id)))
 

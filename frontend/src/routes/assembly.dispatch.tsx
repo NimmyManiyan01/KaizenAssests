@@ -1,28 +1,38 @@
+import { displayAssemblyMaterial, displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { SiteOperationFilters } from "@/components/wms/site-operation-filters";
+import { useSiteOperationFilters } from "@/lib/site-operation-filters";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, Search } from "lucide-react";
 import { PackageQrActions } from "@/components/wms/package-qr-actions";
+import { FinishedGoodsQrDialog } from "@/components/wms/finished-goods-qr-dialog";
 import { toast } from "sonner";
 import { AppShell } from "@/components/wms/app-shell";
 import { FgQrInput } from "@/components/wms/fg-qr-input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { DialogClose } from "@/components/ui/dialog";
 import { api } from "@/lib/api-client";
 import { requireRole } from "@/lib/auth-utils";
 
 type Batch = {
   finished_goods_id: string;
+  dispatch_item_id?: string;
   batch_number?: string;
   quantity: number;
   status: string;
   qr_code?: string;
 };
 type Pickup = {
+  source_package_codes?: string[];
   id: string;
   fg_id?: string | null;
+  main_fg_id?: string | null;
   request_number: string;
+  assembly_unit_code?: string | null;
+  sections?: { loaded_by?: string | null }[];
   supplier_name?: string;
   product_name: string;
   product_code: string;
@@ -119,6 +129,8 @@ export const Route = createFileRoute("/assembly/dispatch")({
 });
 
 function AssemblyDispatchPage() {
+  const siteFilters = useSiteOperationFilters();
+  const readOnly = siteFilters.role === "SITE_MANAGER";
   const [requests, setRequests] = useState<Pickup[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -129,6 +141,7 @@ function AssemblyDispatchPage() {
     setPage(1);
   }, [search, filter]);
   const [selectedId, setSelectedId] = useState("");
+  const [genealogyFgId, setGenealogyFgId] = useState<string | null>(null);
   const [dispatch, setDispatch] = useState<any>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -264,6 +277,9 @@ function AssemblyDispatchPage() {
   const ready =
     status === "READY_FOR_GATE_EXIT" || (!completed && terminalStatuses.includes(status));
   const items: any[] = dispatch?.items || [];
+  const packedQr = items.find((item) => item.package_number)?.package_number;
+  const packedItemIds = new Set(items.filter((item) => packedQr && item.package_number === packedQr).map((item) => item.id));
+  const packedGoods = selected?.allocated_batches?.filter((batch) => batch.dispatch_item_id && packedItemIds.has(batch.dispatch_item_id)) ?? [];
   const batches = (selected?.allocated_batches || []).filter((batch) =>
     ["ALLOCATED", "LOADED"].includes(batch.status),
   );
@@ -292,19 +308,16 @@ function AssemblyDispatchPage() {
       filter === "ALL" ||
       (filter === "COMPLETE" ? done : !done && String(fgDispatchStep(request)) === filter);
     return (
-      matches &&
+      matches && siteFilters.matches(request, ...(request.sections ?? []).map((section) => section.loaded_by)) &&
       [
+        ...(request.source_package_codes ?? []),
         request.request_number,
         request.supplier_name,
         request.product_name,
         request.product_code,
         request.vehicle_number,
         request.driver_name,
-      ].some((value) =>
-        String(value || "")
-          .toLowerCase()
-          .includes(search.trim().toLowerCase()),
-      )
+      ].some((value) => matchesMaterialDisplay(value, search))
     );
   });
   const pageCount = Math.max(1, Math.ceil(visible.length / 10));
@@ -327,6 +340,7 @@ function AssemblyDispatchPage() {
       }
     >
       <div className="min-w-0 space-y-5">
+        <SiteOperationFilters filters={siteFilters} actors={requests.flatMap((row) => (row.sections ?? []).map((section) => section.loaded_by))} actorLabel="Loaded by" />
         {error && (
           <p
             role="alert"
@@ -432,7 +446,7 @@ function AssemblyDispatchPage() {
                       <td className="px-4 py-3">
                         {request.product_name}
                         <span className="block mt-1 text-muted-foreground font-mono">
-                          {request.product_code}
+                          {displayAssemblyMaterial(request.product_code, request.source_package_codes)}
                         </span>
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap tabular-nums">
@@ -474,7 +488,7 @@ function AssemblyDispatchPage() {
                             setSelectedId(request.id);
                           }}
                         >
-                          {dispatchAction(request)}
+                          {readOnly ? "View" : dispatchAction(request)}
                         </Button>
                       </td>
                     </tr>
@@ -546,7 +560,7 @@ function AssemblyDispatchPage() {
                 <h2 className="font-semibold">{selected.request_number}</h2>
               </div>
               <span className="text-xs text-muted-foreground">
-                {selected.product_name} / {selected.quantity} {selected.uom}
+                {displayAssemblyMaterial(selected.product_code, selected.source_package_codes)} · {selected.product_name} / {selected.quantity} {selected.uom}
               </span>
             </div>
             <ol aria-label="FG dispatch steps" className="flex flex-wrap gap-3 text-xs">
@@ -571,6 +585,8 @@ function AssemblyDispatchPage() {
                 ["Driver Contact", selected.driver_contact],
                 ["Gate Pass", selected.gate_pass_number],
                 ["Gate Status", selected.gate_pass_status?.replaceAll("_", " ")],
+                ["Assembly unit", selected.assembly_unit_code],
+                ["Loaded by", [...new Set(selected.sections?.flatMap((section) => section.loaded_by ? [section.loaded_by] : []))].join(", ")],
               ].map(([label, value]) => (
                 <div key={label}>
                   <dt className="text-muted-foreground">{label}</dt>
@@ -578,8 +594,38 @@ function AssemblyDispatchPage() {
                 </div>
               ))}
             </dl>
+            {(selected.fg_id || !!selected.allocated_batches?.length) && (
+              <div className="space-y-2">
+                <h3 className="text-sm font-semibold">Dispatch QR labels and genealogy</h3>
+                <div className="flex flex-wrap gap-2">
+                  {selected.fg_id ? (
+                    <Button variant="outline" onClick={() => setGenealogyFgId(selected.fg_id!)}>
+                      View {selected.main_fg_id || "Finished Goods"} QRs
+                    </Button>
+                  ) : selected.allocated_batches?.map((batch) => (
+                    <Button key={batch.finished_goods_id} variant="outline" onClick={() => setGenealogyFgId(batch.finished_goods_id)}>
+                      View {batch.batch_number || "Finished Goods"} QR
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
             {detailLoading ? (
               <p className="text-sm text-muted-foreground">Loading selected dispatch...</p>
+            ) : readOnly ? (
+              <div className="space-y-2 rounded-xl border p-4 text-sm">
+                <p><strong>Dispatch status:</strong> {(dispatch?.status || selected.dispatch_status || selected.status).replaceAll("_", " ")}</p>
+                {selected.allocated_batches?.map((batch) => (
+                  <p key={batch.finished_goods_id}>
+                    {batch.batch_number || "Finished goods batch"} ? {batch.quantity} {selected.uom} ? {batch.status}
+                  </p>
+                ))}
+                {dispatch?.items?.map((item: { id: string; material_name: string; quantity_picked: number; quantity_packed: number; quantity_loaded: number }) => (
+                  <p key={item.id}>
+                    {displayMaterialCode(item.material_name)} ? {item.quantity_picked} picked ? {item.quantity_packed} packed ? {item.quantity_loaded} loaded
+                  </p>
+                ))}
+              </div>
             ) : completed ? (
               <p className="text-sm font-semibold">
                 {selected.status === "CANCELLED" || selected.workflow_status === "CANCELLED"
@@ -673,7 +719,7 @@ function AssemblyDispatchPage() {
                                   : "Scan required"}
                               </td>
                               <td className="p-3 text-right">
-                                <PackageQrActions packageNumber={batch.qr_code} title="Finished Goods QR" buttonLabel="View FG QR" />
+                                <Button variant="outline" size="sm" onClick={() => setGenealogyFgId(batch.finished_goods_id)}>View FG QR</Button>
                               </td>
                             </tr>
                           ))}
@@ -844,7 +890,19 @@ function AssemblyDispatchPage() {
                       >
                         Verify & Load QR
                       </Button>
-                      <PackageQrActions packageNumber={items.find((item) => item.package_number)?.package_number} />
+                      <PackageQrActions packageNumber={packedQr}>
+                        {!!packedGoods.length && (
+                          <div className="flex flex-wrap gap-2">
+                            {packedGoods.map((batch) => (
+                              <DialogClose asChild key={batch.finished_goods_id}>
+                                <Button variant="outline" size="sm" onClick={() => setGenealogyFgId(batch.finished_goods_id)}>
+                                  Genealogy · {batch.batch_number || "Finished Good"}
+                                </Button>
+                              </DialogClose>
+                            ))}
+                          </div>
+                        )}
+                      </PackageQrActions>
                       <Button
                         className="rounded-xl"
                         disabled={
@@ -869,6 +927,7 @@ function AssemblyDispatchPage() {
             )}
           </section>
         )}
+        {genealogyFgId && <FinishedGoodsQrDialog key={genealogyFgId} fgId={genealogyFgId} onClose={() => setGenealogyFgId(null)} />}
       </div>
     </AppShell>
   );

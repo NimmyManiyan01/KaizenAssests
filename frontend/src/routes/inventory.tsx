@@ -1,11 +1,15 @@
+import { displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { formatIstDateTime } from "@/lib/ist-date-time";
+import { PreassemblyExceptionsPanel } from "@/components/wms/preassembly-inspection";
 import { PutawayBatchTable, type PutawayView } from "@/components/wms/putaway-batch-table";
-import { canAssignPutaway, canScanPutaway, assignedPutawayLocations, unassignedPutawayQuantity, isAssignableRack } from "@/lib/putaway-task-selection";
+import { canAssignPutaway, canScanPutaway, assignedPutawayLocations, unassignedPutawayQuantity, isAssignableRack, isRackCapacityUomCompatible, matchesPutawayZone } from "@/lib/putaway-task-selection";
 import { Label } from "@/components/ui/label";
 import { RackOccupancyCards } from "@/components/wms/rack-occupancy-cards";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { inventoryHelp } from "@/lib/information-help";
 import { createFileRoute, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { componentStock, groupInventoryPackages, type InventoryComponent, type PackageComponentStock } from "@/lib/inventory-packages";
 import {
   Boxes,
   Search,
@@ -20,6 +24,7 @@ import {
   QrCode,
   ListOrdered,
   Plus,
+  Pencil,
   Eye,
   Scan,
   Camera,
@@ -94,7 +99,7 @@ const formatApiDateTime = (value?: string | null) => {
   if (!value) return "—";
   const normalized = value.includes("T") ? value : value.replace(" ", "T");
   const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
-  return new Date(hasTimezone ? normalized : `${normalized}Z`).toLocaleString();
+  return formatIstDateTime(hasTimezone ? normalized : `${normalized}Z`);
 };
 
 function SimpleWarehouseModule() {
@@ -163,7 +168,6 @@ function SimpleWarehouseModule() {
   const [putawayBatchFilter, setPutawayBatchFilter] = useState("ALL");
   // Search & Filter States
   const [invSearch, setInvSearch] = useState("");
-  const [invWarehouseFilter, setInvWarehouseFilter] = useState("ALL");
   const [invStatusFilter, setInvStatusFilter] = useState("ALL");
   useEffect(() => {
     if (typeof searchParams.search !== "string") return;
@@ -220,7 +224,7 @@ function SimpleWarehouseModule() {
   const [newZoneForm, setNewZoneForm] = useState({ zone_code: "", zone_name: "" });
   const [firstWarehouse, setFirstWarehouse] = useState({ name: "", location: "" });
   const [newBinForm, setNewBinForm] = useState({ zone_id: "" });
-  const [newBinRows, setNewBinRows] = useState<[{ rack: string; position: string; capacity: string; capacity_uom: string; bin_code: string }]>([{ rack: "", position: "", capacity: "", capacity_uom: "PCS", bin_code: "" }]);
+  const [newBinRows, setNewBinRows] = useState<[{ rack: string; position: string; capacity: string; capacity_uom: string; bin_code: string }]>([{ rack: "", position: "", capacity: "1", capacity_uom: "PCS", bin_code: "" }]);
   const [viewBinQrModal, setViewBinQrModal] = useState<any>(null);
   const [binQrImage, setBinQrImage] = useState<string | null>(null);
   const [deleteZoneTarget, setDeleteZoneTarget] = useState<any | null>(null);
@@ -312,20 +316,35 @@ function SimpleWarehouseModule() {
     if (!quiet) setLoading(true);
     try {
       const [
-        putawaysRes,
-        inventoryRes,
-        warehouseConfigurationRes,
-        materialCatalogRes,
-        assemblyRequestsRes,
-        assemblyPickingTasksRes,
-      ] = await Promise.all([
+        putawaysResult,
+        inventoryResult,
+        warehouseConfigurationResult,
+        materialCatalogResult,
+        assemblyRequestsResult,
+        assemblyPickingTasksResult,
+      ] = await Promise.allSettled([
         api.getPutawayTasks(),
-        api.getWarehouseInventorySummary(),
+        (async () => {
+          const rows: any[] = [];
+          const pageSize = 200;
+          for (let offset = 0; ; offset += pageSize) {
+            const page = await api.getWarehouseInventorySummary({ limit: pageSize, offset, include_package: true });
+            rows.push(...page);
+            if (page.length < pageSize) return rows;
+          }
+        })(),
         api.getWarehouses(),
         api.getMaterialComponents(),
         api.getAssemblyMaterialRequests(),
         api.getAssemblyPickingTasks(),
       ]);
+      if (putawaysResult.status === "rejected") throw putawaysResult.reason;
+      const putawaysRes = putawaysResult.value;
+      const inventoryRes = inventoryResult.status === "fulfilled" ? inventoryResult.value : [];
+      const warehouseConfigurationRes = warehouseConfigurationResult.status === "fulfilled" ? warehouseConfigurationResult.value : [];
+      const materialCatalogRes = materialCatalogResult.status === "fulfilled" ? materialCatalogResult.value : [];
+      const assemblyRequestsRes = assemblyRequestsResult.status === "fulfilled" ? assemblyRequestsResult.value : [];
+      const assemblyPickingTasksRes = assemblyPickingTasksResult.status === "fulfilled" ? assemblyPickingTasksResult.value : [];
 
       let normalizedPutawayTasks = (Array.isArray(putawaysRes) ? putawaysRes : []).filter(
         (task: any, index: number, tasks: any[]) => {
@@ -348,82 +367,9 @@ function SimpleWarehouseModule() {
           );
         },
       );
-      // Reconcile legacy task rows against the saved GRN batches. This keeps
-      // old duplicate posting attempts out of the queue without deleting
-      // historical records.
-      const grnKeys = Array.from(
-        new Set(
-          normalizedPutawayTasks
-            .map((task: any) => task.grn_number || task.grnNumber || task.grn_id)
-            .filter((value: any) => value),
-        ),
-      );
-      const canonicalByGrnMaterial = new Map<string, Set<string>>();
-      const canonicalMaterialsByGrn = new Map<string, Set<string>>();
-      await Promise.all(
-        grnKeys.map(async (grnKey) => {
-          try {
-            const detail = await api.getGrnDetail(String(grnKey));
-            if (!detail || !Array.isArray(detail.lines)) return;
-            const canonicalMaterials = new Set<string>();
-            const identityKeys = Array.from(new Set([
-              String(grnKey),
-              String(detail?.grn_id || ""),
-              String(detail?.grn_number || ""),
-            ].filter(Boolean)));
-            for (const line of Array.isArray(detail?.lines) ? detail.lines : []) {
-              const itemCode = String(line.item_code || line.material_code || "")
-                .trim()
-                .toUpperCase();
-              if (!itemCode) continue;
-              const approved = Number(line.quality_approved_quantity ?? line.good_quantity ?? 0);
-              if (!(approved > 0)) continue;
-              canonicalMaterials.add(itemCode);
-              let remaining = approved;
-              const allowed = new Set<string>();
-              for (const batch of [...(Array.isArray(line.batches) ? line.batches : [])].sort(
-                (a: any, b: any) =>
-                  String(a.created_at || "").localeCompare(String(b.created_at || "")),
-              )) {
-                const batchNumber = String(batch.batch_number || "")
-                  .trim()
-                  .toUpperCase();
-                const quantity = Number(batch.batch_quantity || 0);
-                if (!batchNumber || allowed.has(batchNumber) || remaining <= 0 || quantity <= 0)
-                  continue;
-                allowed.add(batchNumber);
-                remaining -= Math.min(quantity, remaining);
-              }
-              if (allowed.size > 0) {
-                for (const identityKey of identityKeys) {
-                  canonicalByGrnMaterial.set(`${identityKey}:${itemCode}`, allowed);
-                }
-              }
-            }
-            for (const identityKey of identityKeys) {
-              canonicalMaterialsByGrn.set(identityKey, canonicalMaterials);
-            }
-          } catch {
-            // The task endpoint remains the source if a legacy GRN cannot be read.
-          }
-        }),
-      );
-      normalizedPutawayTasks = normalizedPutawayTasks.filter((task: any) => {
-        const grnKey = String(task.grn_number || task.grnNumber || task.grn_id || "");
-        const itemCode = String(task.item_code || task.material_code || "")
-          .trim()
-          .toUpperCase();
-        const canonicalMaterials = canonicalMaterialsByGrn.get(grnKey);
-        if (canonicalMaterials && !canonicalMaterials.has(itemCode)) return false;
-        const batch = String(task.batch_number || task.batchNumber || "")
-          .trim()
-          .toUpperCase();
-        if (!batch || !task.grn_id) return true;
-        const allowed = canonicalByGrnMaterial.get(
-          `${grnKey}:${itemCode}`,
-        );
-        return !allowed || allowed.has(batch);
-      });
+      // The storage API reconciles tasks against persisted GRN lines and batches.
+      // Keep its authorized result authoritative; a second client-side filter can
+      // hide valid tasks when legacy accepted-quantity fields differ.
       setPutawayTasks(normalizedPutawayTasks);
       const assemblyRequests = (
         Array.isArray(assemblyRequestsRes) ? assemblyRequestsRes : []
@@ -444,6 +390,13 @@ function SimpleWarehouseModule() {
       );
       setMaterialRequests(assemblyRequests);
       const stockRows = Array.isArray(inventoryRes) ? inventoryRes : [];
+      const balancesByCode = new Map<string, any[]>();
+      for (const row of stockRows) {
+        const code = String(row.material_code || row.code || "").trim().toUpperCase();
+        const balances = balancesByCode.get(code) ?? [];
+        balances.push(row);
+        balancesByCode.set(code, balances);
+      }
       const stockCodes = new Set(
         stockRows.map((row: any) => String(row.material_code || row.code || "").toUpperCase()),
       );
@@ -478,8 +431,15 @@ function SimpleWarehouseModule() {
         rowsToRefresh.map(async (row: any) => {
           const code = row.material_code || row.code;
           if (!code) return row;
+          const balances = balancesByCode.get(String(code).trim().toUpperCase()) ?? [];
+          if (row.package?.child) {
+            const stock = componentStock(row.package.child, balances);
+            return { ...row, warehouse_balances: balances, storage_locations: balances,
+              available: stock.available, available_quantity: stock.available,
+              total_quantity: stock.onHand, on_hand_quantity: stock.onHand };
+          }
           try {
-            const detail = await api.getMaterialInventoryDetail(String(code));
+            const detail = await api.getMaterialInventoryDetail(String(code), true);
             const summary = detail?.summary || {};
             const storageLocations = Array.isArray(detail?.locations) ? detail.locations : [];
             const firstLocation = storageLocations[0] || null;
@@ -494,6 +454,8 @@ function SimpleWarehouseModule() {
               .sort((a: any, b: any) => String(a.received_at || "").localeCompare(String(b.received_at || "")));
             return {
               ...row,
+              package: detail?.package,
+              warehouse_balances: balances,
               available: summary.available_stock ?? row.available,
               available_quantity: summary.available_stock ?? row.available_quantity,
               total_quantity: summary.total_stock ?? row.total_quantity,
@@ -669,20 +631,24 @@ function SimpleWarehouseModule() {
       )
     : 0;
   const assignPutawayUom = String(assignPutawayTask?.uom || "PCS").toUpperCase();
-  const eligibleAssignZoneIds = useMemo(
-    () =>
-      new Set(
-        allFlattenedBins
-          .filter(
-            (bin) =>
-              bin.warehouse_ref_id === assignWarehouseRefId &&
-              isAssignableRack(bin.status) &&
-              String(bin.rack_capacity?.capacity_uom || "PCS").toUpperCase() === assignPutawayUom,
-          )
-          .map((bin) => bin.zone_id)
-          .filter(Boolean),
-      ),
-    [allFlattenedBins, assignPutawayUom, assignWarehouseRefId],
+  const assignablePutawayZoneIds = useMemo(
+    () => new Set(zones.filter((zone) =>
+      zone.warehouse_ref_id === assignWarehouseRefId &&
+      (!zone.status || String(zone.status).toUpperCase() === "ACTIVE") &&
+      matchesPutawayZone(assignPutawayTask, zone) &&
+      allFlattenedBins.some((bin) => bin.zone_id === zone.id && isAssignableRack(bin.status) &&
+        isRackCapacityUomCompatible(bin.rack_capacity?.capacity_uom, assignPutawayUom)),
+    ).map((zone) => zone.id)),
+    [allFlattenedBins, assignPutawayTask, assignPutawayUom, assignWarehouseRefId, zones],
+  );
+  const compatiblePutawayRackBins = useMemo(
+    () => allFlattenedBins.filter((bin) =>
+      bin.warehouse_ref_id === assignWarehouseRefId &&
+      bin.zone_id === assignZoneId &&
+      isAssignableRack(bin.status) &&
+      isRackCapacityUomCompatible(bin.rack_capacity?.capacity_uom, assignPutawayUom),
+    ),
+    [allFlattenedBins, assignPutawayUom, assignWarehouseRefId, assignZoneId],
   );
 
   // Action: Assign Storage Location to Putaway Task
@@ -735,11 +701,12 @@ function SimpleWarehouseModule() {
           (bin) =>
             bin.warehouse_ref_id === targetWarehouseId &&
             isAssignableRack(bin.status) &&
-            String(bin.rack_capacity?.capacity_uom || "PCS").toUpperCase() === taskUom,
+            isRackCapacityUomCompatible(bin.rack_capacity?.capacity_uom, taskUom),
         )
         .map((bin) => bin.zone_id),
     );
-    const destinationZoneId = compatibleZoneIds.has(task.destination_zone_id)
+    const destinationZone = zones.find((zone) => zone.id === task.destination_zone_id);
+    const destinationZoneId = destinationZone && matchesPutawayZone(task, destinationZone) && compatibleZoneIds.has(task.destination_zone_id)
       ? task.destination_zone_id
       : "";
     const destinationBinId = allFlattenedBins.some(
@@ -747,7 +714,7 @@ function SimpleWarehouseModule() {
         bin.id === task.destination_bin_id &&
         bin.zone_id === destinationZoneId &&
         isAssignableRack(bin.status) &&
-        String(bin.rack_capacity?.capacity_uom || "PCS").toUpperCase() === taskUom,
+        isRackCapacityUomCompatible(bin.rack_capacity?.capacity_uom, taskUom),
     )
       ? task.destination_bin_id
       : "";
@@ -793,8 +760,6 @@ function SimpleWarehouseModule() {
   const pickupMaterialQrValue =
     pickupToConfirm?.material_qr ||
     pickupToConfirm?.confirmation?.material_qr ||
-    (pickupToConfirm?.batch_number ? `QR-BATCH-${pickupToConfirm.batch_number}` : "") ||
-    pickupToConfirm?.material_code ||
     "";
   const pickupRackQrValue =
     pickupToConfirm?.pick_location ||
@@ -1029,7 +994,7 @@ function SimpleWarehouseModule() {
     )
       return;
     void Promise.allSettled([
-      api.resolveGrnQr(putawayScan.materialQr.trim()),
+      api.resolveGrnQr(putawayScan.materialQr, scanPutawayTask.id),
       api.resolveBinQr((putawayScan.binQr || "").trim(), scanPutawayTask.destination_warehouse_ref_id),
     ])
       .then(([materialResult, rackResult]) => {
@@ -1098,9 +1063,8 @@ function SimpleWarehouseModule() {
         bin.bin_code === scanPutawayTask.destination_bin_code,
     );
     const previewMaterialQr =
-      putawayScan.materialQr.trim() ||
+      (materialQrVerified ? putawayScan.materialQr : "") ||
       scanPutawayTask.material_qr ||
-      (scanPutawayTask.batch_number ? `QR-BATCH-${scanPutawayTask.batch_number}` : "") ||
       scanPutawayTask.barcode_value ||
       "";
     const previewRackQr =
@@ -1146,7 +1110,7 @@ function SimpleWarehouseModule() {
     }
     setIsSubmitting(true);
     try {
-      const resolved = await api.resolveGrnQr(putawayScan.materialQr.trim());
+      const resolved = await api.resolveGrnQr(putawayScan.materialQr, scanPutawayTask.id);
       if (resolved.putaway_task_id && resolved.putaway_task_id !== scanPutawayTask.id) {
         throw new Error("The scanned material does not match this putaway task.");
       }
@@ -1170,7 +1134,7 @@ function SimpleWarehouseModule() {
       }
       await api.executePutaway({
         task_id: scanPutawayTask.id,
-        grn_qr_code: putawayScan.materialQr.trim(),
+        grn_qr_code: putawayScan.materialQr,
         bin_qr_code: (putawayScan.binQr || "").trim(),
         quantity,
         batch_number: scanPutawayTask.batch_number || undefined,
@@ -1264,7 +1228,7 @@ function SimpleWarehouseModule() {
     try {
       if (pickupToConfirm.assembly_pick_task_id) {
         await api.completeAssemblyPickingTask(pickupToConfirm.assembly_pick_task_id, {
-          material_scan: pickupConfirmation.material_scan.trim(),
+          material_scan: pickupConfirmation.material_scan,
           zone_scan: pickupConfirmation.zone_scan.trim(),
           quantity: Number(pickupConfirmation.quantity),
         });
@@ -1309,7 +1273,7 @@ function SimpleWarehouseModule() {
     try {
       const nextCode = await api.getNextBinCode(zone.id);
       setNewBinForm({ zone_id: zone.id });
-      setNewBinRows([{ rack: nextCode.suggested_rack_code, position: "", capacity: "", capacity_uom: "PCS", bin_code: nextCode.suggested_bin_code }]);
+      setNewBinRows([{ rack: nextCode.suggested_rack_code, position: "", capacity: "1", capacity_uom: "PCS", bin_code: nextCode.suggested_bin_code }]);
     } catch (err: any) {
       toast.error(err.message || "Unable to prepare the next bin code.");
       return;
@@ -1323,12 +1287,16 @@ function SimpleWarehouseModule() {
     setIsSubmitting(true);
     try {
       if (createLocationType === "zone") {
-        const zoneName = newZoneForm.zone_code;
-        if (!newZoneForm.zone_code) {
+        const generatedZoneCode = newZoneForm.zone_code;
+        if (!generatedZoneCode) {
           toast.error("A zone code could not be generated. Close and reopen this form.");
           return;
         }
-        const generatedZoneCode = newZoneForm.zone_code;
+        const zoneName = newZoneForm.zone_name.trim() || generatedZoneCode;
+        if (zoneName.length < 2) {
+          toast.error("Enter at least two characters for the zone name.");
+          return;
+        }
         if (editingZone) {
           await api.updateZone(String(editingZone.id), { zone_name: zoneName });
           toast.success(`Zone ${generatedZoneCode} updated.`);
@@ -1345,7 +1313,7 @@ function SimpleWarehouseModule() {
             } : {}),
           });
           toast.success(
-            `Zone created: ${createdZone?.zone_name || newZoneForm.zone_name} (${createdZone?.zone_code || generatedZoneCode || "auto-generated"})`,
+            `Zone created: ${createdZone?.zone_name || zoneName} (${createdZone?.zone_code || generatedZoneCode})`,
           );
         }
         setNewZoneForm({ zone_code: "", zone_name: "" });
@@ -1411,24 +1379,21 @@ function SimpleWarehouseModule() {
   };
 
   // Filtered Inventory List
+  const inventoryOverview = useMemo(() => groupInventoryPackages(inventorySummary), [inventorySummary]);
   const filteredInventory = useMemo(() => {
-    return inventorySummary.filter((item) => {
-      const matchesSearch =
-        !invSearch ||
-        (item.material_name || item.material || "")
-          .toLowerCase()
-          .includes(invSearch.toLowerCase()) ||
-        (item.material_code || "").toLowerCase().includes(invSearch.toLowerCase()) ||
-        (item.batch_number || item.batch || "").toLowerCase().includes(invSearch.toLowerCase());
-
-      const matchesWarehouse =
-        true;
-
-      const matchesStatus = invStatusFilter === "ALL" || item.status === invStatusFilter;
-
-      return matchesSearch && matchesWarehouse && matchesStatus;
+    const search = invSearch.trim().toLowerCase();
+    return inventoryOverview.filter((item) => {
+      const matchesSearch = [
+        item.material_name || item.material,
+        item.material_code,
+        item.batch_number || item.batch,
+        ...(item.componentStock?.flatMap((component: PackageComponentStock) => [
+          component.name, component.code, component.originalQr, ...component.balances.map((balance) => balance.batch_number),
+        ]) ?? []),
+      ].some((value) => matchesMaterialDisplay(value, search));
+      return matchesSearch && (invStatusFilter === "ALL" || item.status === invStatusFilter);
     });
-  }, [inventorySummary, invSearch, invWarehouseFilter, invStatusFilter]);
+  }, [inventoryOverview, invSearch, invStatusFilter]);
 
   const getInventoryDisplayQuantity = (item: any) => {
     const batches = Array.isArray(item.batch_details) ? item.batch_details : [];
@@ -1445,6 +1410,10 @@ function SimpleWarehouseModule() {
       ? batchTotal
       : (summaryQuantity ?? "—");
   };
+
+  const hasAvailableInventory = (item: any) => item.componentStock
+    ? item.packageStock.available > 0 || item.componentStock.some((component: PackageComponentStock) => component.available > 0)
+    : Number(getInventoryDisplayQuantity(item)) > 0;
 
   const compactInventoryLocation = (value?: string, zoneCode?: string, binCode?: string) => {
     const zone = String(zoneCode || "").trim();
@@ -1465,9 +1434,17 @@ function SimpleWarehouseModule() {
     return raw;
   };
 
-  const getInventoryDisplayLocations = (item: any) => {
+  const getInventoryDisplayLocations = (item: any): string[] => {
+    if (item.componentStock) {
+      return [...new Set<string>(
+        [item.packageStock, ...item.componentStock].flatMap((component: PackageComponentStock) =>
+          component.balances.filter((balance) => Number(balance.on_hand_quantity) > 0 && balance.location_code)
+            .map((balance) => compactInventoryLocation(balance.location_code, balance.zone_code, balance.bin_code)),
+        ),
+      )];
+    }
     const locations = Array.isArray(item.storage_locations) ? item.storage_locations : [];
-    const labels = locations.map((location: any) =>
+    const labels: string[] = locations.map((location: any) =>
       compactInventoryLocation(
         location.location_code || location.location,
         location.zone_code || location.zone_name,
@@ -1496,7 +1473,7 @@ function SimpleWarehouseModule() {
     value: rows.filter((row) => String(row.status || "").toUpperCase() === status).length,
   }));
   const stockChart = inventorySummary.map((item: any) => ({
-    label: String(item.material_code || item.code || item.material_name || "Material"),
+    label: displayMaterialCode(String(item.material_code || item.code || item.material_name || "Material")),
     value: Math.max(0, Number(item.available_quantity ?? item.available ?? 0) || 0),
   })).sort((a, b) => b.value - a.value).slice(0, 7);
   const warehouseKpiCharts = {
@@ -1548,6 +1525,8 @@ function SimpleWarehouseModule() {
       batch_count: group.batches.size,
       material_count: group.materials.size,
       material_names: Array.from(group.materials),
+      component_count: group.tasks.filter((task: any) => task.parent_material_code).length,
+      damage_hold_count: group.tasks.filter((task: any) => task.quality_hold).length,
       batch_details: group.tasks.map((task: any) => ({
         batch_number: task.batch_number || task.batchNumber || "-",
         quantity: task.stored_quantity ?? task.quantity ?? task.received_quantity ?? 0,
@@ -1576,20 +1555,19 @@ function SimpleWarehouseModule() {
   const visiblePutawayMaterials = new Set(visiblePutawayBatches.map((task: any) => task.item_code || task.material_name)).size;
   const visiblePutawayQuantity = visiblePutawayBatches.reduce((total: number, task: any) =>
     total + (putawayView === "assign" ? unassignedPutawayQuantity(task) : Number(task.quantity || 0)), 0);
-  const putawayStage = (status: string) => ["COMPLETED", "STORED"].includes(status)
+  const putawayStage = (status: string) => ["COMPLETED", "PUTAWAY_COMPLETED", "STORED"].includes(status)
     ? "COMPLETED" : ["IN_PROGRESS", "ASSIGNED", "PARTIALLY_COMPLETED"].includes(status) ? "IN_PROGRESS" : "PENDING";
-  const putawayStageCounts = groupedPutawayTasks.reduce((counts, task) => {
+  const putawayStageCounts = putawayTasks.reduce((counts, task) => {
     counts[putawayStage(task.status)] += 1;
     return counts;
   }, { PENDING: 0, IN_PROGRESS: 0, COMPLETED: 0 } as Record<string, number>);
-  // Count receipt groups, including assigned work until every batch is stored.
   const pendingPutawayCount = putawayStageCounts.PENDING + putawayStageCounts.IN_PROGRESS;
   const filteredPutawayTasks = groupedPutawayTasks.filter((task) => {
     const query = putawaySearch.trim().toLowerCase();
     const searchable = [task.grn_number, task.key, ...(task.material_names || []),
       ...task.tasks.flatMap((item: any) => [item.batch_number, item.item_code, ...assignedPutawayLocations(item)])];
-    return (!query || searchable.some((value) => String(value || "").toLowerCase().includes(query)))
-      && (putawayStatus === "ALL" || putawayStage(task.status) === putawayStatus)
+    return (!query || searchable.some((value) => matchesMaterialDisplay(value, query)))
+      && (putawayStatus === "ALL" || task.tasks.some((item: any) => putawayStage(item.status) === putawayStatus))
       && (putawayBatchFilter === "ALL" || (putawayBatchFilter === "MULTIPLE" ? task.batch_count > 1 : task.batch_count === 1));
   });
   const totalAvailableStock = inventorySummary.reduce(
@@ -1659,6 +1637,7 @@ function SimpleWarehouseModule() {
         (movement: any) => movement.movement_type === "PUTAWAY" && movement.batch_lot,
       );
       const movementBatches = putawayMovements.map((movement: any) => ({
+        ...detail?.batches?.find((batch: any) => batch.batch_number === movement.batch_lot),
         batch_number: movement.batch_lot,
         quantity: movement.quantity,
         uom: movement.uom || detail?.summary?.uom,
@@ -1682,20 +1661,18 @@ function SimpleWarehouseModule() {
   const oldestAvailableBatch = selectedInventoryBatches.find((batch: any) =>
     Number(batch.quantity ?? batch.available_quantity ?? 0) > 0,
   );
-  const inventoryBatchQrValue = (batch: any) =>
-    batch.qr_payload || batch.qr_code || batch.material_qr ||
-    (batch.batch_number ? `QR-BATCH-${batch.batch_number}` : selectedInventory?.material_code || "");
+  const inventoryBatchQrValue = (batch: any) => batch.qr_payload || batch.qr_code || "";
   const previewInventoryBatchQr = async (batch: any) => {
     const value = inventoryBatchQrValue(batch);
     if (!value) {
-      toast.error("No material or batch code is available for this QR.");
+      toast.error("There is no saved QR for this batch.");
       return;
     }
     try {
       const image = await QRCode.toDataURL(value, { width: 320, margin: 2 });
       setQrPreview({ title: `Material QR ${batch.batch_number || selectedInventory?.material_code || ""}`.trim(), image });
     } catch {
-      toast.error("Unable to generate the material QR.");
+      toast.error("Unable to render the saved material QR.");
     }
   };
 
@@ -2016,8 +1993,10 @@ function SimpleWarehouseModule() {
                             className="text-left hover:text-indigo-600"
                             onClick={() => openPutawayGroup(t)}
                           >
-                            {t.material_names?.join(", ") || "-"}
-                            {t.material_count > 1 && (
+                            {t.component_count
+                              ? [...new Set(t.tasks.map((task: any) => task.parent_material_code).filter(Boolean))].map(displayMaterialCode).join(", ")
+                              : t.material_names?.join(", ") || "-"}
+                            {!t.component_count && t.material_count > 1 && (
                               <span className="ml-1 text-slate-400">({t.material_count})</span>
                             )}
                           </button>
@@ -2031,11 +2010,12 @@ function SimpleWarehouseModule() {
                               className="h-8 w-full max-w-full justify-center overflow-hidden whitespace-nowrap rounded-lg px-2 text-xs font-medium text-primary"
                               onClick={() => openPutawayGroup(t)}
                             >
-                              {t.batch_count} batch{t.batch_count === 1 ? "" : "es"}
+                              {t.component_count ? `${t.component_count} component tasks` : `${t.batch_count} batch${t.batch_count === 1 ? "" : "es"}`}
                             </Button>
                           ) : (
                             "-"
                           )}
+                          {t.damage_hold_count > 0 && <p className="mt-1 text-center font-sans text-xs text-rose-700">{t.damage_hold_count} on damage hold</p>}
                         </td>
                         <td className="whitespace-nowrap py-3 px-3 font-bold">
                           {t.quantity ?? "—"} {t.uom || ""}
@@ -2094,24 +2074,8 @@ function SimpleWarehouseModule() {
                 </tbody>
               </table>
               </div>
-              <p className="border-t px-3 pt-3 text-sm text-muted-foreground">Showing {filteredPutawayTasks.length} of {groupedPutawayTasks.length} tasks</p>
+              <p className="border-t px-3 pt-3 text-sm text-muted-foreground">Showing {filteredPutawayTasks.length} of {groupedPutawayTasks.length} receipt groups</p>
             </Card>
-            <div role="status" className={cn(
-              "flex items-center gap-3 rounded-xl border p-4",
-              putawayStageCounts.COMPLETED === groupedPutawayTasks.length
-                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                : "border-red-200 bg-red-50 text-red-800",
-            )}>
-              {putawayStageCounts.COMPLETED === groupedPutawayTasks.length
-                ? <CheckCircle2 className="size-6 shrink-0" />
-                : <AlertTriangle className="size-6 shrink-0" />}
-              <div>
-                <p className="font-semibold">{putawayStageCounts.COMPLETED === groupedPutawayTasks.length ? "No putaway tasks pending" : "Putaway tasks require attention"}</p>
-                <p className="text-sm">{putawayStageCounts.COMPLETED === groupedPutawayTasks.length
-                  ? "All currently listed materials have been assigned to storage locations."
-                  : `${groupedPutawayTasks.length - putawayStageCounts.COMPLETED} task(s) still need putaway work.`}</p>
-              </div>
-            </div>
           </TabsContent>
 
           {/* ========================================================================= */}
@@ -2120,9 +2084,9 @@ function SimpleWarehouseModule() {
           <TabsContent value="inventory" className="space-y-6 mt-6">
             <div className="inventory-stock-overview grid gap-4 sm:grid-cols-3">
               {[
-                { label: "Materials tracked", value: inventorySummary.length, Icon: Boxes, tone: "blue" },
-                { label: "In stock", value: inventorySummary.filter((item) => Number(getInventoryDisplayQuantity(item)) > 0).length, Icon: CheckCircle2, tone: "green" },
-                { label: "Out of stock", value: inventorySummary.filter((item) => Number(getInventoryDisplayQuantity(item)) === 0).length, Icon: AlertTriangle, tone: "amber" },
+                { label: "Materials tracked", value: inventoryOverview.length, Icon: Boxes, tone: "blue" },
+                { label: "In stock", value: inventoryOverview.filter(hasAvailableInventory).length, Icon: CheckCircle2, tone: "green" },
+                { label: "Out of stock", value: inventoryOverview.filter((item) => !hasAvailableInventory(item)).length, Icon: AlertTriangle, tone: "amber" },
               ].map(({ label, value, Icon, tone }) => (
                 <div key={label} className="inventory-stock-summary" data-tone={tone}>
                   <div className="inventory-stock-summary-icon"><Icon className="size-6" /></div>
@@ -2133,7 +2097,7 @@ function SimpleWarehouseModule() {
             <Card className="inventory-stock-card space-y-4 border-sky-200 bg-gradient-to-br from-sky-50/80 via-white to-cyan-50/50 p-5 shadow-sm dark:border-sky-900/60 dark:bg-sky-950/20">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div><h2 className="text-lg font-semibold">Stock overview</h2><p className="mt-1 text-sm text-muted-foreground">Material availability and storage locations</p></div>
-                <span className="text-sm text-muted-foreground">{filteredInventory.length} of {inventorySummary.length} materials</span>
+                <span className="text-sm text-muted-foreground">{filteredInventory.length} of {inventoryOverview.length} materials</span>
               </div>
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
                 <div className="relative w-full sm:max-w-lg sm:flex-1">
@@ -2155,7 +2119,7 @@ function SimpleWarehouseModule() {
                     <tr className="border-b border-sky-200 bg-sky-100/70 text-sky-950 uppercase dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-100">
                       <th className="py-2.5 px-3">Material Code</th>
                       <th className="py-2.5 px-3">Material Name</th>
-                      <th className="py-2.5 px-3">Batches</th>
+                      <th className="py-2.5 px-3">Sub-materials / batches</th>
                       <th className="py-2.5 px-3">Available<InformationTooltip help="inventory" /></th>
                       <th className="py-2.5 px-3">Location</th>
                       <th className="sticky right-0 bg-muted py-2.5 px-3 text-center">Actions</th>
@@ -2172,13 +2136,15 @@ function SimpleWarehouseModule() {
                       filteredInventory.map((item, idx) => (
                         <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-slate-900/50">
                           <td className="py-3 px-3 font-mono font-semibold text-indigo-600">
-                            {item.material_code || "-"}
+                            {displayMaterialCode(item.material_code || "-")}
                           </td>
                           <td className="py-3 px-3 font-medium text-slate-900 dark:text-slate-100">
-                            {item.material_name || item.material}
+                            {displayMaterialCode(item.material_name || item.material)}
                           </td>
                           <td className="py-3 px-3 text-slate-600">
-                            {(() => {
+                            {item.componentStock ? (
+                              <Badge variant="outline">{item.package?.components ? `${item.componentStock.length} sub-materials` : "Sub-materials"}</Badge>
+                            ) : (() => {
                               const batchCodes = Array.isArray(item.batch_details)
                                 ? item.batch_details.map((batch: any) => String(batch.batch_number || "")).filter(Boolean)
                                 : [
@@ -2194,8 +2160,13 @@ function SimpleWarehouseModule() {
                               ) : "—";
                             })()}
                           </td>
-                          <td className={`py-3 px-3 font-semibold tabular-nums ${Number(getInventoryDisplayQuantity(item)) > 0 ? "text-emerald-700" : "text-amber-700"}`}>
-                            {getInventoryDisplayQuantity(item)} {item.uom || ""}
+                          <td className={`py-3 px-3 font-semibold tabular-nums ${hasAvailableInventory(item) ? "text-emerald-700" : "text-amber-700"}`}>
+                            {item.componentStock ? (
+                              <>
+                                <div>{item.componentStock.filter((component: PackageComponentStock) => component.available > 0).length} sub-materials in stock</div>
+                                {item.packageStock.available > 0 && <div>{item.packageStock.available} SET</div>}
+                              </>
+                            ) : <>{getInventoryDisplayQuantity(item)} {item.uom || ""}</>}
                           </td>
                           <td className="py-3 px-3">
                             <div className="flex flex-wrap gap-1.5">
@@ -2213,6 +2184,25 @@ function SimpleWarehouseModule() {
                               onClick={() => {
                                 setSelectedInventoryBatchCode(null);
                                 setSelectedInventory(item);
+                                if (item.componentStock) {
+                                  if (!item.package?.components) {
+                                    void api.getMaterialInventoryDetail(item.material_code, true).then((detail) => {
+                                      const manifest: InventoryComponent[] | undefined = detail?.package?.components;
+                                      if (!manifest) return;
+                                      const existing = new Map<string, PackageComponentStock>(
+                                        item.componentStock.map((component: PackageComponentStock) => [component.code, component]),
+                                      );
+                                      setSelectedInventory((current: any) => current === item ? {
+                                        ...item,
+                                        componentStock: [
+                                          ...manifest.map((component) => existing.get(component.code) ?? componentStock(component)),
+                                          ...item.componentStock.filter((component: PackageComponentStock) => component.originalQr),
+                                        ],
+                                      } : current);
+                                    }).catch(() => toast.error("Could not load the full sub-material list."));
+                                  }
+                                  return;
+                                }
                                 void api
                                   .getMaterialInventoryDetail(String(item.material_code || ""))
                                   .then((detail: any) => {
@@ -2348,7 +2338,7 @@ function SimpleWarehouseModule() {
                           {req.assembly_order || req.assembly_order_number || "-"}
                         </td>
                         <td className="py-3 px-3 font-medium">
-                          {req.material_name || req.material_code}
+                          {displayMaterialCode(req.material_name || req.material_code)}
                         </td>
                         <td className="py-3 px-3 font-bold text-slate-900 dark:text-slate-100">
                           {req.quantity ?? req.required_quantity ?? "—"} {req.uom || ""}
@@ -2595,7 +2585,7 @@ function SimpleWarehouseModule() {
                                 </Badge>
                               </td>
                               <td className="py-3 px-3 font-medium">
-                                {p.material_name || p.material_code}
+                                {displayMaterialCode(p.material_name || p.material_code)}
                               </td>
                               <td className="py-3 px-3">
                                 <div className="flex flex-wrap gap-1.5">
@@ -2671,6 +2661,7 @@ function SimpleWarehouseModule() {
                   </table>
                   </div>
                 </Card>
+                <PreassemblyExceptionsPanel refreshKey={requisitionRefreshKey} />
                 <AssemblyRequisitionsPanel
                   refreshKey={requisitionRefreshKey}
                   showRefresh={false}
@@ -2826,6 +2817,7 @@ function SimpleWarehouseModule() {
                         <div>
                           <h3 className="font-bold text-slate-900">
                             {zone.zone_code}
+                            {zone.zone_name && zone.zone_name !== zone.zone_code && ` · ${zone.zone_name}`}
                           </h3>
                           <p className="mt-1 text-xs text-slate-500">
                       {rackCount} {rackCount === 1 ? "rack" : "racks"}
@@ -2835,6 +2827,19 @@ function SimpleWarehouseModule() {
                           <Badge variant="outline" className="text-[10px]">
                             {zone.status || "ACTIVE"}
                           </Badge>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={isSubmitting}
+                            onClick={() => {
+                              setEditingZone(zone);
+                              setNewZoneForm({ zone_code: zone.zone_code, zone_name: zone.zone_name || "" });
+                              setCreateLocationType("zone");
+                            }}
+                            className="h-8 gap-1 px-2 text-xs"
+                          >
+                            <Pencil className="size-3.5" /> Rename Zone
+                          </Button>
                           {rackCount === 0 && (
                             <Button
                               size="sm"
@@ -2909,15 +2914,15 @@ function SimpleWarehouseModule() {
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/30 px-3 py-2.5 text-xs">
                 <span className="font-semibold text-foreground">Task {pickupToConfirm.task_number || pickupToConfirm.id}</span>
                 <span className="text-muted-foreground">{pickupToConfirm.assembly_order_number || "Assembly request"}</span>
-                <span className="font-medium text-primary">{pickupToConfirm.material_name || pickupToConfirm.material_code}</span>
+                <span className="font-medium text-primary">{displayMaterialCode(pickupToConfirm.material_name || pickupToConfirm.material_code)}</span>
               </div>
               {pickupFifoAlert && <div role="alert" className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200"><AlertTriangle className="mt-0.5 size-4 shrink-0" /><p><strong>Older stock must be cleared first.</strong> {pickupFifoAlert}</p></div>}
               {pickupToConfirm.status === "COMPLETED" && (
                 <div className="space-y-1 rounded-md border bg-muted/30 p-3 text-xs">
                   <p>
                     <strong>Material:</strong>{" "}
-                    {pickupToConfirm.material_name || pickupToConfirm.material_code} (
-                    {pickupToConfirm.material_code})
+                    {displayMaterialCode(pickupToConfirm.material_name || pickupToConfirm.material_code)} (
+                    {displayMaterialCode(pickupToConfirm.material_code)})
                   </p>
                   <p>
                     <strong>Batch:</strong> {pickupToConfirm.batch_number || "Not recorded"}
@@ -2944,7 +2949,7 @@ function SimpleWarehouseModule() {
                   <p>
                     <strong>Completed:</strong>{" "}
                     {pickupToConfirm.confirmation?.confirmed_at
-                      ? new Date(pickupToConfirm.confirmation.confirmed_at).toLocaleString()
+                      ? formatIstDateTime(pickupToConfirm.confirmation.confirmed_at)
                       : "Not recorded"}
                   </p>
                 </div>
@@ -3114,7 +3119,7 @@ function SimpleWarehouseModule() {
                       <p className="text-xs text-emerald-700">
                         Confirmed by{" "}
                         {pickupToConfirm.confirmation.confirmed_by || "Warehouse Operator"} on{" "}
-                        {new Date(pickupToConfirm.confirmation.confirmed_at).toLocaleString()}
+                        {formatIstDateTime(pickupToConfirm.confirmation.confirmed_at)}
                       </p>
                     )}
                   </div>
@@ -3157,9 +3162,14 @@ function SimpleWarehouseModule() {
 
           {assignPutawayTask && (
             <div className="space-y-5 text-sm py-2 min-w-0">
+              {assignPutawayTask.quality_hold && (
+                <p className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-rose-800">
+                  Damage hold. Assign this component to a rack in a Damage or Quarantine zone.
+                </p>
+              )}
               <div className="p-3 bg-slate-50 dark:bg-slate-900 rounded-lg space-y-1">
                 <div className="font-semibold text-slate-900 dark:text-slate-100">
-                  {assignPutawayTask.material_name || "-"}
+                  {displayMaterialCode(assignPutawayTask.material_name || "-")}
                 </div>
                 <dl className="grid gap-3 pt-2 sm:grid-cols-[100px_1fr] text-sm">
                   <div><dt className="text-muted-foreground text-xs">Quantity</dt><dd className="mt-1 font-medium">{assignPutawayTask.quantity ?? "—"} {assignPutawayTask.uom || ""}</dd></div>
@@ -3188,16 +3198,18 @@ function SimpleWarehouseModule() {
                         (z) =>
                           z.warehouse_ref_id === assignWarehouseRefId &&
                           (!z.status || String(z.status).toUpperCase() === "ACTIVE") &&
-                          eligibleAssignZoneIds.has(z.id),
+                          assignablePutawayZoneIds.has(z.id),
                       )
                       .map((z) => (
                         <SelectItem key={z.id} value={z.id}>
-                          {z.zone_code || z.zone_name}
+                          {z.zone_name ? `${z.zone_code} · ${z.zone_name}` : z.zone_code}
                         </SelectItem>
                       ))}
-                    {eligibleAssignZoneIds.size === 0 && (
+                    {assignablePutawayZoneIds.size === 0 && (
                       <div className="px-2 py-3 text-sm text-muted-foreground">
-                        No active zones have racks configured for {assignPutawayUom}.
+                        {assignPutawayTask.quality_hold
+                          ? `No active Damage or Quarantine zone has a compatible ${assignPutawayUom} rack.`
+                          : `No active storage zone has a compatible ${assignPutawayUom} rack.`}
                       </div>
                     )}
                   </SelectContent>
@@ -3214,21 +3226,24 @@ function SimpleWarehouseModule() {
                     <SelectValue placeholder="Select active rack" />
                   </SelectTrigger>
                   <SelectContent>
-                    {allFlattenedBins
-                      .filter(
-                        (loc) =>
-                          loc.warehouse_ref_id === assignWarehouseRefId &&
-                          loc.zone_id === assignZoneId &&
-                          isAssignableRack(loc.status) &&
-                          String(loc.rack_capacity?.capacity_uom || "PCS").toUpperCase() === String(assignPutawayTask.uom || "PCS").toUpperCase(),
-                      )
+                    {compatiblePutawayRackBins
                       .map((loc) => (
                         <SelectItem key={loc.id} value={loc.id} disabled={typeof loc.rack_capacity?.available_capacity === "number" && loc.rack_capacity.available_capacity <= 0}>
-                          {loc.rack || loc.bin_code} ({loc.bin_code}){typeof loc.rack_capacity?.available_capacity === "number" ? ` / ${loc.rack_capacity.available_capacity} ${loc.rack_capacity?.capacity_uom || "PCS"} available` : ""}
+                          {loc.rack || loc.bin_code} ({loc.bin_code}){typeof loc.rack_capacity?.available_capacity === "number" ? ` / ${loc.rack_capacity.available_capacity} ${loc.rack_capacity?.capacity_uom || "PCS"} slots available` : ""}
                         </SelectItem>
                       ))}
+                    {assignZoneId && compatiblePutawayRackBins.length === 0 && (
+                      <div className="px-2 py-3 text-sm text-muted-foreground">
+                        This zone has no active rack with compatible capacity for {assignPutawayUom}.
+                      </div>
+                    )}
                   </SelectContent>
                 </Select>
+                {assignZoneId && compatiblePutawayRackBins.length === 0 && (
+                  <p role="status" className="text-xs text-amber-700">
+                    A complete SET package occupies one whole PCS rack slot. Fractional quantities are not allowed.
+                  </p>
+                )}
                 </div>
               </div>
               <div className="space-y-1.5">
@@ -3293,7 +3308,7 @@ function SimpleWarehouseModule() {
             <div className="space-y-5 text-sm min-w-0">
               <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-900">
                 <div className="font-semibold">
-                  {scanPutawayTask.material_name || scanPutawayTask.item_code}
+                  {displayMaterialCode(scanPutawayTask.material_name || scanPutawayTask.item_code)}
                 </div>
                 <dl className="mt-3 grid grid-cols-2 gap-3">
                   <div><dt className="text-xs text-muted-foreground">GRN</dt><dd className="mt-1 font-medium">{scanPutawayTask.grn_number || "-"}</dd></div>
@@ -3491,7 +3506,7 @@ function SimpleWarehouseModule() {
       <Dialog open={!!selectedPutawayGroup} onOpenChange={() => setSelectedPutawayGroup(null)}>
         <DialogContent className="max-h-[90dvh] w-[calc(100vw-2rem)] max-w-5xl overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>{putawayView === "assign" ? "Assign Rack / Select Batch" : putawayView === "scan" ? "Scan QR / Select Assigned Batch" : "Putaway Details"}</DialogTitle>
+            <DialogTitle>{putawayView === "assign" ? "Assign Rack" : putawayView === "scan" ? "Scan Assigned Material" : "Putaway Details"}</DialogTitle>
             <DialogDescription>{selectedPutawayGroup?.grn_number || "GRN"}</DialogDescription>
           </DialogHeader>
           {selectedPutawayGroup && (
@@ -3506,7 +3521,7 @@ function SimpleWarehouseModule() {
                   <p className="font-bold">{visiblePutawayMaterials}</p>
                 </div>
                 <div>
-                  <span className="text-xs text-muted-foreground">Batches</span>
+                  <span className="text-xs text-muted-foreground">Putaway tasks</span>
                   <p className="font-bold">{visiblePutawayBatches.length}</p>
                 </div>
                 <div>
@@ -3516,21 +3531,60 @@ function SimpleWarehouseModule() {
                   </p>
                 </div>
               </div>
-              <p className="text-sm text-muted-foreground">{putawayView === "assign" ? "Only batches with unassigned quantities are shown. Select a batch to assign its remaining quantity to a rack." : putawayView === "scan" ? "Only assigned, unfinished batches are shown. Select a batch to scan its material and rack QR and confirm putaway." : "Review all material batches, remaining quantities, assigned locations, and completion statuses."}</p>
+              {putawayView === "scan" && <p className="text-sm text-muted-foreground">Select a task to scan its material QR and assigned rack QR.</p>}
               <PutawayBatchTable mode={putawayView} tasks={selectedPutawayGroup.tasks} onAssign={openAssignPutaway} onScan={openPutawayScan} />
             </div>
           )}
         </DialogContent>
       </Dialog>
 
+      <Dialog open={!!selectedInventory?.componentStock} onOpenChange={(open) => !open && setSelectedInventory(null)}>
+        <DialogContent className="flex max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-4xl flex-col gap-0 overflow-hidden p-0">
+          <DialogHeader className="shrink-0 border-b px-6 py-5 pr-12">
+            <DialogTitle>{displayMaterialCode(selectedInventory?.material_code)} · {displayMaterialCode(selectedInventory?.material_name)}</DialogTitle>
+            <DialogDescription>Sub-material availability and warehouse locations</DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain px-6 py-4">
+            {!selectedInventory?.componentStock?.length && (
+              <p className="rounded-lg border px-4 py-3 text-sm text-muted-foreground">No registered sub-materials found.</p>
+            )}
+            {selectedInventory?.componentStock?.map((component: PackageComponentStock) => {
+              const locations = [...new Set<string>(component.balances
+                .filter((balance) => Number(balance.on_hand_quantity) > 0 && balance.location_code)
+                .map((balance) => compactInventoryLocation(balance.location_code, balance.zone_code, balance.bin_code)))];
+              return (
+                <article key={component.code} className="grid gap-3 rounded-lg border bg-card px-4 py-3 sm:grid-cols-[2fr_1fr_1.4fr]">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold">{component.name}</p>
+                    <p className="break-all font-mono text-xs text-muted-foreground">{component.code}</p>
+                    {component.originalQr && <p className="break-all text-xs text-muted-foreground">Replacement for {component.originalQr}</p>}
+                  </div>
+                  <div className="text-xs">
+                    <p className="font-semibold">{component.available} {component.uom} available</p>
+                    {component.onHold > 0 && <p className="text-amber-700">{component.onHold} {component.uom} on hold</p>}
+                  </div>
+                  <div className="flex flex-wrap content-start gap-1.5">
+                    {locations.length ? locations.map((location) => (
+                      <Badge key={location} variant="outline" className="break-all font-mono">{location}</Badge>
+                    )) : <span className="text-xs text-muted-foreground">No storage location</span>}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </DialogContent>
+      </Dialog>
+
       {/* 2. Inventory Detail Modal */}
-      <Dialog open={!!selectedInventory} onOpenChange={() => { setSelectedInventory(null); setSelectedInventoryBatchCode(null); }}>
+      <Dialog open={!!selectedInventory && !selectedInventory.componentStock} onOpenChange={(open) => {
+        if (!open) { setSelectedInventory(null); setSelectedInventoryBatchCode(null); }
+      }}>
         <DialogContent className="max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-4xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
-              {selectedInventory?.material_name ||
+              {displayMaterialCode(selectedInventory?.material_name ||
                 selectedInventory?.material ||
-                "Material Details"}
+                "Material Details")}
             </DialogTitle>
           </DialogHeader>
 
@@ -3540,7 +3594,7 @@ function SimpleWarehouseModule() {
                 <div className="min-w-0">
                   <span className="text-slate-500">Material Code:</span>
                   <div className="font-mono font-semibold">
-                    {selectedInventory.material_code || "-"}
+                    {displayMaterialCode(selectedInventory.material_code || "-")}
                   </div>
                 </div>
                 <div className="min-w-0">
@@ -3616,7 +3670,7 @@ function SimpleWarehouseModule() {
                         </div>
                         <span className="font-semibold sm:min-w-20 sm:text-right">{batch.quantity ?? batch.available_quantity ?? "—"} {batch.uom || selectedInventory.uom || ""}</span>
                         <div className="flex flex-wrap gap-2 sm:justify-end">
-                          <Button type="button" size="sm" variant="outline" className="h-8 gap-1.5 px-2 text-[10px]" onClick={() => void previewInventoryBatchQr(batch)}><QrCode className="size-3.5" /> Material QR</Button>
+                          <Button type="button" size="sm" variant="outline" className="h-8 gap-1.5 px-2 text-[10px]" disabled={!qrValue} onClick={() => void previewInventoryBatchQr(batch)}><QrCode className="size-3.5" /> Material QR</Button>
                           <Button type="button" size="sm" variant="outline" className="h-8 gap-1.5 px-2 text-[10px]" disabled={!qrValue} onClick={() => void downloadQrValue(qrValue, qrTitle)}><Download className="size-3.5" /> Download</Button>
                         </div>
                       </div>
@@ -3808,10 +3862,10 @@ function SimpleWarehouseModule() {
                               >
                                 <td className="py-2.5 px-3">
                                   <div className="font-bold text-slate-900 dark:text-slate-100">
-                                    {item.material_name || item.material}
+                                    {displayMaterialCode(item.material_name || item.material)}
                                   </div>
                                   <div className="font-mono text-[10px] text-slate-400">
-                                    {item.material_code || "-"}
+                                    {displayMaterialCode(item.material_code || "-")}
                                   </div>
                                 </td>
                                 <td className="py-2.5 px-3 font-mono text-indigo-600">
@@ -3884,12 +3938,27 @@ function SimpleWarehouseModule() {
                   </div>
                 )}
                 <div className="space-y-1">
-                  <label className="font-semibold text-slate-700">Zone Code</label>
+                  <Label htmlFor="storage-zone-code" className="font-semibold text-slate-700">Zone Code</Label>
                   <Input
+                    id="storage-zone-code"
                     value={newZoneForm.zone_code}
                     readOnly
                     className="bg-slate-50 font-mono"
                   />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="storage-zone-name" className="font-semibold text-slate-700">Zone Name (optional)</Label>
+                  <Input
+                    id="storage-zone-name"
+                    value={newZoneForm.zone_name}
+                    onChange={(event) => setNewZoneForm((form) => ({ ...form, zone_name: event.target.value }))}
+                    maxLength={100}
+                    placeholder="e.g. Damage"
+                    aria-describedby="storage-zone-name-help"
+                  />
+                  <p id="storage-zone-name-help" className="text-xs text-muted-foreground">
+                    Name the zone Damage or Quarantine to assign damaged materials to its racks.
+                  </p>
                 </div>
               </>
             )}
@@ -3918,7 +3987,7 @@ function SimpleWarehouseModule() {
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="new-rack-capacity" className="block text-sm leading-5">Maximum Capacity ({newBinRows[0].capacity_uom}) *</Label>
-                    <Input id="new-rack-capacity" className="h-11 w-full" type="number" min={1} max={2147483647} step={1} required placeholder="80" value={newBinRows[0].capacity} onChange={e => setNewBinRows([{ ...newBinRows[0], capacity: e.target.value }])} />
+                    <Input id="new-rack-capacity" className="h-11 w-full" type="number" min={1} max={2147483647} step={1} required placeholder="1" value={newBinRows[0].capacity} onChange={e => setNewBinRows([{ ...newBinRows[0], capacity: e.target.value }])} />
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="new-rack-bin-code" className="block text-sm leading-5">Bin Code (auto-generated)</Label>

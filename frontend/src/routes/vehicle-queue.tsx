@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstDate, formatIstDateTime, formatIstTime } from "@/lib/ist-date-time";
 import { createFileRoute, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -107,7 +109,7 @@ const formatApiDateTime = (value?: string | null) => {
   if (!value) return "—";
   const normalized = value.includes("T") ? value : value.replace(" ", "T");
   const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
-  return new Date(hasTimezone ? normalized : `${normalized}Z`).toLocaleString();
+  return formatIstDateTime(hasTimezone ? normalized : `${normalized}Z`);
 };
 
 const displaySupplierName = (value?: string | null) =>
@@ -1564,8 +1566,8 @@ function InboundArrivals() {
                       asnMaterials.map((item, idx) => (
                         <tr key={item.item_code || item.material_code || idx}>
                           <td className="px-3 py-2 font-bold">
-                            {item.material_name || item.material_description || item.item_code || item.material_code || "Material"}
-                            {(item.material_code || item.item_code) ? ` (${item.material_code || item.item_code})` : ""}
+                            {displayMaterialCode(item.material_name || item.material_description || item.item_code || item.material_code || "Material")}
+                            {displayMaterialCode((item.material_code || item.item_code) ? ` (${item.material_code || item.item_code})` : "")}
                           </td>
                           <td className="px-3 py-2 text-right font-semibold">
                             {item.ordered_quantity ?? item.po_quantity ?? "—"}
@@ -1750,7 +1752,7 @@ function ArrivalRows({
         </td>
         <td className="whitespace-nowrap px-2 py-3 text-xs tabular-nums sm:px-3">
           {arrival.expected_arrival_at
-            ? new Date(arrival.expected_arrival_at).toLocaleDateString([], {
+            ? formatIstDate(arrival.expected_arrival_at, {
                 day: "2-digit",
                 month: "short",
                 year: "numeric",
@@ -1758,7 +1760,7 @@ function ArrivalRows({
             : "—"}
         </td>
         <td className="whitespace-nowrap px-2 py-3 text-xs tabular-nums sm:px-3">
-          {new Date(arrival.arrival_time).toLocaleTimeString([], {
+          {formatIstTime(arrival.arrival_time, {
             hour: "2-digit",
             minute: "2-digit",
           })}
@@ -1928,9 +1930,7 @@ function ArrivalDetails({
             <dt className="text-muted-foreground">Dock check-in</dt>
             <dd>
               {arrival.dock_arrival_at || arrival.allocation_arrived_at
-                ? new Date(
-                    arrival.dock_arrival_at || arrival.allocation_arrived_at!,
-                  ).toLocaleString()
+                ? formatIstDateTime(arrival.dock_arrival_at || arrival.allocation_arrived_at!)
                 : "Not checked in"}
             </dd>
           </dl>
@@ -1959,9 +1959,9 @@ function ArrivalDetails({
                 className="flex items-start justify-between gap-4 rounded-lg border bg-card px-3 py-2 text-sm"
               >
                 <span className="min-w-0 break-words">
-                  <b>{m.item_code}</b>
+                  <b>{displayMaterialCode(m.item_code)}</b>
                   <br />
-                  {m.material_name}
+                  {displayMaterialCode(m.material_name)}
                 </span>
                 <span className="shrink-0 font-semibold tabular-nums">
                   {m.quantity} {m.uom}

@@ -15,16 +15,19 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel
-from sqlalchemy import func, or_, select, update
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from app.common.persistence.models import QuotationMagicLinkModel, SupplierUserModel
 from app.config.settings import get_settings
 from app.database.session import UnitOfWork, get_uow
 from app.logging.logger import get_logger
-from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel, UserSessionModel
+from app.modules.warehouse.infrastructure.persistence.models import (
+    StaffRefreshTokenModel, UserAccountModel, UserSessionModel,
+)
 
 def _parse_device_summary(user_agent: str | None) -> str:
     if not user_agent:
@@ -42,8 +45,13 @@ def _parse_device_summary(user_agent: str | None) -> str:
         return "Safari Browser"
     return "Desktop Client"
 
-from app.security.dependencies import CurrentUser, get_current_user
+from app.security.administrative_policy import SUPPLIER_ROLES, is_reserved_administrative_role
+from app.security.account_sessions import require_eligible_supplier, revoke_account_sessions, supplier_directory_account
+from app.security.dependencies import CurrentUser, get_current_user, reject_reserved_roles
+from app.security import oidc
 from app.security.passwords import hash_password, verify_with_legacy
+from app.security.system_admin_scope import HEAD_ADMIN_TOKEN_PREFIX, SAFETY_ENGINEER_TOKEN_PREFIX, SYSTEM_ADMIN_TOKEN_PREFIX
+from app.security.supplier_scope import MANAGED_SUPPLIER_TOKEN_PREFIX
 
 logger = get_logger(__name__)
 
@@ -58,6 +66,10 @@ _SHORT_CODE_CACHE: Dict[str, Dict[str, Any]] = {}
 class DevLoginRequest(BaseModel, extra="forbid"):
     username: str
     password: str
+
+
+class StaffRefreshRequest(BaseModel, extra="forbid"):
+    refresh_token: str = Field(min_length=32, max_length=128)
 
 
 class SupplierLoginRequest(BaseModel, extra="forbid"):
@@ -188,11 +200,188 @@ async def resolve_magic_token_or_code(session, token_or_code: str) -> Tuple[bool
 
 # --- Endpoints ---
 
+def _staff_access_prefix(account: UserAccountModel) -> str:
+    if account.role == "SYSTEM_ADMIN" and account.system_admin_recovery_id is not None:
+        return SYSTEM_ADMIN_TOKEN_PREFIX
+    if account.role == "HEAD_ADMIN":
+        return HEAD_ADMIN_TOKEN_PREFIX
+    if account.role == "SAFETY_ENGINEER":
+        return SAFETY_ENGINEER_TOKEN_PREFIX
+    if account.role in SUPPLIER_ROLES and account.supplier_organization_id:
+        return MANAGED_SUPPLIER_TOKEN_PREFIX
+    return "mock-jwt-db-user-"
+
+
+async def _issue_staff_session(
+    account: UserAccountModel, http_request: Request, uow: UnitOfWork, now: datetime
+) -> dict:
+    access_prefix = _staff_access_prefix(account)
+    managed_supplier = access_prefix == MANAGED_SUPPLIER_TOKEN_PREFIX
+    if access_prefix == "mock-jwt-db-user-":
+        reject_reserved_roles([account.role])
+    if managed_supplier:
+        await require_eligible_supplier(uow.session, account.supplier_organization_id)
+    settings = get_settings()
+    session_token = secrets.token_urlsafe(48)
+    hash_input = session_token if access_prefix == "mock-jwt-db-user-" else access_prefix + session_token
+    new_token_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+
+    # Insert dedicated multi-session record
+    client_ip = http_request.client.host if http_request and http_request.client else None
+    user_agent = (http_request.headers.get("user-agent") or "")[:512] if http_request else None
+    device_name = _parse_device_summary(user_agent)
+
+    user_session = UserSessionModel(
+        id=uuid.uuid4(),
+        user_id=account.id,
+        user_type="STAFF",
+        token_hash=new_token_hash,
+        client_ip=client_ip,
+        user_agent=user_agent,
+        device_name=device_name,
+        created_at=now,
+        last_activity_at=now,
+        expires_at=now + timedelta(minutes=settings.local_session_lifetime_minutes),
+        is_active=True,
+    )
+    uow.session.add(user_session)
+
+    refresh_token = None
+    if settings.staff_refresh_enabled:
+        await uow.session.flush()
+        refresh_token = _mint_refresh_token(
+            uow, user_session.id, now + timedelta(hours=settings.staff_refresh_lifetime_hours),
+        )
+    elif access_prefix == "mock-jwt-db-user-":
+        # Legacy readers only need a mirror of non-rotating credentials.
+        existing_hashes = [h.strip() for h in (account.auth_token_hash or "").split(",") if h.strip()]
+        active_hashes = [h for h in existing_hashes if h != new_token_hash][-9:] + [new_token_hash]
+        account.auth_token_hash = ",".join(active_hashes)
+        account.auth_token_expires_at = user_session.expires_at
+    account.failed_login_attempts = 0
+    account.locked_until = None
+    account.last_login = now
+    await uow.commit()
+
+    role_key = (account.role or "WAREHOUSE_OPERATOR").strip().upper().replace(" ", "_")
+    role = {
+        "SUPER_ADMIN": "ADMIN",
+        "ADMIN_OFFICER": "ADMIN",
+        "PROCUREMENT_MANAGER": "MANAGER",
+        "PROCUREMENT_OFFICER": "PROCUREMENT",
+        "WAREHOUSE_MANAGER": "WAREHOUSE_MANAGER",
+        "WAREHOUSE_OPERATOR": "WAREHOUSE_OPERATOR",
+        "SITE_MANAGER": "ASSEMBLY_MANAGER",
+        "SITE_ENGINEER": "ASSEMBLY",
+    }.get(role_key, role_key)
+
+    assigned_unit_codes = []
+    if account.role == "SITE_ENGINEER":
+        from app.modules.assembly.infrastructure.persistence.models import AssemblyUnitModel, SiteEngineerUnitAssignmentModel
+        assigned_unit_codes = (await uow.session.scalars(
+            select(AssemblyUnitModel.unit_code)
+            .join(SiteEngineerUnitAssignmentModel, SiteEngineerUnitAssignmentModel.assembly_unit_id == AssemblyUnitModel.id)
+            .where(SiteEngineerUnitAssignmentModel.site_engineer_account_id == account.id,
+                SiteEngineerUnitAssignmentModel.is_active.is_(True), AssemblyUnitModel.status == "ACTIVE")
+        )).all()
+
+    return {
+        "token": access_prefix + session_token,
+        "username": account.username,
+        "full_name": account.full_name,
+        "employee_id": account.employee_id,
+        "roles": ["SUPPLIER"] if managed_supplier else [role],
+        **({"supplier_id": str(account.supplier_organization_id), "supplier_role": account.role} if managed_supplier else {}),
+        **({"account_role": account.role} if account.role in {"SITE_MANAGER", "SITE_ENGINEER"} else {}),
+        **({"assigned_assembly_unit_codes": list(assigned_unit_codes)} if account.role == "SITE_ENGINEER" else {}),
+        "warehouse_ref_id": str(account.warehouse_ref_id) if account.warehouse_ref_id else None,
+        "warehouse_code": account.warehouse.warehouse_code if account.warehouse else None,
+        "warehouse_name": account.warehouse.warehouse_name if account.warehouse else None,
+        "applications": account.applications or [],
+        "page_permissions": account.page_permissions or {},
+        "expires_in": settings.local_session_lifetime_minutes * 60,
+        **({"refresh_token": refresh_token} if refresh_token else {}),
+    }
+
+
+def _mint_refresh_token(uow: UnitOfWork, session_id: uuid.UUID, expires_at: datetime) -> str:
+    raw_token = secrets.token_urlsafe(48)
+    uow.session.add(StaffRefreshTokenModel(
+        token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+        session_id=session_id,
+        expires_at=expires_at,
+    ))
+    return raw_token
+
+
+@router.post("/refresh")
+async def refresh_staff_session(
+    request: StaffRefreshRequest, response: Response, uow: UnitOfWork = Depends(get_uow),
+) -> dict:
+    settings = get_settings()
+    if not settings.staff_refresh_enabled:
+        raise HTTPException(status_code=404, detail="Staff refresh is disabled")
+
+    token_hash = hashlib.sha256(request.refresh_token.encode()).hexdigest()
+    # Serialize refresh and revocation for the entire session, including replay of an older token.
+    staff_session = await uow.session.scalar(
+        select(UserSessionModel)
+        .join(StaffRefreshTokenModel, StaffRefreshTokenModel.session_id == UserSessionModel.id)
+        .where(StaffRefreshTokenModel.token_hash == token_hash, UserSessionModel.user_type == "STAFF")
+        .with_for_update(of=UserSessionModel)
+    )
+    invalid = HTTPException(status_code=401, detail="Refresh session is invalid or expired")
+    if staff_session is None or not staff_session.is_active or staff_session.revoked_at is not None:
+        raise invalid
+
+    now = datetime.now(timezone.utc)
+    refresh = await uow.session.scalar(select(StaffRefreshTokenModel).where(
+        StaffRefreshTokenModel.token_hash == token_hash, StaffRefreshTokenModel.expires_at > now,
+    ))
+    if refresh is None:
+        raise invalid
+    if refresh.consumed_at is not None:
+        staff_session.is_active = False
+        staff_session.revoked_at = now
+        await uow.commit()
+        raise invalid
+
+    account = await uow.session.get(UserAccountModel, staff_session.user_id)
+    if account is None or account.status != "ACTIVE":
+        raise invalid
+    access_prefix = _staff_access_prefix(account)
+    if access_prefix == "mock-jwt-db-user-" and is_reserved_administrative_role(account.role):
+        raise invalid
+    if access_prefix == MANAGED_SUPPLIER_TOKEN_PREFIX:
+        await require_eligible_supplier(uow.session, account.supplier_organization_id)
+
+    refresh.consumed_at = now
+    access_token = secrets.token_urlsafe(48)
+    hash_input = access_token if access_prefix == "mock-jwt-db-user-" else access_prefix + access_token
+    staff_session.token_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+    staff_session.last_activity_at = now
+    lifetime = timedelta(minutes=settings.local_session_lifetime_minutes)
+    # Keep access and refresh bounded by the original refresh deadline.
+    deadline = refresh.expires_at
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    staff_session.expires_at = min(now + lifetime, deadline)
+    replacement = _mint_refresh_token(uow, staff_session.id, deadline)
+    await uow.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "token": access_prefix + access_token,
+        "refresh_token": replacement,
+        "expires_in": max(1, int((staff_session.expires_at - now).total_seconds())),
+    }
+
+
 @router.post("/dev-login")
 @router.post("/login")
 async def dev_login(
     request: DevLoginRequest,
     http_request: Request,
+    response: Response,
     uow: UnitOfWork = Depends(get_uow),
 ) -> dict:
     """
@@ -235,7 +424,13 @@ async def dev_login(
                 func.replace(func.lower(UserAccountModel.full_name), " ", "_") == req_lower,
             )
         )
-        .order_by(UserAccountModel.created_at.desc())
+        .order_by(
+            case((func.lower(UserAccountModel.username) == req_lower, 0),
+                 (func.upper(UserAccountModel.employee_id) == req_upper, 1), else_=2),
+            UserAccountModel.created_at.desc(),
+        )
+        .limit(1)
+        .with_for_update()
     )
     account = account_result.scalars().first()
 
@@ -271,69 +466,70 @@ async def dev_login(
                 detail="Invalid username or password",
             )
 
-        session_token = secrets.token_urlsafe(48)
         if needs_rehash:
             account.password_hash = hash_password(req_password)
-        new_token_hash = hashlib.sha256(session_token.encode()).hexdigest()
-
-        # Insert dedicated multi-session record
-        client_ip = http_request.client.host if http_request and http_request.client else None
-        user_agent = (http_request.headers.get("user-agent") or "")[:512] if http_request else None
-        device_name = _parse_device_summary(user_agent)
-
-        user_session = UserSessionModel(
-            id=uuid.uuid4(),
-            user_id=account.id,
-            user_type="STAFF",
-            token_hash=new_token_hash,
-            client_ip=client_ip,
-            user_agent=user_agent,
-            device_name=device_name,
-            created_at=now,
-            last_activity_at=now,
-            expires_at=now + timedelta(minutes=settings.local_session_lifetime_minutes),
-            is_active=True,
-        )
-        uow.session.add(user_session)
-
-        # Dual-write to legacy CSV for backward compatibility during rolling deploy
-        existing_hashes = [h.strip() for h in (account.auth_token_hash or "").split(",") if h.strip()]
-        active_hashes = [h for h in existing_hashes if h != new_token_hash][-9:] + [new_token_hash]
-        account.auth_token_hash = ",".join(active_hashes)
-        account.auth_token_expires_at = now + timedelta(minutes=settings.local_session_lifetime_minutes)
-        account.failed_login_attempts = 0
-        account.locked_until = None
-        account.last_login = now
-        await uow.commit()
-
-        role_key = (account.role or "WAREHOUSE_OPERATOR").strip().upper().replace(" ", "_")
-        role = {
-            "SUPER_ADMIN": "ADMIN",
-            "ADMIN_OFFICER": "ADMIN",
-            "PROCUREMENT_MANAGER": "MANAGER",
-            "PROCUREMENT_OFFICER": "PROCUREMENT",
-            "WAREHOUSE_MANAGER": "WAREHOUSE_MANAGER",
-            "WAREHOUSE_OPERATOR": "WAREHOUSE_OPERATOR",
-        }.get(role_key, role_key)
-
-        return {
-            "token": f"mock-jwt-db-user-{session_token}",
-            "username": account.username,
-            "full_name": account.full_name,
-            "employee_id": account.employee_id,
-            "roles": [role],
-            "warehouse_ref_id": str(account.warehouse_ref_id) if account.warehouse_ref_id else None,
-            "warehouse_code": account.warehouse.warehouse_code if account.warehouse else None,
-            "warehouse_name": account.warehouse.warehouse_name if account.warehouse else None,
-            "applications": account.applications or [],
-            "page_permissions": account.page_permissions or {},
-            "expires_in": settings.local_session_lifetime_minutes * 60,
-        }
+        response.headers["Cache-Control"] = "no-store"
+        return await _issue_staff_session(account, http_request, uow, now)
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid username or password",
     )
+
+
+@router.get("/oidc/{provider}/start")
+async def start_oidc_sign_in(provider: oidc.ProviderName) -> RedirectResponse:
+    settings = get_settings()
+    config = oidc.provider_config(provider, settings)
+    callback = oidc.callback_url(settings, provider)
+    url, cookie = oidc.begin_sign_in(config, callback, oidc.state_cipher(settings))
+    response = RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
+    response.set_cookie(
+        oidc.STATE_COOKIE, cookie, max_age=oidc.STATE_LIFETIME_SECONDS, httponly=True,
+        secure=callback.startswith("https://"), samesite="lax",
+        path=f"/api/v1/auth/oidc/{provider}/callback",
+    )
+    return response
+
+
+@router.get("/oidc/{provider}/callback")
+async def complete_oidc_sign_in(
+    provider: oidc.ProviderName,
+    http_request: Request,
+    response: Response,
+    code: str = Query(min_length=1, max_length=4096),
+    state: str = Query(min_length=1, max_length=128),
+    uow: UnitOfWork = Depends(get_uow),
+) -> dict:
+    settings = get_settings()
+    config = oidc.provider_config(provider, settings)
+    callback = oidc.callback_url(settings, provider)
+    attempt = oidc.validate_state(
+        config, oidc.state_cipher(settings), http_request.cookies.get(oidc.STATE_COOKIE), state,
+    )
+    subject = await oidc.verified_subject(config, callback, code, attempt)
+    linked_id = settings.oidc_staff_links.get(f"{config.issuer}|{subject}")
+    try:
+        account_id = uuid.UUID(linked_id) if linked_id else None
+    except ValueError:
+        account_id = None
+    if account_id is None:
+        raise HTTPException(status_code=403, detail="This identity is not linked to an active WMS staff account")
+    account = await uow.session.scalar(
+        select(UserAccountModel).options(selectinload(UserAccountModel.warehouse)).where(
+            UserAccountModel.id == account_id, UserAccountModel.status == "ACTIVE",
+        ).with_for_update()
+    )
+    if account is None:
+        raise HTTPException(status_code=403, detail="This identity is not linked to an active WMS staff account")
+
+    http_request.state.audit_actor = account.username
+    http_request.state.audit_employee_id = account.employee_id
+    http_request.state.audit_roles = account.role
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.delete_cookie(oidc.STATE_COOKIE, path=f"/api/v1/auth/oidc/{provider}/callback")
+    return await _issue_staff_session(account, http_request, uow, datetime.now(timezone.utc))
 
 
 @router.post("/supplier-login", response_model=SupplierLoginResponse)
@@ -343,7 +539,7 @@ async def supplier_login(
     uow: UnitOfWork = Depends(get_uow),
 ) -> SupplierLoginResponse:
     http_request.state.audit_actor = (request.username or "").strip() or "Unknown"
-    stmt = select(SupplierUserModel).where(SupplierUserModel.username == request.username)
+    stmt = select(SupplierUserModel).where(SupplierUserModel.username == request.username).with_for_update()
     result = await uow.session.execute(stmt)
     user = result.scalars().first()
 
@@ -355,6 +551,7 @@ async def supplier_login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid supplier username or password",
         )
+    await supplier_directory_account(uow.session, user.supplier_id, user.username)
 
     if needs_rehash:
         user.password_hash = hash_password(request.password)
@@ -406,9 +603,10 @@ async def supplier_login(
 @router.post("/change-password")
 async def change_password(
     request: ChangePasswordRequest,
+    http_request: Request,
     uow: UnitOfWork = Depends(get_uow),
 ) -> dict:
-    stmt = select(SupplierUserModel).where(SupplierUserModel.username == request.username)
+    stmt = select(SupplierUserModel).where(SupplierUserModel.username == request.username).with_for_update()
     result = await uow.session.execute(stmt)
     user = result.scalars().first()
     password_valid, _ = verify_with_legacy(
@@ -420,10 +618,17 @@ async def change_password(
             detail="Invalid old password",
         )
 
+    await supplier_directory_account(uow.session, user.supplier_id, user.username)
     user.password_hash = hash_password(request.new_password)
     user.must_change_password = False
-    await uow.session.flush()
+    user.auth_token_hash = None
+    user.auth_token_expires_at = None
+    await revoke_account_sessions(uow.session, user.id, "SUPPLIER")
     await uow.commit()
+    http_request.state.audit_actor = user.username
+    http_request.state.audit_roles = "SUPPLIER"
+    http_request.state.audit_target_reference = str(user.id)
+    http_request.state.audit_action = "PASSWORD_CHANGED"
     return {"success": True}
 
 
@@ -450,39 +655,36 @@ async def magic_login(
     link_type_str = payload.get("link_type") or ("PO" if po_id_str else "RFQ")
     email = payload.get("email")
     exp = payload.get("exp", 0)
+    try:
+        supplier_id = uuid.UUID(str(supplier_id_str)) if supplier_id_str else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid quotation supplier") from exc
 
-    stmt = select(SupplierUserModel).where(SupplierUserModel.username == username)
+    stmt = select(SupplierUserModel).where(SupplierUserModel.username == username).with_for_update()
     result = await uow.session.execute(stmt)
     user = result.scalar_one_or_none()
 
-    if not user and supplier_id_str:
-        try:
-            sup_uuid = uuid.UUID(supplier_id_str)
-            user_stmt = select(SupplierUserModel).where(SupplierUserModel.supplier_id == sup_uuid)
-            res2 = await uow.session.execute(user_stmt)
-            user = res2.scalar_one_or_none()
-        except Exception:
-            pass
+    if not user and supplier_id is not None:
+        user = await uow.session.scalar(
+            select(SupplierUserModel).where(SupplierUserModel.supplier_id == supplier_id).with_for_update()
+        )
 
-    if not user and supplier_id_str:
+    if not user and supplier_id is not None:
+        await require_eligible_supplier(uow.session, supplier_id)
         try:
-            sup_uuid = uuid.UUID(supplier_id_str)
             user = SupplierUserModel(
                 id=uuid.uuid4(),
-                supplier_id=sup_uuid,
-                username=username or f"sup_{supplier_id_str[:8]}",
+                supplier_id=supplier_id,
+                username=username or f"sup_{supplier_id.hex[:8]}",
                 password_hash=hash_password(secrets.token_hex(16)),
                 must_change_password=False,
             )
             uow.session.add(user)
             await uow.session.flush()
-            await uow.commit()
         except Exception as prov_err:
-            logger.warning(f"Could not persist supplier user in session: {prov_err}")
-            try:
-                await uow.session.rollback()
-            except Exception:
-                pass
+            logger.warning("Could not persist supplier user in session")
+            await uow.session.rollback()
+            raise HTTPException(status_code=500, detail="Unable to establish a supplier session") from prov_err
 
     user_id_str = str(user.id) if user else str(uuid.uuid4())
     effective_supplier_id = str(user.supplier_id) if user else str(supplier_id_str or "")
@@ -497,6 +699,9 @@ async def magic_login(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to establish a supplier session",
         )
+    if supplier_id is not None and user.supplier_id != supplier_id:
+        raise HTTPException(status_code=403, detail="Quotation supplier identity does not match")
+    await supplier_directory_account(uow.session, user.supplier_id, user.username)
     session_token = secrets.token_urlsafe(48)
     new_token_hash = hashlib.sha256(session_token.encode()).hexdigest()
     now_utc = datetime.now(timezone.utc)
@@ -552,9 +757,13 @@ async def logout(
 
     # 1. Revoke caller's specific session in user_session
     if user.token_hash:
+        session_match = (
+            UserSessionModel.id == user.session_id
+            if user.session_id else UserSessionModel.token_hash == user.token_hash
+        )
         await uow.session.execute(
             update(UserSessionModel)
-            .where(UserSessionModel.token_hash == user.token_hash)
+            .where(session_match)
             .values(is_active=False, revoked_at=now_utc)
         )
 
@@ -673,11 +882,15 @@ async def logout_other_sessions(
 
     if user_id and user.token_hash:
         now_utc = datetime.now(timezone.utc)
+        other_session = (
+            UserSessionModel.id != user.session_id
+            if user.session_id else UserSessionModel.token_hash != user.token_hash
+        )
         await uow.session.execute(
             update(UserSessionModel)
             .where(
                 UserSessionModel.user_id == user_id,
-                UserSessionModel.token_hash != user.token_hash,
+                other_session,
                 UserSessionModel.is_active.is_(True),
             )
             .values(is_active=False, revoked_at=now_utc)
@@ -685,7 +898,8 @@ async def logout_other_sessions(
         if account:
             acc = await uow.session.get(UserAccountModel, user_id)
             if acc:
-                acc.auth_token_hash = user.token_hash
+                existing = (acc.auth_token_hash or "").split(",")
+                acc.auth_token_hash = user.token_hash if user.token_hash in existing else None
         await uow.commit()
     return {"success": True, "message": "All other sessions have been logged out"}
 

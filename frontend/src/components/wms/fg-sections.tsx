@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import QRCode from "qrcode";
-import { api } from "@/lib/api-client";
+import { api, type AssemblyFinishedGoodsSection } from "@/lib/api-client";
 import { Button } from "@/components/ui/button";
 import { FgQrInput } from "./fg-qr-input";
+import { formatIstDate } from "@/lib/ist-date-time";
 import { toast } from "sonner";
 import {
   CheckCircle2,
@@ -16,17 +17,22 @@ import {
   X,
 } from "lucide-react";
 
-const EMPTY_SECTIONS: any[] = [];
+const EMPTY_SECTIONS: AssemblyFinishedGoodsSection[] = [];
 
 export function FgSections({
   sections = EMPTY_SECTIONS,
   showVerification = true,
+  renderGenealogy,
 }: {
-  sections?: any[];
+  sections?: AssemblyFinishedGoodsSection[];
   showVerification?: boolean;
+  renderGenealogy?: (section: AssemblyFinishedGoodsSection) => ReactNode;
 }) {
   const [images, setImages] = useState<Record<string, string>>({});
   const [scan, setScan] = useState("");
+  const [genealogySectionId, setGenealogySectionId] = useState<string | null>(null);
+  const scanInputId = useId();
+  const genealogyId = useId();
   useEffect(() => {
     let active = true;
     Promise.all(sections.map(async (s) => [s.sub_id, await QRCode.toDataURL(s.qr_identity)])).then(
@@ -40,6 +46,7 @@ export function FgSections({
   }, [sections]);
   if (!sections.length) return null;
   const totalCount = sections.length;
+  const genealogySection = sections.find((section) => section.sub_id === genealogySectionId);
   const dispatchedCount = sections.filter((section) => section.status === "DISPATCHED").length;
   const sectionStatus =
     totalCount > 0 && dispatchedCount === totalCount
@@ -80,23 +87,32 @@ export function FgSections({
               value={scan}
               onChange={setScan}
               label="Verify section QR"
-              inputId="section-verify"
+              inputId={scanInputId}
             />
             <Button
               className="h-11 rounded-xl"
               disabled={!scan.trim()}
-              onClick={() =>
-                toast[sections.some((s) => s.qr_identity === scan.trim()) ? "success" : "error"](
-                  sections.some((s) => s.qr_identity === scan.trim())
-                    ? "Section identity verified"
-                    : "QR does not belong to this FG",
-                )
-              }
+              onClick={() => {
+                const section = sections.find((entry) => entry.qr_identity === scan.trim());
+                if (!section) {
+                  toast.error("QR does not belong to this FG");
+                  return;
+                }
+                setGenealogySectionId(section.sub_id);
+                toast.success("Section identity verified");
+              }}
             >
               Verify
             </Button>
           </div>
         </div>}
+
+        {renderGenealogy && genealogySection && (
+          <div id={genealogyId} className="space-y-4 rounded-xl border bg-muted/20 p-4" aria-live="polite">
+            <h4 className="font-semibold">{genealogySection.sub_id} genealogy</h4>
+            {renderGenealogy(genealogySection)}
+          </div>
+        )}
 
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {sections.map((s) => (
@@ -150,6 +166,17 @@ export function FgSections({
                   <Printer className="size-3.5" /> Print
                 </Button>
               </div>
+              {renderGenealogy && (
+                <Button size="sm" variant="outline" className="mt-2"
+                  aria-controls={genealogyId} aria-expanded={genealogySectionId === s.sub_id}
+                  onClick={() => {
+                    const next = genealogySectionId === s.sub_id ? null : s.sub_id;
+                    setGenealogySectionId(next);
+                    if (next) window.requestAnimationFrame(() => document.getElementById(genealogyId)?.scrollIntoView({ block: "nearest" }));
+                  }}>
+                  {genealogySectionId === s.sub_id ? "Hide genealogy" : "View genealogy"}
+                </Button>
+              )}
             </div>
           ))}
         </div>
@@ -169,23 +196,30 @@ const truckFinishedGoodStatus = (visit: any): string => {
   return `1 ${itemName} assigned to truck`;
 };
 
-export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => void }) {
+export function FgLoading({ onVerifyFgQr, onViewGenealogy, readOnly = false }: {
+  onVerifyFgQr?: (visit: any) => void;
+  onViewGenealogy?: (visit: any) => void;
+  readOnly?: boolean;
+}) {
   const [visits, setVisits] = useState<any[]>([]);
   const [loadingQrImages, setLoadingQrImages] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
+  const [loadingVehicles, setLoadingVehicles] = useState(true);
   const [currentScan, setCurrentScan] = useState<Record<string, string>>({});
   const [scans, setScans] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<Record<string, string[]>>({});
   const [expandedVisits, setExpandedVisits] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
-  const load = () =>
-    (api?.getFgLoading ? api.getFgLoading() : Promise.resolve([]))
-
+  const load = () => {
+    setLoadingVehicles(true);
+    return api.getFgLoading()
       .then((rows) => {
         setVisits(rows);
         setError("");
       })
-      .catch((e) => setError(e.message));
+      .catch((e) => setError(e.message))
+      .finally(() => setLoadingVehicles(false));
+  };
   useEffect(() => {
     void load();
   }, []);
@@ -213,7 +247,8 @@ export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => voi
             FG loading
           </h2>
           <p className="mt-1 text-sm text-muted-foreground">
-            Select, verify, and load finished-goods transport sections.
+            {readOnly ? "Monitor finished-goods pickup vehicles and transport sections." :
+              "Select, verify, and load finished-goods transport sections."}
           </p>
         </div>
         <Button
@@ -223,9 +258,10 @@ export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => voi
           className="rounded-xl"
           aria-label="Refresh vehicles"
           title="Refresh vehicles"
+          disabled={loadingVehicles}
           onClick={() => void load()}
         >
-          <RefreshCw className="size-4" />
+          <RefreshCw className={loadingVehicles ? "size-4 animate-spin" : "size-4"} />
         </Button>
       </div>
       <div className="space-y-5 p-5">
@@ -237,13 +273,32 @@ export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => voi
             {error}
           </p>
         )}
-        {!error && !visits.length && (
+        {!error && loadingVehicles && !visits.length && <p role="status" className="text-sm text-muted-foreground">Loading pickup vehicles…</p>}
+        {!error && !loadingVehicles && !visits.length && (
           <div className="flex min-h-20 items-center justify-center gap-3 rounded-xl border border-dashed bg-muted/20 px-4 text-sm text-muted-foreground">
             <Truck className="size-5 opacity-60" />
-            No arrived FG pickup vehicles.
+            No assigned or arrived FG pickup vehicles.
           </div>
         )}
-        {visits.map((v) => (
+        {visits.filter((vehicle) => vehicle.status === "AWAITING_GATE_ENTRY").map((vehicle) => (
+          <article key={`${vehicle.request_number}-${vehicle.vehicle_number}`}
+            className="rounded-xl border bg-background p-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-semibold">{vehicle.vehicle_number}</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {vehicle.request_number} · {vehicle.product_name}
+                  {vehicle.expected_pickup_date && ` · Pickup ${formatIstDate(vehicle.expected_pickup_date)}`}
+                </p>
+              </div>
+              <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-900">
+                Awaiting Gate Entry
+              </span>
+            </div>
+            <p className="mt-2 text-sm text-muted-foreground">Loading opens after Gate Security checks in the vehicle.</p>
+          </article>
+        ))}
+        {visits.filter((vehicle) => vehicle.gate_pass_number).map((v) => (
           <div
             key={v.gate_pass_number}
             className="overflow-hidden rounded-2xl border border-border/70 bg-background shadow-sm"
@@ -286,7 +341,10 @@ export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => voi
               <p className="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
                 {truckFinishedGoodStatus(v)}
               </p>
-              {onVerifyFgQr && (
+              {v.fg_id && onViewGenealogy && (
+                <Button size="sm" variant="outline" onClick={() => onViewGenealogy(v)}>View FG QRs and genealogy</Button>
+              )}
+              {!readOnly && v.status === "INSIDE_FACILITY" && onVerifyFgQr && (
                 <Button
                   type="button"
                   size="sm"
@@ -314,17 +372,17 @@ export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => voi
               <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <h3 className="text-sm font-semibold">
-                    {v.status === "INSIDE_FACILITY"
+                    {!readOnly && v.status === "INSIDE_FACILITY"
                       ? "Select transport sections"
                       : "Transport sections"}
                   </h3>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    {v.status === "INSIDE_FACILITY"
+                    {!readOnly && v.status === "INSIDE_FACILITY"
                       ? "Choose each section that will be loaded onto this vehicle."
                       : "Review the sections assigned to this finished good."}
                   </p>
                 </div>
-                {v.status === "INSIDE_FACILITY" && (
+                {!readOnly && v.status === "INSIDE_FACILITY" && (
                   <Button
                     type="button"
                     size="sm"
@@ -352,7 +410,7 @@ export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => voi
                     key={s.sub_id}
                     className="flex cursor-pointer items-center gap-3 rounded-xl border bg-card p-3 transition-colors hover:bg-muted/30 has-[:checked]:border-primary has-[:checked]:bg-primary/5 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60"
                   >
-                    <input
+                    {!readOnly && <input
                       className="size-4 accent-primary"
                       type="checkbox"
                       disabled={s.status !== "AVAILABLE" || busy || v.status !== "INSIDE_FACILITY"}
@@ -365,7 +423,7 @@ export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => voi
                             : (prev[v.gate_pass_number] || []).filter((x) => x !== s.sub_id),
                         }))
                       }
-                    />{" "}
+                    />}{" "}
                     {s.sub_id} · {s.status}
                   </label>
                 ))}
@@ -387,7 +445,7 @@ export function FgLoading({ onVerifyFgQr }: { onVerifyFgQr?: (visit: any) => voi
                 ))}
               </div>
             </div>
-            {v.status === "INSIDE_FACILITY" && (
+            {!readOnly && v.status === "INSIDE_FACILITY" && (
               <div className="rounded-2xl border bg-white p-4 dark:bg-card">
                 <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                   <div>

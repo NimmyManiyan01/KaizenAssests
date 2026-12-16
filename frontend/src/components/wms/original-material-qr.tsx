@@ -4,6 +4,8 @@ import type {
   AssemblyFinishedGoodsTraceabilityMaterial as Material,
 } from "@/lib/api-client";
 import { Button } from "@/components/ui/button";
+import { MaterialGenealogy } from "./finished-goods-genealogy";
+import { displayMaterialCode } from "@/lib/material-code-display";
 import {
   Dialog,
   DialogContent,
@@ -66,9 +68,11 @@ export function PrintAllMaterialQrs({ data }: { data: AssemblyFinishedGoodsTrace
 
 export function OriginalMaterialQrPreview({
   material,
+  data,
   onClose,
 }: {
   material: Material;
+  data?: AssemblyFinishedGoodsTraceability | null;
   onClose: () => void;
 }) {
   const [url, setUrl] = useState<string | null>(null);
@@ -103,15 +107,15 @@ export function OriginalMaterialQrPreview({
     >
       <DialogContent className="max-h-[90dvh] overflow-auto rounded-2xl bg-white sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>Original Material QR</DialogTitle>
+          <DialogTitle>Original Material QR and Genealogy</DialogTitle>
           <DialogDescription>
-            This QR originated from the GRN batch. Its original encoded content is unchanged.
+            The saved QR and recorded history for this sub-material.
           </DialogDescription>
         </DialogHeader>
         <dl className="grid grid-cols-2 gap-3 rounded-xl border border-border/70 p-4 text-xs">
           {[
             ["Material Name", material.material_name],
-            ["Material Code", material.material_code],
+            ["Material Code", displayMaterialCode(material.material_code)],
             ["Original GRN Batch Number", material.batch_number],
             ["GRN Reference", material.grn_reference.grn_number || material.grn_reference.grn_id],
             [
@@ -127,6 +131,7 @@ export function OriginalMaterialQrPreview({
             </div>
           ))}
         </dl>
+        {data && <MaterialGenealogy material={material} data={data} />}
         {!available ? (
           <p role="alert" className="text-sm text-slate-700">
             {ORIGINAL_QR_UNAVAILABLE}

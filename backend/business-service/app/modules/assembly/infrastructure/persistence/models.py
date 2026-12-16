@@ -18,7 +18,51 @@ class AssemblyUnitModel(Base):
     unit_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     unit_name: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    project_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        GUID, ForeignKey("assembly_project.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now)
+
+
+class AssemblyProjectModel(Base):
+    __tablename__ = "assembly_project"
+    __table_args__ = (UniqueConstraint("project_code", name="uq_assembly_project_code"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    project_code: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    customer_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    start_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    expected_completion_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PLANNED", index=True)
+    created_by_account_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        GUID, ForeignKey("user_account.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now)
+
+
+class SiteEngineerUnitAssignmentModel(Base):
+    __tablename__ = "site_engineer_unit_assignment"
+    __table_args__ = (
+        UniqueConstraint("site_engineer_account_id", "assembly_unit_id", name="uq_engineer_unit_assignment"),
+        Index("ix_engineer_assignment_account_active", "site_engineer_account_id", "is_active"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    site_engineer_account_id: Mapped[uuid.UUID] = mapped_column(
+        GUID, ForeignKey("user_account.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    assembly_unit_id: Mapped[uuid.UUID] = mapped_column(
+        GUID, ForeignKey("assembly_unit.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    assigned_by_account_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        GUID, ForeignKey("user_account.id", ondelete="SET NULL"), nullable=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now)
 
@@ -140,8 +184,11 @@ class AssemblyMaterialConsumptionEventModel(Base):
         CheckConstraint("actual_consumed > 0", name="ck_assembly_consumption_event_positive_qty"),
         CheckConstraint("length(trim(idempotency_key)) > 0", name="ck_assembly_consumption_event_idempotency_key"),
         CheckConstraint(
-            "(material_qr IS NULL AND grn_batch_qr_id IS NULL) OR "
-            "(material_qr IS NOT NULL AND grn_batch_qr_id IS NOT NULL)",
+            "(component_putaway_id IS NULL AND grn_batch_id IS NOT NULL AND "
+            "((material_qr IS NULL AND grn_batch_qr_id IS NULL) OR "
+            "(material_qr IS NOT NULL AND grn_batch_qr_id IS NOT NULL))) OR "
+            "(component_putaway_id IS NOT NULL AND grn_batch_id IS NULL "
+            "AND grn_batch_qr_id IS NULL AND material_qr IS NOT NULL)",
             name="ck_assembly_consumption_event_qr_pair",
         ),
         UniqueConstraint("idempotency_key", name="uq_assembly_consumption_event_idempotency"),
@@ -150,6 +197,7 @@ class AssemblyMaterialConsumptionEventModel(Base):
         Index("ix_assembly_material_consumption_event_material", "material_code"),
         Index("ix_assembly_material_consumption_event_batch", "grn_batch_id"),
         Index("ix_assembly_material_consumption_event_batch_qr", "grn_batch_qr_id"),
+        Index("ix_consumption_component_putaway", "component_putaway_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
@@ -157,11 +205,15 @@ class AssemblyMaterialConsumptionEventModel(Base):
         GUID, ForeignKey("assembly_order.id", ondelete="RESTRICT"), nullable=False
     )
     material_code: Mapped[str] = mapped_column(String(64), nullable=False)
-    grn_batch_id: Mapped[uuid.UUID] = mapped_column(
-        GUID, ForeignKey("grn_batch.id", ondelete="RESTRICT"), nullable=False
+    grn_batch_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        GUID, ForeignKey("grn_batch.id", ondelete="RESTRICT"), nullable=True
     )
     grn_batch_qr_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         GUID, ForeignKey("grn_batch_qr.id", ondelete="RESTRICT"), nullable=True
+    )
+    component_putaway_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        GUID, ForeignKey("putaway_movement.id", name="fk_consumption_component_putaway", ondelete="RESTRICT"),
+        nullable=True,
     )
     material_qr: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)

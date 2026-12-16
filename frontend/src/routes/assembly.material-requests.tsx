@@ -1,12 +1,18 @@
+import { displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { formatIstDate, parseWareHubDate } from "@/lib/ist-date-time";
+import { PreassemblyInspectionDialog, PreassemblyExceptionsPanel } from "@/components/wms/preassembly-inspection";
+import { SiteOperationFilters } from "@/components/wms/site-operation-filters";
+import { useSiteOperationFilters } from "@/lib/site-operation-filters";
 import { useSearch, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AppShell } from "@/components/wms/app-shell";
 import { requireRole } from "@/lib/auth-utils";
-import { completionDateError, localDateInput, parsePositiveNumber } from "@/lib/input-validation";
+import { completionDateError, localDateInput } from "@/lib/input-validation";
 import {
   api,
   type AssemblyMaterialRequest,
   type AssemblyMaterialRequestItem,
+  type AssemblyPackageComponents,
   type AssemblyProductOption,
   type AssemblyProductBOMResponse,
 } from "@/lib/api-client";
@@ -14,7 +20,6 @@ import {
   AlertTriangle,
   Boxes,
   Calendar,
-  Check,
   CheckCircle2,
   Clock,
   Eye,
@@ -55,9 +60,9 @@ export const Route = createFileRoute("/assembly/material-requests")({
 function formatDate(dateStr: string | null | undefined): string {
   if (!dateStr) return "—";
   try {
-    const d = new Date(dateStr);
+    const d = parseWareHubDate(dateStr);
     if (isNaN(d.getTime())) return dateStr;
-    return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+    return formatIstDate(d, { month: "short", day: "numeric", year: "numeric" });
   } catch {
     return dateStr;
   }
@@ -139,6 +144,48 @@ function issuedQuantity(request: AssemblyMaterialRequest, item: AssemblyMaterial
   return null;
 }
 
+const ASSEMBLY_REQUEST_QUANTITY = 1;
+
+function PackageComponentSelection({ data, selected, toggle }: {
+  data: AssemblyPackageComponents;
+  selected: string[];
+  toggle: (code: string) => void;
+}) {
+  return <fieldset className="space-y-2 rounded-xl border bg-card p-3">
+    <legend className="px-1 text-sm font-semibold">Select sub-materials</legend>
+    <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
+      <span>Only stock available for picking can be selected.</span>
+      <span className="font-semibold">{selected.length} selected</span>
+    </div>
+    {data.provisional && <p className="text-xs text-amber-800">Provisional DG/AE template.</p>}
+    {data.components.length === 0 && <p className="text-sm text-muted-foreground">No sub-materials are configured for this type.</p>}
+    <div className="max-h-[32dvh] divide-y overflow-y-auto rounded-lg border">
+      {data.components.map((component) => {
+        const available = component.options.filter((option) => Number(option.available_quantity) >= Number(option.quantity));
+        return <section key={component.key} className="space-y-2 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <h3 className="font-semibold">{component.name}</h3>
+            {!available.length && <Badge variant="outline">No available stock</Badge>}
+          </div>
+          {available.map((option) => <label key={option.code} className="flex items-start gap-2 rounded-md bg-muted/40 p-2 text-xs">
+            <input type="checkbox" className="mt-0.5 accent-primary" checked={selected.includes(option.code)}
+              onChange={() => toggle(option.code)} />
+            <span className="min-w-0 break-words">
+              <span className="font-semibold">{displayMaterialCode(option.package_code)} · {option.quantity} {option.uom}</span>
+              <span className="block font-mono text-muted-foreground">{option.code}</span>
+            </span>
+          </label>)}
+        </section>;
+      })}
+    </div>
+  </fieldset>;
+}
+
+function isDgOrAeProduct(product: Pick<AssemblyProductOption, "product_code" | "product_name">) {
+  return /^(?:FG[-_ ])?(?:DG|AE)(?:$|[-_ ]|\d)/i.test(product.product_code.trim()) ||
+    /^(?:(?:DG|AE)(?:\b|\d)|Diesel Generator\b|Acoustic Enclosure\b)/i.test(product.product_name.trim());
+}
+
 function AssemblyMaterialRequestsPage() {
   const navigate = useNavigate();
   const [requests, setRequests] = useState<AssemblyMaterialRequest[]>([]);
@@ -149,6 +196,19 @@ function AssemblyMaterialRequestsPage() {
   const moduleSearchParams = useSearch({ strict: false }) as { search?: string };
   useEffect(() => { if (typeof moduleSearchParams.search === "string") setSearchTerm(moduleSearchParams.search); }, [moduleSearchParams.search]);
   const [statusFilter, setStatusFilter] = useState("ALL");
+  const siteFilters = useSiteOperationFilters();
+  const { matches: matchesSiteScope } = siteFilters;
+  const readOnly = siteFilters.role === "SITE_MANAGER";
+  const isEngineer = siteFilters.role === "SITE_ENGINEER";
+  const canEditCatalog = !readOnly && !isEngineer;
+  const assemblyUnitOptions = siteFilters.units;
+  const [selectedAssemblyUnitCode, setSelectedAssemblyUnitCode] = useState("");
+  const canCreate = !readOnly && (!isEngineer || Boolean(selectedAssemblyUnitCode));
+
+  useEffect(() => {
+    if (isEngineer) setSelectedAssemblyUnitCode((current) =>
+      assemblyUnitOptions.some((unit) => unit.code === current) ? current : assemblyUnitOptions[0]?.code || "");
+  }, [isEngineer, assemblyUnitOptions]);
 
   // Create Modal State
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -158,37 +218,27 @@ function AssemblyMaterialRequestsPage() {
   const [creating, setCreating] = useState(false);
   const [formData, setFormData] = useState({
     product_code: "",
-    target_quantity: "",
     required_date: "",
     remarks: "",
   });
 
   const [requiredDateError, setRequiredDateError] = useState<string | null>(null);
+  const [packageComponents, setPackageComponents] = useState<AssemblyPackageComponents | null>(null);
+  const [selectedComponents, setSelectedComponents] = useState<string[]>([]);
+  const packageType = formData.product_code === "template:DG" ? "DG" : formData.product_code === "template:AE" ? "AE" : null;
   const openCreateRequest = () => {
-    const defaultProduct = products[0]?.product_code || "";
     setFormData({
-      product_code: defaultProduct,
-      target_quantity: "10",
+      product_code: "template:DG",
       required_date: localDateInput(),
       remarks: "",
     });
     setRequiredDateError(null);
     setBomPreview(null);
     setBomPreviewError(null);
+    setPackageComponents(null);
+    setSelectedComponents([]);
     setIsCreateOpen(true);
   };
-
-  useEffect(() => {
-    if (isCreateOpen && products.length > 0 && !formData.product_code) {
-      setFormData((prev) => ({
-        ...prev,
-        product_code: prev.product_code || products[0]?.product_code || "",
-        target_quantity: prev.target_quantity || "10",
-        required_date: prev.required_date || localDateInput(),
-      }));
-    }
-  }, [isCreateOpen, products, formData.product_code]);
-
 
   // Quick Add Product State
   const [isAddProductOpen, setIsAddProductOpen] = useState(false);
@@ -313,20 +363,7 @@ function AssemblyMaterialRequestsPage() {
   // Detail Modal State
   const [selectedRequest, setSelectedRequest] = useState<AssemblyMaterialRequest | null>(null);
 
-  // Assembly receipt confirmation state
-  const [isReceiptOpen, setIsReceiptOpen] = useState(false);
-  const [receiptRequest, setReceiptRequest] = useState<AssemblyMaterialRequest | null>(null);
-  const [receiptItems, setReceiptItems] = useState<
-    Array<{
-      material_code: string;
-      material_name: string;
-      issued_quantity: number;
-      received_quantity: number;
-      uom: string;
-    }>
-  >([]);
-  const [receiptRemarks, setReceiptRemarks] = useState("");
-  const [confirmingReceipt, setConfirmingReceipt] = useState(false);
+  const [inspectionRequestId, setInspectionRequestId] = useState<string>();
 
   const loadRequests = useCallback(async (isManual = false) => {
     if (isManual) setRefreshing(true);
@@ -354,51 +391,6 @@ function AssemblyMaterialRequestsPage() {
     }
   };
 
-  const handleOpenReceiptModal = async (req: AssemblyMaterialRequest) => {
-    try {
-      const detail = await api.getAssemblyMaterialRequestDetail(req.id);
-      setReceiptRequest(detail);
-      const items = (detail.items || []).map((it) => ({
-        material_code: it.material_code,
-        material_name: it.material_name || it.material_code,
-        issued_quantity: it.issued_quantity ?? 0,
-        received_quantity: detail.material_received_at
-          ? (it.received_quantity ?? 0)
-          : (it.issued_quantity ?? 0),
-        uom: it.uom || "PCS",
-      }));
-      setReceiptItems(items);
-      setReceiptRemarks("");
-      setIsReceiptOpen(true);
-    } catch (err: any) {
-      toast.error(err?.message || "Failed to load request details for receipt.");
-    }
-  };
-
-  const handleConfirmReceipt = async () => {
-    if (!receiptRequest) return;
-    try {
-      setConfirmingReceipt(true);
-      const result = await api.confirmAssemblyMaterialReceipt(receiptRequest.id, {
-        received_items: receiptItems.map((i) => ({
-          material_code: i.material_code,
-          received_quantity: Number(i.received_quantity),
-        })),
-        remarks: receiptRemarks,
-      });
-      toast.success(
-        result.message || `Materials confirmed received for Order ${receiptRequest.order_number}.`,
-      );
-      setIsReceiptOpen(false);
-      setReceiptRequest(null);
-      await loadRequests();
-    } catch (err: any) {
-      toast.error(err?.message || "Failed to confirm material receipt.");
-    } finally {
-      setConfirmingReceipt(false);
-    }
-  };
-
   const loadProducts = async () => {
     try {
       // Only BOM-backed products are eligible for an assembly material request.
@@ -406,7 +398,7 @@ function AssemblyMaterialRequestsPage() {
       // In the bill of materials, only available materials (warehouse stock > 0) are shown to assembly.
       const productRows = await api.getAssemblyProducts();
       await refreshAvailableMaterials();
-      setProducts(productRows);
+      setProducts(productRows.filter(isDgOrAeProduct));
     } catch (err: any) {
       console.error("Failed to load products master:", err);
     }
@@ -425,17 +417,20 @@ function AssemblyMaterialRequestsPage() {
     let active = true;
     setBomPreview(null);
     setBomPreviewError(null);
+    setPackageComponents(null);
     if (!isCreateOpen || !formData.product_code) {
       setLoadingBOM(false);
       return;
     }
     setLoadingBOM(true);
-    void api.getProductBOM(formData.product_code, Number(formData.target_quantity) > 0 ? Number(formData.target_quantity) : 1)
-      .then(result => { if (active) setBomPreview(result); })
-      .catch((err: Error) => { if (active) setBomPreviewError(err.message || "Unable to load the selected product's BOM."); })
+    const loadRequirements = packageType
+      ? api.getAssemblyPackageComponents(packageType).then(result => { if (active) setPackageComponents(result); })
+      : api.getProductBOM(formData.product_code, ASSEMBLY_REQUEST_QUANTITY).then(result => { if (active) setBomPreview(result); });
+    void loadRequirements
+      .catch((err: Error) => { if (active) setBomPreviewError(err.message || "Unable to load material requirements."); })
       .finally(() => { if (active) setLoadingBOM(false); });
     return () => { active = false; };
-  }, [isCreateOpen, formData.product_code, formData.target_quantity, bomRevision]);
+  }, [isCreateOpen, formData.product_code, packageType, bomRevision]);
 
   const handleCreateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -465,6 +460,11 @@ function AssemblyMaterialRequestsPage() {
       newProductData.product_code.trim() ||
       generateProductSKU(newProductData.product_name, existingCodes)
     ).toUpperCase();
+
+    if (!isDgOrAeProduct({ product_name: newProductData.product_name, product_code: finalCode })) {
+      toast.error("Use a DG or AE product name or code.");
+      return;
+    }
 
     try {
       setAddingProduct(true);
@@ -499,25 +499,29 @@ function AssemblyMaterialRequestsPage() {
 
   const handleCreateRequest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.product_code) {
-      toast.error("Please select a product to manufacture.");
+    if (!packageType && !products.some((product) => product.product_code === formData.product_code)) {
+      toast.error("Select a product to assemble.");
+      return;
+    }
+    if (isEngineer && !selectedAssemblyUnitCode) {
+      toast.error("Select an active project unit before creating the requisition.");
       return;
     }
     if (showBomMaterial || savingBomMaterial) { toast.error("Save or cancel the new BOM material first."); return; }
-    if (loadingBOM || (bomPreview && (bomPreview.product_code !== formData.product_code || Number(bomPreview.target_quantity) !== Number(formData.target_quantity)))) {
+    if (loadingBOM || (bomPreview && (bomPreview.product_code !== formData.product_code || Number(bomPreview.target_quantity) !== ASSEMBLY_REQUEST_QUANTITY))) {
       toast.error("Wait for the material requirements to finish updating.");
       return;
     }
-    if (!bomPreview?.materials?.length) {
+    if (packageType && (packageComponents?.product_code !== packageType || !selectedComponents.length)) {
+      toast.error("Select at least one available sub-material.");
+      return;
+    }
+    if (!packageType && !bomPreview?.materials?.length) {
       toast.error("An active BOM with components is required before submitting this request.");
       return;
     }
-    if (insufficientBomMaterials.length) {
+    if (!packageType && insufficientBomMaterials.length) {
       toast.error(`Insufficient warehouse stock: ${insufficientBomMaterials.map(item => `${item.material_code} needs ${item.required_quantity} ${item.uom}, only ${item.available_quantity ?? 0} available`).join("; ")}.`);
-      return;
-    }
-    if (parsePositiveNumber(formData.target_quantity) === null) {
-      toast.error("Production quantity must be greater than 0.");
       return;
     }
     const dateError = completionDateError(formData.required_date);
@@ -531,10 +535,12 @@ function AssemblyMaterialRequestsPage() {
     try {
       setCreating(true);
       const newReq = await api.createAssemblyMaterialRequest({
-        product_code: formData.product_code,
-        target_quantity: Number(formData.target_quantity),
+        product_code: packageType || formData.product_code,
+        ...(packageType && { component_qrs: selectedComponents }),
+        target_quantity: ASSEMBLY_REQUEST_QUANTITY,
         required_date: requiredDate,
         remarks: formData.remarks,
+        assembly_unit_code: selectedAssemblyUnitCode || undefined,
       });
 
       toast.success(
@@ -543,7 +549,6 @@ function AssemblyMaterialRequestsPage() {
       setIsCreateOpen(false);
       setFormData({
         product_code: "",
-        target_quantity: "",
         required_date: "",
         remarks: "",
       });
@@ -571,6 +576,7 @@ function AssemblyMaterialRequestsPage() {
   const filteredRequests = useMemo(() => {
     const query = searchTerm.toLowerCase().trim();
     return requests.filter((r) => {
+      if (!matchesSiteScope(r, r.requested_by, r.material_received_by)) return false;
       if (statusFilter !== "ALL" && !statusGroups[statusFilter]?.includes(r.status.toUpperCase()))
         return false;
       return (
@@ -581,10 +587,10 @@ function AssemblyMaterialRequestsPage() {
           r.product_name,
           r.product_code,
           ...r.items.flatMap((item) => [item.material_code, item.material_name]),
-        ].some((value) => value?.toLowerCase().includes(query))
+        ].some((value) => matchesMaterialDisplay(value, query))
       );
     });
-  }, [requests, searchTerm, statusFilter]);
+  }, [requests, searchTerm, statusFilter, matchesSiteScope]);
   const [requestPage, setRequestPage] = useState(1);
   const requestPageCount = Math.max(1, Math.ceil(filteredRequests.length / 10));
   const currentRequestPage = Math.min(requestPage, requestPageCount);
@@ -618,18 +624,20 @@ function AssemblyMaterialRequestsPage() {
             className="rounded-xl text-xs gap-1.5 shadow-2xs hover:bg-muted/80"
           >
             <RefreshCw className={cn("size-3.5", refreshing && "animate-spin text-primary")} /></Button>
-          <Button
+          {canCreate && <Button
             size="sm"
             onClick={openCreateRequest}
             className="rounded-xl text-xs gap-1.5 font-semibold shadow-soft bg-primary text-primary-foreground hover:bg-primary/90"
           >
             <PlusCircle className="size-3.5" />
             New Material Request
-          </Button>
+          </Button>}
         </div>
       }
     >
       <div className="assembly-material-requests-page min-w-0 space-y-5">
+        {readOnly && <PreassemblyExceptionsPanel />}
+        <SiteOperationFilters filters={siteFilters} actors={requests.flatMap((row) => [row.requested_by, row.material_received_by])} />
         <div
           className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
           aria-busy={loading || refreshing}
@@ -770,7 +778,10 @@ function AssemblyMaterialRequestsPage() {
               <p className="text-xs text-muted-foreground mt-1 max-w-sm mx-auto">
                 {searchTerm || statusFilter !== "ALL"
                   ? "Try resetting your search query or switching to 'All' status filter."
-                  : "Submit a new material request to stage raw components from warehouse inventory."}
+                  : isEngineer && !selectedAssemblyUnitCode
+                    ? "Ask your Site Manager to assign an active project unit."
+                    : readOnly ? "Requests submitted by Site Engineers will appear here."
+                    : "Submit a new material request to stage raw components from warehouse inventory."}
               </p>
               <div className="mt-4 flex items-center justify-center gap-2">
                 {searchTerm || statusFilter !== "ALL" ? (
@@ -785,7 +796,7 @@ function AssemblyMaterialRequestsPage() {
                   >
                     Reset Filters
                   </Button>
-                ) : (
+                ) : canCreate && (
                   <Button
                     size="sm"
                     className="rounded-xl text-xs gap-1.5 font-semibold"
@@ -825,19 +836,20 @@ function AssemblyMaterialRequestsPage() {
                         </div>
                         <div className="whitespace-nowrap text-[10px] text-muted-foreground mt-0.5">
                           {formatDate(r.created_at)}
+                          {r.requested_by && <div>Requested by {r.requested_by}</div>}
                         </div>
                       </td>
 
                       <td className="py-3.5 px-3 font-mono">{r.assembly_unit_code || "—"}</td>
 
-                      {/* Product to Manufacture */}
+                      {/* Product to Assemble */}
                       <td className="py-3.5 px-3">
                         <div className="font-semibold text-foreground text-xs">
                           {r.product_name}
                         </div>
                         {r.product_code && (
                           <div className="text-[11px] text-muted-foreground flex items-center gap-1.5 mt-0.5">
-                            <span className="font-mono text-[10px]">{r.product_code}</span>
+                            <span className="font-mono text-[10px]">{displayMaterialCode(r.product_code)}</span>
                           </div>
                         )}
                       </td>
@@ -861,7 +873,14 @@ function AssemblyMaterialRequestsPage() {
                       </td>
 
                       {/* Warehouse Status */}
-                      <td className="py-3.5 px-3 whitespace-nowrap">{getStatusBadge(r.status)}</td>
+                      <td className="py-3.5 px-3 whitespace-nowrap">
+                        {getStatusBadge(r.status)}
+                        {["ISSUED", "RECEIVED"].includes(r.status) && r.preassembly_qc_status && (
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            {r.preassembly_qc_status === "PASSED" ? "Pre-assembly QC passed" : r.preassembly_qc_status === "EXCEPTIONS" ? "QC exceptions ? on hold" : r.preassembly_qc_status === "LEGACY" ? "Legacy receipt" : "Pre-assembly QC pending"}
+                          </p>
+                        )}
+                      </td>
 
                       {/* Action Buttons */}
                       <td className="py-3.5 px-3 text-right whitespace-nowrap">
@@ -869,15 +888,18 @@ function AssemblyMaterialRequestsPage() {
                           className="flex items-center justify-end gap-2"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          {r.status === "ISSUED" && (
+                          {isEngineer && (r.status === "ISSUED" || (r.status === "RECEIVED" && r.order_status === "MATERIAL_READY" && r.preassembly_qc_status !== "PASSED")) && (
                             <Button
                               size="sm"
                               className="h-7 px-3 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 rounded-lg shadow-sm"
-                              onClick={() => handleOpenReceiptModal(r)}
+                              onClick={() => setInspectionRequestId(r.id)}
                             >
                               <CheckCircle2 className="size-3.5" />
                               Confirm Receipt
                             </Button>
+                          )}
+                          {(r.preassembly_qc_status === "PASSED" || r.preassembly_qc_status === "EXCEPTIONS" || (readOnly && r.status === "ISSUED")) && (
+                            <Button size="sm" variant="outline" onClick={() => setInspectionRequestId(r.id)}>View QC</Button>
                           )}
                           {r.status === "RECEIVED" && (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
@@ -923,8 +945,7 @@ function AssemblyMaterialRequestsPage() {
                 Request Raw Materials from Warehouse
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground">
-                Select a product and production target. Required components are automatically
-                computed from the Product BOM and submitted to Warehouse staging.
+                Select a DG or AE product and request the sub-materials you need for one assembly.
               </DialogDescription>
             </DialogHeader>
 
@@ -932,80 +953,55 @@ function AssemblyMaterialRequestsPage() {
               {/* Product Selection */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-foreground flex items-center gap-1">
-                    Product to Manufacture <span className="text-destructive">*</span>
+                  <label htmlFor="assembly-product" className="text-xs font-semibold text-foreground flex items-center gap-1">
+                    Product to Assemble <span className="text-destructive">*</span>
                   </label>
                 </div>
                 <div className="flex items-center gap-2">
                   <select
+                    id="assembly-product"
                     className="min-w-0 flex-1 h-11 rounded-xl border border-input bg-card px-3 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
                     value={formData.product_code}
-                    onChange={(e) => setFormData({ ...formData, product_code: e.target.value })}
+                    onChange={(e) => {
+                      setFormData({ ...formData, product_code: e.target.value });
+                      setSelectedComponents([]);
+                    }}
                     required
                   >
-                    <option value="" disabled>
-                      Select a manufacturable product...
-                    </option>
-                    {products.length === 0 ? (
-                      <option value="" disabled>
-                        No active BOM-backed products available
+                    <option value="template:DG">DG Set</option>
+                    <option value="template:AE">Acoustic Enclosure (AE)</option>
+                    {canEditCatalog && products.map((p) => (
+                      <option key={p.id} value={p.product_code}>
+                        {p.product_name} ({displayMaterialCode(p.product_code)})
                       </option>
-                    ) : (
-                      products.map((p) => (
-                        <option key={p.id} value={p.product_code}>
-                          {p.product_name} ({p.product_code})
-                        </option>
-                      ))
-                    )}
+                    ))}
                   </select>
-                  <Button
+                  {canEditCatalog && <Button
                     type="button"
                     variant="outline"
                     size="sm"
                     onClick={openAddProductModal}
                     className="h-11 px-3 rounded-xl text-sm gap-1 font-semibold border-primary/30 text-primary hover:bg-primary/10 shrink-0"
-                    title="Add new manufacturable product & BOM"
+                    title="Add DG or AE product and BOM"
                   >
                     <Plus className="size-3.5" />
                     Add
-                  </Button>
+                  </Button>}
                 </div>
-                {products.length === 0 && (
-                  <p className="text-[11px] text-amber-600">
-                    No eligible products are configured. Add a product with an active BOM before
-                    creating a warehouse request.
-                  </p>
-                )}
               </div>
 
-              {/* Quantity & Required Date */}
+              {/* Project unit and required date */}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <label htmlFor="production-target-quantity" className="text-xs font-semibold text-foreground">
-                    Production Quantity (finished products) *
-                  </label>
-                  <div className="relative">
-                    <Input
-                      type="number"
-                      min="1"
-                      step="1"
-                      id="production-target-quantity"
-                      aria-describedby="production-target-help"
-                      value={formData.target_quantity}
-                      onChange={(e) =>
-                        setFormData({ ...formData, target_quantity: e.target.value })
-                      }
-                      required
-                      placeholder="Enter quantity"
-                      className="h-11 pr-12 text-sm rounded-xl"
-                    />
-                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-medium text-muted-foreground pointer-events-none">
-                      PCS
-                    </span>
-                  </div>
-                  <p id="production-target-help" className="text-[11px] leading-5 text-muted-foreground">Number of finished products to make. Required material = this quantity multiplied by material quantity per product in the BOM.</p>
-                </div>
-
+                {isEngineer && <div className="space-y-1.5 sm:col-span-2">
+                  <label htmlFor="assembly-project-unit" className="text-xs font-semibold text-foreground">Project / Unit *</label>
+                  <select id="assembly-project-unit" className="h-11 w-full rounded-xl border border-input bg-card px-3 text-sm" value={selectedAssemblyUnitCode} onChange={(event) => setSelectedAssemblyUnitCode(event.target.value)} required>
+                    <option value="" disabled>Select assigned project unit</option>
+                    {assemblyUnitOptions.map((unit) => <option key={unit.code} value={unit.code}>
+                      {unit.project?.name ? unit.project.name + " · " : ""}{unit.name} ({unit.code})
+                    </option>)}
+                  </select>
+                  {!assemblyUnitOptions.length && <p className="text-xs text-amber-700">No active project units are available for your account.</p>}
+                </div>}
                 <div className="space-y-1.5">
                   <label
                     htmlFor="required-completion-date"
@@ -1059,19 +1055,24 @@ function AssemblyMaterialRequestsPage() {
               {loadingBOM ? (
                 <div className="rounded-xl border border-border/80 bg-muted/20 p-3.5 flex items-center justify-center gap-2 text-xs text-muted-foreground">
                   <RefreshCw className="size-3.5 animate-spin text-primary" />
-                  <span>Calculating material requirements from Product BOM...</span>
+                  <span>Loading material requirements…</span>
                 </div>
               ) : bomPreviewError ? (
                 <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3.5 text-xs text-destructive">
                   {bomPreviewError}
                 </div>
-              ) : bomPreview ? (
+              ) : packageType && packageComponents?.product_code === packageType ? (
+                <PackageComponentSelection data={packageComponents} selected={selectedComponents}
+                  toggle={(code) => setSelectedComponents((previous) => previous.includes(code)
+                    ? previous.filter((item) => item !== code)
+                    : [...previous, code])} />
+              ) : !packageType && bomPreview ? (
                 <div className="rounded-xl border border-border bg-card p-3.5 space-y-2">
                   <div className="flex items-center justify-between text-xs">
                     <div className="flex items-center gap-1.5 font-semibold text-foreground">
                       <Layers className="size-3.5 text-primary" />
                       <span>BOM Material Preview ({bomPreview.materials?.length || 0} {bomPreview.materials?.length === 1 ? "Item" : "Items"})</span>
-                      <Button type="button" size="sm" variant="outline" className="ml-2 h-7 gap-1 text-xs" disabled={savingBomMaterial} onClick={() => { setEditingBomMaterial(false); setBomMaterialDraft({ material_code: "", quantity_per_unit: "1" }); setShowBomMaterial(true); setBomMaterialError(""); }}><Plus className="size-3.5" />Add Material</Button>
+                      {canEditCatalog && <Button type="button" size="sm" variant="outline" className="ml-2 h-7 gap-1 text-xs" disabled={savingBomMaterial} onClick={() => { setEditingBomMaterial(false); setBomMaterialDraft({ material_code: "", quantity_per_unit: "1" }); setShowBomMaterial(true); setBomMaterialError(""); }}><Plus className="size-3.5" />Add Material</Button>}
                     </div>
                     <span className="text-[11px] text-muted-foreground font-mono">
                       BOM: {bomPreview.bom_number}
@@ -1079,10 +1080,10 @@ function AssemblyMaterialRequestsPage() {
                   </div>
 
                   {showBomMaterial && <div className="space-y-3 rounded-xl border border-primary/20 bg-primary/5 p-3">
-                    <p className="text-xs text-muted-foreground">Add an available component to this product's saved BOM. Its total requirement is calculated using the production quantity.</p>
+                    <p className="text-xs text-muted-foreground">Add an available component to this product's saved BOM.</p>
                     <div className="grid gap-3 sm:grid-cols-[1fr_160px_72px]">
                       <div className="space-y-1.5"><label htmlFor="bom-add-material" className="text-xs font-semibold">Raw Material</label><select id="bom-add-material" disabled={savingBomMaterial || editingBomMaterial} className="h-9 w-full rounded-xl border bg-card px-3 text-sm" value={bomMaterialDraft.material_code} onChange={e => setBomMaterialDraft({ ...bomMaterialDraft, material_code: e.target.value })}>
-                        <option value="">Select material...</option>{rawMaterials.filter(material => editingBomMaterial || !bomPreview.materials?.some(item => item.material_code === material.code)).map(material => <option key={material.id || material.code} value={material.code}>{material.name} ({material.code})</option>)}
+                        <option value="">Select material...</option>{rawMaterials.filter(material => editingBomMaterial || !bomPreview.materials?.some(item => item.material_code === material.code)).map(material => <option key={material.id || material.code} value={material.code}>{material.name} ({displayMaterialCode(material.code)})</option>)}
                       </select></div>
                       <div className="space-y-1.5"><label htmlFor="bom-add-quantity" className="text-xs font-semibold">Qty per Product</label><Input id="bom-add-quantity" disabled={savingBomMaterial} type="number" min="0.0001" step="0.0001" value={bomMaterialDraft.quantity_per_unit} onChange={e => setBomMaterialDraft({ ...bomMaterialDraft, quantity_per_unit: e.target.value })} className="h-9" /></div>
                       <div className="space-y-1.5"><label className="text-xs font-semibold">UOM</label><div className="flex h-9 items-center rounded-xl border px-3 text-xs">{rawMaterials.find(material => material.code === bomMaterialDraft.material_code)?.uom || "-"}</div></div>
@@ -1109,23 +1110,23 @@ function AssemblyMaterialRequestsPage() {
                               className="hover:bg-muted/20"
                             >
                               <td className="p-2 pl-3 font-medium text-foreground truncate max-w-[160px]">
-                                {item.material_code}
+                                {displayMaterialCode(item.material_code)}
                                 <span className="block text-[10px] text-muted-foreground truncate font-normal">
-                                  {item.material_name}
+                                  {displayMaterialCode(item.material_name)}
                                 </span>
                               </td>
                               <td className="p-2 text-right">{item.quantity_per_unit}</td>
                               <td className="p-2 text-right font-bold text-foreground">
-                                {Number(formData.target_quantity) > 0 ? item.required_quantity : "Enter quantity"}
+                                {item.required_quantity}
                               </td>
                               <td className={`p-2 text-right font-bold ${Number(item.available_quantity ?? 0) >= Number(item.required_quantity) ? "text-emerald-700 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}`}>
                                 {item.available_quantity ?? 0}
                               </td>
                               <td className="p-2 text-right pr-3 font-medium">{item.uom}</td>
-                              <td className="p-2 text-right"><Button type="button" variant="outline" size="sm" disabled={savingBomMaterial} onClick={() => {
+                              <td className="p-2 text-right">{canEditCatalog && <Button type="button" variant="outline" size="sm" disabled={savingBomMaterial} onClick={() => {
                                 setEditingBomMaterial(true); setBomMaterialDraft({ material_code: item.material_code, quantity_per_unit: String(item.quantity_per_unit) });
                                 setBomMaterialError(""); setShowBomMaterial(true);
-                              }}>Edit</Button></td>
+                              }}>Edit</Button>}</td>
                             </tr>
                           );
                         })}
@@ -1139,7 +1140,7 @@ function AssemblyMaterialRequestsPage() {
                   )}
                   {insufficientBomMaterials.length > 0 && (
                     <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
-                      Not enough warehouse stock for {insufficientBomMaterials.map(item => item.material_code).join(", ")}. Reduce the production quantity or wait for stock before submitting.
+                      Not enough warehouse stock for {insufficientBomMaterials.map(item => displayMaterialCode(item.material_code)).join(", ")}. Wait for stock before submitting.
                     </p>
                   )}
                 </div>
@@ -1171,7 +1172,9 @@ function AssemblyMaterialRequestsPage() {
                 <Button
                   type="submit"
                   size="sm"
-                  disabled={creating || showBomMaterial || savingBomMaterial || loadingBOM || !bomPreview || !bomPreview.materials?.length || bomPreview.product_code !== formData.product_code || Number(bomPreview.target_quantity) !== Number(formData.target_quantity)}
+                  disabled={creating || showBomMaterial || savingBomMaterial || loadingBOM || (packageType
+                    ? packageComponents?.product_code !== packageType || !selectedComponents.length
+                    : !bomPreview?.materials?.length || bomPreview.product_code !== formData.product_code || Number(bomPreview.target_quantity) !== ASSEMBLY_REQUEST_QUANTITY)}
                   className="h-11 w-full min-w-0 rounded-xl gap-2 px-4 bg-primary text-primary-foreground hover:bg-primary/90 font-semibold shadow-soft sm:w-auto"
                 >
                   {creating && <RefreshCw className="size-3.5 animate-spin" />}
@@ -1190,7 +1193,7 @@ function AssemblyMaterialRequestsPage() {
             <DialogHeader className="border-b border-border/60 pb-4 pr-6 text-left">
               <DialogTitle className="text-lg font-bold text-foreground flex items-center gap-2">
                 <PlusCircle className="size-5 text-primary" />
-                Add Manufacturable Product & BOM
+                Add DG or AE Product & BOM
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground mt-1">
                 Register a new finished good item and define its Bill of Materials components for
@@ -1204,7 +1207,7 @@ function AssemblyMaterialRequestsPage() {
                   <label className="text-xs font-semibold text-foreground">Product Name *</label>
                   <Input
                     type="text"
-                    placeholder="e.g. Smart Sensor Hub"
+                    placeholder="e.g. DG Set"
                     value={newProductData.product_name}
                     onChange={(e) => handleProductNameChange(e.target.value)}
                     required
@@ -1221,7 +1224,7 @@ function AssemblyMaterialRequestsPage() {
                   <div className="relative flex items-center">
                     <Input
                       type="text"
-                      placeholder="e.g. FG-SSH-001"
+                      placeholder="e.g. FG-DG-001"
                       value={newProductData.product_code}
                       onChange={(e) => {
                         setSkuManuallyEdited(true);
@@ -1299,7 +1302,7 @@ function AssemblyMaterialRequestsPage() {
                       <option value="">{loadingRawMaterials ? "Checking warehouse availability..." : rawMaterials.length ? "Select available material..." : "No available materials"}</option>
                       {rawMaterials.filter((material) => Number(material.available_quantity) > 0).map((material) => (
                         <option key={material.id || material.code} value={material.code}>
-                          {material.name} ({material.code}) · Avail: {material.available_quantity ?? 0} {material.uom}
+                          {material.name} ({displayMaterialCode(material.code)}) · Avail: {material.available_quantity ?? 0} {material.uom}
                         </option>
                       ))}
                     </select>
@@ -1425,12 +1428,12 @@ function AssemblyMaterialRequestsPage() {
               <div className="space-y-4 pt-3">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-xl bg-muted/30 border border-border text-xs">
                   <div>
-                    <span className="text-muted-foreground">Product to Manufacture</span>
+                    <span className="text-muted-foreground">Product to Assemble</span>
                     <p className="font-semibold text-foreground mt-0.5">
                       {selectedRequest.product_name}
                     </p>
                     <p className="text-[10px] text-muted-foreground font-mono">
-                      {selectedRequest.product_code}
+                      {displayMaterialCode(selectedRequest.product_code)}
                     </p>
                   </div>
                   <div>
@@ -1495,7 +1498,7 @@ function AssemblyMaterialRequestsPage() {
 
                 <div>
                   <h4 className="text-xs font-semibold text-foreground mb-2 flex items-center justify-between">
-                    <span>Required BOM Items ({selectedRequest.items?.length || 0})</span>
+                    <span>Requested Materials ({selectedRequest.items?.length || 0})</span>
                     <span className="text-[11px] text-muted-foreground font-normal">
                       Requisition Details
                     </span>
@@ -1519,10 +1522,10 @@ function AssemblyMaterialRequestsPage() {
                         {selectedRequest.items?.map((item, idx) => (
                           <tr key={idx}>
                             <td className="py-2.5 px-3 font-mono font-medium text-foreground">
-                              {item.material_code}
+                              {displayMaterialCode(item.material_code)}
                             </td>
                             <td className="py-2.5 px-3 text-foreground font-medium">
-                              {item.material_name}
+                              {displayMaterialCode(item.material_name)}
                             </td>
                             <td className="py-2.5 px-3 text-right font-bold text-foreground">
                               {Number(item.quantity).toLocaleString()} {item.uom}
@@ -1562,167 +1565,13 @@ function AssemblyMaterialRequestsPage() {
         {/* ========================================================================= */}
         {/* CONFIRM MATERIAL RECEIPT MODAL */}
         {/* ========================================================================= */}
-        <Dialog open={isReceiptOpen} onOpenChange={setIsReceiptOpen}>
-          <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto p-6 rounded-2xl">
-            <DialogHeader className="border-b border-border/60 pb-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <DialogTitle className="text-lg font-bold text-foreground flex items-center gap-2">
-                    <CheckCircle2 className="size-5 text-emerald-600" />
-                    Confirm Material Receipt
-                  </DialogTitle>
-                  <DialogDescription className="text-xs text-muted-foreground mt-1">
-                    Verify physical items issued by Warehouse and confirm arrival into Assembly
-                    staging.
-                  </DialogDescription>
-                </div>
-                {receiptRequest && (
-                  <Badge className="bg-blue-500/15 text-blue-700 border-blue-500/30 dark:text-blue-300 font-mono">
-                    {receiptRequest.order_number}
-                  </Badge>
-                )}
-              </div>
-            </DialogHeader>
-
-            {receiptRequest && (
-              <div className="space-y-4 pt-3">
-                {/* Reference card */}
-                <div className="grid grid-cols-3 gap-3 p-3.5 rounded-xl bg-muted/40 border border-border text-xs">
-                  <div>
-                    <span className="text-muted-foreground">Product to Manufacture</span>
-                    <p className="font-semibold text-foreground mt-0.5">
-                      {receiptRequest.product_name}
-                    </p>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground">Production Target</span>
-                    <p className="font-semibold text-foreground mt-0.5">
-                      {receiptRequest.target_quantity} {receiptRequest.uom}
-                    </p>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground">Warehouse Issue Ref</span>
-                    <p className="font-semibold text-foreground mt-0.5 font-mono">
-                      {receiptRequest.material_issue?.issue_number || "ISSUE CONFIRMED"}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Items receipt table */}
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <h4 className="text-xs font-semibold text-foreground">
-                      Issued Components ({receiptItems.length})
-                    </h4>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="h-6 px-2 text-[11px] font-semibold text-primary hover:text-primary gap-1"
-                      onClick={() => {
-                        setReceiptItems((prev) =>
-                          prev.map((it) => ({ ...it, received_quantity: it.issued_quantity })),
-                        );
-                        toast.info("All received quantities matched to issued counts.");
-                      }}
-                    >
-                      <Check className="size-3" />
-                      Set All to Issued Qty
-                    </Button>
-                  </div>
-
-                  <div className="overflow-x-auto rounded-xl border border-border bg-card">
-                    <table className="w-full text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-border bg-muted/40 text-[11px] font-semibold text-muted-foreground">
-                          <th className="py-2.5 px-3">Material Code</th>
-                          <th className="py-2.5 px-3">Component Description</th>
-                          <th className="py-2.5 px-3 text-right">Issued Qty</th>
-                          <th className="py-2.5 px-3 text-right w-32">Received Qty</th>
-                          <th className="py-2.5 px-3 text-center">UOM</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border/40">
-                        {receiptItems.map((item, idx) => (
-                          <tr key={idx}>
-                            <td className="py-2.5 px-3 font-mono font-medium text-foreground">
-                              {item.material_code}
-                            </td>
-                            <td className="py-2.5 px-3 text-foreground font-medium">
-                              {item.material_name}
-                            </td>
-                            <td className="py-2.5 px-3 text-right font-medium text-muted-foreground">
-                              {item.issued_quantity}
-                            </td>
-                            <td className="py-1.5 px-3 text-right">
-                              <Input
-                                type="number"
-                                min="0"
-                                step="any"
-                                value={item.received_quantity}
-                                onChange={(e) => {
-                                  const val = Number(e.target.value);
-                                  const updated = [...receiptItems];
-                                  if (updated[idx]) updated[idx].received_quantity = val;
-                                  setReceiptItems(updated);
-                                }}
-                                className="h-7 text-right font-bold text-foreground text-xs rounded-lg"
-                              />
-                            </td>
-                            <td className="py-2.5 px-3 text-center text-muted-foreground">
-                              {item.uom}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                {/* Remarks */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-foreground">
-                    Receipt Remarks / Verification Notes
-                  </label>
-                  <Textarea
-                    placeholder="Physical verification notes (e.g. all components verified sealed and in good condition)..."
-                    value={receiptRemarks}
-                    onChange={(e) => setReceiptRemarks(e.target.value)}
-                    rows={2}
-                    className="text-xs resize-none rounded-xl"
-                  />
-                </div>
-
-                <DialogFooter className="border-t border-border/60 pt-3 mt-4">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="rounded-xl"
-                    onClick={() => setIsReceiptOpen(false)}
-                    disabled={confirmingReceipt}
-                  >
-                    Cancel
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold gap-1.5 shadow-sm"
-                    onClick={handleConfirmReceipt}
-                    disabled={confirmingReceipt}
-                  >
-                    {confirmingReceipt ? (
-                      <RefreshCw className="size-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="size-3.5" />
-                    )}
-                    Confirm Physical Receipt
-                  </Button>
-                </DialogFooter>
-              </div>
-            )}
-          </DialogContent>
-        </Dialog>
+        {inspectionRequestId && <PreassemblyInspectionDialog
+          key={inspectionRequestId}
+          requestId={inspectionRequestId}
+          readOnly={!isEngineer}
+          onClose={() => setInspectionRequestId(undefined)}
+          onSaved={() => void loadRequests()}
+        />}
       </div>
     </AppShell>
   );

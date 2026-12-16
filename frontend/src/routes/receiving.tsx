@@ -1,3 +1,4 @@
+import { formatIstDateTime, formatIstTime } from "@/lib/ist-date-time";
 import { createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AppShell } from "@/components/wms/app-shell";
@@ -157,7 +158,7 @@ function mapArrivalToRecord(arrival: any): InboundRecord {
     const d = new Date(ts);
     return Number.isNaN(d.getTime())
       ? ts
-      : d.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+      : formatIstDateTime(d, { dateStyle: "medium", timeStyle: "short" });
   };
 
   return {
@@ -297,7 +298,7 @@ function ReceivingControlCenter() {
       const d = new Date(iso);
       return Number.isNaN(d.getTime())
         ? iso
-        : d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+        : formatIstTime(d, { hour: "2-digit", minute: "2-digit" });
     };
 
     if (raw.facility_entry_at || (selectedRecord.entryTime && selectedRecord.entryTime !== "—")) {
@@ -385,7 +386,7 @@ function ReceivingControlCenter() {
       events.push({
         time: "Putaway Ready",
         actor: "Warehouse System",
-        event: "Material Handling Unit QR Labels Generated & Ready for Bin Putaway",
+        event: "Material Ready for Bin Putaway with Existing QR",
       });
     }
 
@@ -834,7 +835,7 @@ function ReceivingControlCenter() {
                           <td className="text-center text-emerald-600 font-black">✓</td>
                         </tr>
                         <tr>
-                          <td className="p-2.5">Generate Material / HU QR</td>
+                          <td className="p-2.5">Verify Existing Material QR</td>
                           <td className="text-center text-muted-foreground">—</td>
                           <td className="text-center text-amber-600">Limited</td>
                           <td className="text-center text-muted-foreground">—</td>

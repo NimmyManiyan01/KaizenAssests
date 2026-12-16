@@ -1,5 +1,6 @@
 # Media Uploads & Temp files
 media_uploads/
+private_grn_documents/
 *.log
 .DS_Store
 

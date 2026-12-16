@@ -14,17 +14,26 @@ import logging
 import os
 import re
 import uuid
+from app.common.business_time import in_ist, ist_today
+from app.common.material_identity import display_material_code
 from app.modules.gate.application.transport_validation import (
     COMPLETED_RECEIVING_STATUSES, normalize_vehicle, valid_vehicle, validate_transport, validate_gate_duplicates,
 )
 from decimal import Decimal, InvalidOperation
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import String, cast, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
+from app.modules.gate.application.package_shipments import (
+    claimed_package_asns,
+    lock_packages,
+    package_asns,
+    validate_package_shipment,
+)
 
 from app.common.domain.exceptions import DomainRuleViolationException, NotFoundException
 from app.common.email_utils import render_premium_email, send_email
@@ -33,7 +42,7 @@ from app.modules.gate.adapters.mock_adapters import InMemoryGateEntryRepository
 from app.modules.gate.infrastructure.persistence.models import DamagePhotoModel, DamageReportModel, DockAssignmentModel, DockModel, GateEntryAuditLogModel, GateEntryModel, GateExitModel, ReceivingLineModel, SupplierDamageClaimModel, VehicleExitApprovalModel, FinishedGoodsPickupGateVisitModel, ReplacementShipmentModel
 from app.modules.assembly.infrastructure.persistence.models import AssemblyFinishedGoodsAllocationModel, AssemblyFinishedGoodsModel, FinishedGoodsSectionModel
 from app.modules.assembly.infrastructure.finished_goods import post_dispatch_stock
-from app.common.persistence.models import AsnLineModel, PurchaseOrderModel, AsnModel, MaterialModel, MaterialStockModel, NotificationModel, SupplierContactModel, SupplierModel, SupplierUserModel, FinishedGoodsRequestModel, supplier_material_link
+from app.common.persistence.models import AsnDocumentModel, AsnLineModel, PurchaseOrderItemModel, PurchaseOrderModel, AsnModel, MaterialModel, MaterialStockModel, NotificationModel, SupplierContactModel, SupplierModel, SupplierUserModel, FinishedGoodsRequestModel, supplier_material_link
 from app.modules.receiving.infrastructure.persistence.models import GrnDamageEvidenceModel, GrnLineModel, GrnModel, InventoryReceiptPostingModel
 from app.modules.receiving.domain.events import GrnPostedEvent, PostedInventoryLine
 from app.events.outbox_repository import to_outbox_row
@@ -42,6 +51,9 @@ from app.modules.storage.application.location_strategy import recommend_storage_
 from app.modules.warehouse.infrastructure.persistence.models import WarehouseModel, UserAccountModel
 from app.modules.dock.infrastructure.persistence.models import DockMasterModel, DockAllocationRequestModel
 from app.modules.gate.application.ocr_pipeline import EnterprisePoOcrEngine
+from app.modules.gate.application.asn_attachments import (
+    MAX_ATTACHMENTS, attachment_format, new_asn_document, parse_asn_attachments,
+)
 from app.modules.gate.domain.aggregate import GateEntry
 from app.modules.gate.domain.services import GateVerificationService
 from app.modules.gate.domain.value_objects import (
@@ -364,8 +376,8 @@ def _asn_response(asn: AsnModel, operational_status: str | None = None, gate_inf
         "driver_name": asn.driver_name,
         "driver_contact": asn.driver_contact,
         "expected_arrival_at": asn.expected_arrival_at.isoformat() if asn.expected_arrival_at else None,
-        "delivery_date": asn.expected_arrival_at.date().isoformat() if asn.expected_arrival_at else None,
-        "expected_arrival_date": asn.expected_arrival_at.date().isoformat() if asn.expected_arrival_at else None,
+        "delivery_date": in_ist(asn.expected_arrival_at).date().isoformat() if asn.expected_arrival_at else None,
+        "expected_arrival_date": in_ist(asn.expected_arrival_at).date().isoformat() if asn.expected_arrival_at else None,
         "shipment_date": asn.shipment_date.isoformat() if asn.shipment_date else None,
         "status": effective_status,
         "revision_number": asn.revision_number or 0,
@@ -410,7 +422,7 @@ def _queue_warehouse_asn_notification(session, asn: AsnModel, event: str, messag
     event_key = event.strip().upper()
     session.add(NotificationModel(
         user_role="WAREHOUSE",
-        title=f"ASN {event_key.replace('_', ' ').title()} · {asn.asn_number}",
+        title=f"ASN {event_key.replace('_', ' ').title()} Â· {asn.asn_number}",
         message=message,
         link="/notifications",
         vehicle_number=asn.vehicle_number,
@@ -635,17 +647,25 @@ async def get_material_components(
     response: Response = None,
     status_filter: str = Query(default="ACTIVE", alias="status"),
     available_only: bool = Query(default=False),
+    legacy_only: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     item_codes: list[str] | None = Query(default=None),
+    asn_available: bool = False,
+    editing_asn: str | None = None,
     user: CurrentUser = Depends(get_current_user),
     uow: UnitOfWork = Depends(get_uow)
 ) -> list[dict]:
     materials: list[dict] = []
     try:
+        from app.common.persistence.material_packages import packages
         from app.common.persistence.models import MaterialModel, MaterialStockModel
         from app.modules.storage.infrastructure.persistence.models import InventoryLocationBalanceModel
         material_query = select(MaterialModel)
+        if legacy_only:
+            material_query = material_query.where(~select(packages.c.material_id).where(
+                packages.c.material_id == MaterialModel.id,
+            ).exists()).order_by(MaterialModel.material_code)
         if item_codes:
             material_query = material_query.where(func.upper(MaterialModel.material_code).in_(item_codes))
         if "SUPPLIER" in {role.upper() for role in user.roles}:
@@ -654,8 +674,24 @@ async def get_material_components(
                 supplier_material_link,
                 supplier_material_link.c.material_id == MaterialModel.id,
             ).where(supplier_material_link.c.supplier_id == supplier_id)
+            if asn_available:
+                claims = claimed_package_asns(packages.c.material_id, supplier_id, MaterialModel.material_code)
+                if editing_asn:
+                    claims = claims.where(func.upper(AsnModel.asn_number) != editing_asn.strip().upper())
+                material_query = material_query.where(
+                    ~select(packages.c.material_id).where(
+                        packages.c.material_id == MaterialModel.id,
+                        claims.correlate(packages, MaterialModel).exists(),
+                    ).exists()
+                )
+        if asn_available:
+            material_query = material_query.order_by(MaterialModel.material_code)
+        if asn_available:
+            material_query = material_query.add_columns(select(packages.c.material_id).where(
+                packages.c.material_id == MaterialModel.id,
+            ).exists().label("is_registered_package"))
         res = await uow.session.execute(material_query)
-        db_mats = res.scalars().all()
+        db_mats = res.all()
 
         stock_res = await uow.session.execute(
             select(
@@ -673,7 +709,8 @@ async def get_material_components(
         )
         loc_map = {r[0]: float(r[1]) for r in loc_res.all()}
 
-        for m in db_mats:
+        for row in db_mats:
+            m = row[0]
             if m.material_code and m.material_name:
                 avail_qty = max(stock_map.get(m.material_code, 0.0), loc_map.get(m.material_code, 0.0))
                 materials.append({
@@ -690,10 +727,11 @@ async def get_material_components(
                     "updated_at": m.updated_at.isoformat() if m.updated_at else None,
                     "created_by": m.created_by,
                     "updated_by": m.updated_by,
+                    **({"is_registered_package": row.is_registered_package} if asn_available else {}),
                 })
     except Exception as exc:
         logger.warning("Failed to query materials master list: %s", exc)
-        if item_codes:
+        if item_codes or asn_available:
             raise HTTPException(status_code=503, detail="Could not load material composition.") from exc
 
     filtered = materials if status_filter.upper() == "ALL" else [material for material in materials if str(material.get("status") or "ACTIVE").upper() == status_filter.upper()]
@@ -720,7 +758,9 @@ async def add_material_component(
     if not material_code:
         code_prefix = re.sub(r"[^A-Z0-9]", "", mat_name.upper())[:6] or "MAT"
         material_code = f"MAT-{code_prefix}-{uuid.uuid4().hex[:4].upper()}"
-    existing_result = await uow.session.execute(select(MaterialModel).where(or_(func.lower(MaterialModel.material_name) == mat_name.lower(), func.upper(MaterialModel.material_code) == material_code)))
+    existing_result = await uow.session.execute(select(MaterialModel).where(or_(
+        func.lower(MaterialModel.material_name) == mat_name.lower(), func.upper(MaterialModel.material_code) == material_code,
+    )).limit(1))
     existing = existing_result.scalar_one_or_none()
     if existing:
         raise HTTPException(status_code=409, detail="Material code or material name already exists.")
@@ -760,6 +800,7 @@ async def update_material_component(
     if material is None:
         raise HTTPException(status_code=404, detail="Material not found")
     await _require_supplier_material_ownership(user, uow, material_id)
+    await _reject_package_legacy_write(uow, material_id)
     if "material_name" in payload and not str(payload["material_name"]).strip():
         raise HTTPException(status_code=422, detail="Material name is required")
     if "category" in payload and not str(payload["category"]).strip():
@@ -786,6 +827,7 @@ async def update_material_component_status(
     if material is None:
         raise HTTPException(status_code=404, detail="Material not found")
     await _require_supplier_material_ownership(user, uow, material_id)
+    await _reject_package_legacy_write(uow, material_id)
     next_status = str(payload.get("status") or "").title()
     if next_status not in {"Active", "Inactive"}:
         raise HTTPException(status_code=422, detail="Status must be Active or Inactive")
@@ -805,6 +847,7 @@ async def delete_material_component(
     if material is None:
         raise HTTPException(status_code=404, detail="Material not found")
     await _require_supplier_material_ownership(user, uow, material_id)
+    await _reject_package_legacy_write(uow, material_id)
     reference = await uow.session.execute(select(AsnLineModel.id).where(AsnLineModel.material_id == material_id).limit(1))
     if reference.scalar_one_or_none() is not None:
         raise HTTPException(status_code=409, detail="Material is referenced by an ASN and cannot be deleted. Deactivate it instead.")
@@ -821,6 +864,13 @@ async def delete_material_component(
         material.updated_at = datetime.datetime.now()
         await uow.session.commit()
         return {"id": str(material_id), "deleted": False, "status": "Inactive", "message": "Material is referenced by a transaction and was deactivated instead."}
+
+
+async def _reject_package_legacy_write(uow: UnitOfWork, material_id: uuid.UUID) -> None:
+    from app.common.persistence.material_packages import packages
+
+    if await uow.session.scalar(select(packages.c.material_id).where(packages.c.material_id == material_id)):
+        raise HTTPException(409, "Manage registered DG and AE packages in Material Master. Their identity and component mappings are permanent.")
 
 
 async def _require_supplier_material_ownership(
@@ -844,7 +894,7 @@ async def _require_supplier_material_ownership(
 
 @preview_router.get("/asns/next-number")
 async def get_next_asn_number(uow: UnitOfWork = Depends(get_uow)) -> dict:
-    year = datetime.date.today().year
+    year = ist_today().year
     prefix = f"ASN-{year}-"
     result = await uow.session.execute(
         select(AsnModel.asn_number).where(AsnModel.asn_number.like(f"{prefix}%"))
@@ -1035,14 +1085,14 @@ async def download_supplier_asn_pdf(
             asn.status = "FINALIZED"
         _queue_warehouse_asn_notification(
             uow.session, asn, "FINALIZED",
-            f"{asn.asn_number} was finalized and downloaded. Vehicle {asn.vehicle_number or '—'} is awaiting dispatch.",
+            f"{asn.asn_number} was finalized and downloaded. Vehicle {asn.vehicle_number or 'â€”'} is awaiting dispatch.",
         )
         await uow.session.commit()
 
     details = next((item for item in (asn.logistics or []) if isinstance(item, dict) and item.get("type") == "asn_details"), {})
     supplier = details.get("supplier_name") or (asn.supplier.supplier_name if asn.supplier else "")
-    generated = asn.created_at.strftime("%d-%m-%Y") if asn.created_at else datetime.date.today().strftime("%d-%m-%Y")
-    arrival = asn.expected_arrival_at.strftime("%d-%m-%Y") if asn.expected_arrival_at else "—"
+    generated = in_ist(asn.created_at).strftime("%d-%m-%Y") if asn.created_at else ist_today().strftime("%d-%m-%Y")
+    arrival = asn.expected_arrival_at.strftime("%d-%m-%Y") if asn.expected_arrival_at else "â€”"
     buffer = io.BytesIO()
     # Presentation only: all values above remain bound to the persisted ASN.
     from html import escape
@@ -1113,9 +1163,9 @@ async def download_supplier_asn_pdf(
     section_rows = [[paragraph("Supplier / Shipment", heading),
                      paragraph("Vehicle / Driver", heading)]]
     for left_label, left_value, right_label, right_value in (
-        ("Supplier", supplier, "Vehicle Number", asn.vehicle_number or "—"),
-        ("Expected Arrival", arrival, "Driver Name", asn.driver_name or "—"),
-        ("Status", asn.status or "SUBMITTED", "Driver Contact", asn.driver_contact or "—"),
+        ("Supplier", supplier, "Vehicle Number", asn.vehicle_number or "â€”"),
+        ("Expected Arrival", arrival, "Driver Name", asn.driver_name or "â€”"),
+        ("Status", asn.status or "SUBMITTED", "Driver Contact", asn.driver_contact or "â€”"),
     ):
         section_rows.append([
             [paragraph(left_label, label), paragraph(left_value)],
@@ -1136,8 +1186,8 @@ async def download_supplier_asn_pdf(
              ("S.No.", "Material Name", "Material Code", "Quantity", "UOM")]]
     for index, line in enumerate(asn.lines, start=1):
         rows.append([
-            paragraph(index), paragraph(line.material_name or "—"),
-            paragraph(line.item_code or "—"), paragraph(f"{line.shipped_quantity:g}", right),
+            paragraph(index), paragraph(line.material_name or "â€”"),
+            paragraph(display_material_code(line.item_code) if line.item_code else "â€”"), paragraph(f"{line.shipped_quantity:g}", right),
             paragraph(line.uom or "PCS"),
         ])
     materials = Table(rows, colWidths=[value * mm for value in (12, 65, 52, 25, 20)],
@@ -1171,6 +1221,7 @@ async def revise_supplier_asn(
     result = await uow.session.execute(
         select(AsnModel).options(selectinload(AsnModel.lines), selectinload(AsnModel.documents), selectinload(AsnModel.supplier))
         .where(func.upper(AsnModel.asn_number) == reference.strip().upper(), AsnModel.supplier_id == supplier_id)
+        .with_for_update()
     )
     source = result.scalars().first()
     if source is None:
@@ -1181,6 +1232,10 @@ async def revise_supplier_asn(
         raise HTTPException(status_code=409, detail="Only the latest active revision can be revised")
     if source.dispatched_at is not None or str(source.status or "").upper() == "DISPATCHED":
         raise HTTPException(status_code=409, detail="Dispatched ASNs cannot be revised")
+    if str(source.status or "").upper() == "CANCELLED" or await uow.session.scalar(
+        select(GateEntryModel.id).where(GateEntryModel.asn_id == source.id).limit(1)
+    ):
+        raise HTTPException(409, "A cancelled ASN or an ASN with a gate entry cannot be revised.")
     root_id = source.root_asn_id or source.id
     root = source if source.root_asn_id is None else await uow.session.get(AsnModel, root_id)
     max_revision = (await uow.session.execute(
@@ -1204,6 +1259,11 @@ async def revise_supplier_asn(
         variant_code=line.variant_code, shipped_quantity=line.shipped_quantity,
         material_name=line.material_name, uom=line.uom,
     ) for line in source.lines]
+    source_documents = (await uow.session.execute(select(
+        AsnDocumentModel.file_name, AsnDocumentModel.content, AsnDocumentModel.uploaded_by,
+    ).where(AsnDocumentModel.asn_id == source.id, AsnDocumentModel.content.is_not(None)))).all()
+    revision.documents = [new_asn_document(revision.id, doc.file_name, doc.content, doc.uploaded_by)
+                          for doc in source_documents]
     source.status = "SUPERSEDED"
     source.superseded_at = datetime.datetime.utcnow()
     revision.supplier = source.supplier
@@ -1224,20 +1284,26 @@ async def dispatch_supplier_asn(
     result = await uow.session.execute(
         select(AsnModel).options(selectinload(AsnModel.lines), selectinload(AsnModel.documents), selectinload(AsnModel.supplier))
         .where(func.upper(AsnModel.asn_number) == reference.strip().upper(), AsnModel.supplier_id == supplier_id)
+        .with_for_update()
     )
     asn = result.scalars().first()
     if asn is None:
         raise HTTPException(status_code=404, detail="ASN not found")
-    if asn.superseded_at is not None:
+    if asn.superseded_at is not None or str(asn.status or "").upper() in {"CANCELLED", "SUPERSEDED"}:
         raise HTTPException(status_code=409, detail="Only the latest active revision can be dispatched")
     if asn.finalized_at is None:
         raise HTTPException(status_code=409, detail="Download the final ASN and give the hard copy to the driver before dispatch")
     if asn.dispatched_at is None:
+        await validate_package_shipment(
+            uow.session, supplier_id,
+            [(line.material_id, line.shipped_quantity) for line in asn.lines if line.material_id],
+            current_asn_id=asn.id,
+        )
         asn.dispatched_at = datetime.datetime.utcnow()
         asn.status = "DISPATCHED"
         _queue_warehouse_asn_notification(
             uow.session, asn, "DISPATCHED",
-            f"{asn.asn_number} departed the supplier facility with vehicle {asn.vehicle_number or '—'} and the latest hard copy.",
+            f"{asn.asn_number} departed the supplier facility with vehicle {asn.vehicle_number or 'â€”'} and the latest hard copy.",
         )
         await uow.session.commit()
     return _asn_response(asn)
@@ -1263,6 +1329,7 @@ async def cancel_supplier_asn(
                 func.upper(AsnModel.asn_number) == normalized,
                 AsnModel.supplier_id == supplier_id,
             )
+            .with_for_update()
         )
         asn = result.scalars().first()
         if asn is None:
@@ -1272,7 +1339,9 @@ async def cancel_supplier_asn(
         # a conflict after the first request already succeeded.
         if current_status == "CANCELLED":
             return _asn_response(asn)
-        if current_status in {"COMPLETED", "RECEIVED"}:
+        if asn.dispatched_at is not None or current_status in {"SUPERSEDED", "DISPATCHED", "COMPLETED", "RECEIVED"} or await uow.session.scalar(
+            select(GateEntryModel.id).where(GateEntryModel.asn_id == asn.id).limit(1)
+        ):
             raise HTTPException(status_code=409, detail=f"ASN cannot be cancelled from status {asn.status}")
         asn.status = "CANCELLED"
         await uow.commit()
@@ -1292,7 +1361,7 @@ async def delete_supplier_asn(
             select(AsnModel).where(
                 func.upper(AsnModel.asn_number) == normalized,
                 AsnModel.supplier_id == supplier_id,
-            )
+            ).with_for_update()
         )
         asn = result.scalars().first()
         if asn is None:
@@ -1460,6 +1529,55 @@ async def get_supplier_asn_warehouses(
     ]
 
 
+async def _asn_document_owner(reference: str, user: CurrentUser, uow: UnitOfWork):
+    roles = {role.upper() for role in user.roles}
+    filters = [func.upper(AsnModel.asn_number) == reference.strip().upper()]
+    try:
+        filters.append(AsnModel.id == uuid.UUID(reference))
+    except ValueError:
+        pass
+    query = select(AsnModel.id).where(or_(*filters))
+    if "SUPPLIER" in roles:
+        query = query.where(AsnModel.supplier_id == await _authenticated_supplier_id(user, uow))
+    elif not roles.intersection({"ADMIN", "GRN", "GRN_MANAGER", "RECEIVING"}):
+        raise HTTPException(403, "ASN attachment access requires the supplier or GRN team.")
+    asn_id = await uow.session.scalar(query)
+    if not asn_id:
+        raise HTTPException(404, "ASN not found.")
+    return asn_id
+
+
+@preview_router.get("/asns/{reference}/documents")
+async def list_asn_documents(
+    reference: str, response: Response, user: CurrentUser = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_uow),
+):
+    asn_id = await _asn_document_owner(reference, user, uow)
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = (await uow.session.execute(select(
+        AsnDocumentModel.id, AsnDocumentModel.file_name, AsnDocumentModel.uploaded_at,
+    ).where(AsnDocumentModel.asn_id == asn_id, AsnDocumentModel.content.is_not(None))
+      .order_by(AsnDocumentModel.uploaded_at, AsnDocumentModel.id))).all()
+    return [{"id": str(row.id), "file_name": row.file_name, "uploaded_at": row.uploaded_at} for row in rows]
+
+
+@preview_router.get("/asns/{reference}/documents/{document_id}/content")
+async def download_asn_document(
+    reference: str, document_id: uuid.UUID, user: CurrentUser = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_uow),
+):
+    asn_id = await _asn_document_owner(reference, user, uow)
+    document = (await uow.session.execute(select(AsnDocumentModel.file_name, AsnDocumentModel.content).where(
+        AsnDocumentModel.asn_id == asn_id, AsnDocumentModel.id == document_id,
+        AsnDocumentModel.content.is_not(None),
+    ))).first()
+    if not document:
+        raise HTTPException(404, "ASN attachment not found.")
+    return Response(document.content, media_type=(attachment_format(document.file_name) or ("", "application/octet-stream"))[1],
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(document.file_name, safe=""),
+                             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
 @preview_router.put("/asns/{reference}")
 async def update_supplier_asn(
     reference: str,
@@ -1477,7 +1595,7 @@ async def update_supplier_asn(
     result = await uow.session.execute(
         select(AsnModel)
         .options(selectinload(AsnModel.lines), selectinload(AsnModel.documents), selectinload(AsnModel.supplier))
-        .where(or_(*filters), AsnModel.supplier_id == supplier_id)
+        .where(or_(*filters), AsnModel.supplier_id == supplier_id).with_for_update()
     )
     asn = result.scalars().first()
     if asn is None:
@@ -1486,7 +1604,12 @@ async def update_supplier_asn(
         raise HTTPException(status_code=409, detail=f"ASN cannot be edited from status {asn.status}")
     if asn.finalized_at is not None:
         raise HTTPException(status_code=409, detail="Downloaded ASNs are locked; create a revision instead")
+    if await uow.session.scalar(select(GateEntryModel.id).where(GateEntryModel.asn_id == asn.id).limit(1)):
+        raise HTTPException(409, "An ASN with a gate entry cannot be edited.")
 
+    attachments = parse_asn_attachments(payload.get("attachments"))
+    if attachments and len(asn.documents) + len(attachments) > MAX_ATTACHMENTS:
+        raise HTTPException(422, f"An ASN can have up to {MAX_ATTACHMENTS} documents in total.")
     transport_entries, logistics = _validate_asn_transport_entries(payload)
     submitted_lines = payload.get("lines") or []
     if not isinstance(submitted_lines, list) or not submitted_lines:
@@ -1527,6 +1650,10 @@ async def update_supplier_asn(
         _validate_asn_quantity(quantity, material.base_uom)
         validated.append((material, quantity, vehicle_id))
 
+    await validate_package_shipment(
+        uow.session, supplier_id, [(material.id, qty) for material, qty, _ in validated], current_asn_id=asn.id,
+    )
+
     expected_raw = str(payload.get("expected_arrival_at") or "").strip()
     try:
         expected_arrival = datetime.datetime.fromisoformat(expected_raw.replace("Z", "+00:00"))
@@ -1536,7 +1663,7 @@ async def update_supplier_asn(
             expected_arrival = expected_arrival.astimezone(datetime.timezone.utc).replace(tzinfo=None)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="expected_arrival_at must be an ISO datetime") from exc
-    if expected_arrival.date() < datetime.date.today():
+    if in_ist(expected_arrival).date() < ist_today():
         raise HTTPException(status_code=422, detail="expected_arrival_at cannot be before today")
 
     transport_by_id = {entry["id"]: entry for entry in transport_entries}
@@ -1562,9 +1689,10 @@ async def update_supplier_asn(
     asn.expected_arrival_at = expected_arrival
     preserved_logistics = [entry for entry in (asn.logistics or []) if isinstance(entry, dict) and entry.get("type") != "transport_assignment"]
     asn.logistics = logistics + preserved_logistics
+    asn.documents.extend(new_asn_document(asn.id, name, contents, user.username) for name, contents in attachments)
     _queue_warehouse_asn_notification(
         uow.session, asn, "UPDATED",
-        f"{asn.asn_number} shipment details were updated before finalization. Vehicle: {asn.vehicle_number or '—'}.",
+        f"{asn.asn_number} shipment details were updated before finalization. Vehicle: {asn.vehicle_number or 'â€”'}.",
     )
     await uow.session.commit()
     return _asn_response(asn)
@@ -1577,6 +1705,7 @@ async def create_supplier_asn(
     uow: UnitOfWork = Depends(get_uow),
 ) -> dict:
     supplier_id = await _authenticated_supplier_id(user, uow)
+    attachments = parse_asn_attachments(payload.get("attachments"))
     client_request_id = str(payload.get("client_request_id") or "").strip()
     if client_request_id:
         try:
@@ -1788,7 +1917,7 @@ async def create_supplier_asn(
 
     shipment_date_raw = payload.get("shipment_date")
     try:
-        shipment_date = datetime.date.fromisoformat(str(shipment_date_raw)) if shipment_date_raw else datetime.date.today()
+        shipment_date = datetime.date.fromisoformat(str(shipment_date_raw)) if shipment_date_raw else ist_today()
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="shipment_date must be YYYY-MM-DD") from exc
 
@@ -1812,10 +1941,10 @@ async def create_supplier_asn(
                 expected_arrival_at = expected_arrival_at.astimezone(datetime.timezone.utc).replace(tzinfo=None)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="expected_arrival_at must be an ISO datetime") from exc
-        if expected_arrival_at.date() < datetime.date.today():
+        if in_ist(expected_arrival_at).date() < ist_today():
             raise HTTPException(status_code=422, detail="expected_arrival_at cannot be before today")
 
-    year = datetime.date.today().year
+    year = ist_today().year
     if uow.session.get_bind().dialect.name == "postgresql":
         await uow.session.execute(
             text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
@@ -1840,6 +1969,10 @@ async def create_supplier_asn(
         if replay is not None:
             return _asn_response(replay)
 
+    await validate_package_shipment(
+        uow.session, supplier_id, [(uuid.UUID(line["material_id"]), qty) for line, qty in validated_lines],
+    )
+
     claim_id_raw = payload.get("claim_id")
     claim_model = None
     if claim_id_raw:
@@ -1852,6 +1985,10 @@ async def create_supplier_asn(
             raise HTTPException(status_code=404, detail="Referenced damage claim not found")
         if claim_model.supplier_id != supplier_id:
             raise HTTPException(status_code=403, detail="Claim belongs to another supplier")
+        if claim_model.source_grn_line_id:
+            source_line = await uow.session.get(GrnLineModel, claim_model.source_grn_line_id)
+            if source_line is not None and source_line.rejected_sub_materials:
+                raise HTTPException(409, "Create the replacement from Damage Claims to include the rejected sub-materials.")
         existing_rep = (await uow.session.execute(
             select(ReplacementShipmentModel).where(ReplacementShipmentModel.claim_id == claim_model.id)
         )).scalar_one_or_none()
@@ -1895,6 +2032,7 @@ async def create_supplier_asn(
         asn_number = f"ASN-{year}-{highest + 1:03d}"
 
     asn = AsnModel(
+        id=uuid.uuid4(),
         asn_number=asn_number,
         supplier_id=supplier_id,
         po_id=str(po_model.id) if po_model else None,
@@ -1927,6 +2065,7 @@ async def create_supplier_asn(
             "original_asn_id": original_asn_id,
         }] if claim_model is not None else []),
     )
+    asn.documents = [new_asn_document(asn.id, name, contents, user.username) for name, contents in attachments]
     uow.session.add(asn)
     if claim_model is not None:
         total_qty = sum(Decimal(str(quantity)) for _, quantity in validated_asn_totals)
@@ -1954,19 +2093,19 @@ async def create_supplier_asn(
     await uow.session.flush()
     material_summary = ", ".join(
         f"{line.item_code} {line.shipped_quantity:g} {line.uom}" for line in asn.lines
-    ) or "—"
+    ) or "â€”"
     supplier_name = next((entry.get("supplier_name") for entry in (asn.logistics or []) if isinstance(entry, dict) and entry.get("type") == "asn_details"), None) or "supplier"
     notification_message = (
         f"ASN {asn.asn_number} submitted by {supplier_name}. "
-        f"Vehicle: {asn.vehicle_number or '—'} · Driver: {asn.driver_name or '—'} "
-        f"({asn.driver_contact or '—'}) · ETA: "
-        f"{asn.expected_arrival_at.isoformat() if asn.expected_arrival_at else '—'} · "
+        f"Vehicle: {asn.vehicle_number or 'â€”'} Â· Driver: {asn.driver_name or 'â€”'} "
+        f"({asn.driver_contact or 'â€”'}) Â· ETA: "
+        f"{asn.expected_arrival_at.isoformat() if asn.expected_arrival_at else 'â€”'} Â· "
         f"Materials: {material_summary}"
     )
     for target_role in ("GATE_SECURITY", "WAREHOUSE"):
         uow.session.add(NotificationModel(
             user_role=target_role,
-            title=f"Supplier ASN Dispatched · {asn.asn_number}",
+            title=f"Supplier ASN Dispatched Â· {asn.asn_number}",
             message=notification_message,
             link="/vehicle-queue" if target_role == "GATE_SECURITY" else "/inventory?tab=putaway",
             vehicle_number=asn.vehicle_number,
@@ -2054,6 +2193,39 @@ def _assigned_materials_for_vehicle(asn: AsnModel, vehicle_number: str | None) -
         for line_index, line in enumerate(asn.lines or [])
         if line_index % len(vehicles) == vehicle_index
     ]
+
+
+async def _validate_package_gate_arrival(session, asn: AsnModel, vehicle_materials: list[dict]) -> None:
+    codes = [str(line.get("item_code") or "").strip().upper() for line in vehicle_materials]
+    for package in await lock_packages(session, material_codes=set(codes)):
+        code = package.material_code.upper()
+        matching_lines = [line for line in asn.lines if line.item_code.strip().upper() == code]
+        if (
+            package.supplier_id != asn.supplier_id
+            or codes.count(code) != 1
+            or len(matching_lines) != 1
+            or matching_lines[0].material_id not in (None, package.material_id)
+            or matching_lines[0].shipped_quantity != 1
+        ):
+            raise HTTPException(409, f"Package {code} must be assigned once on the supplier ASN.")
+
+        matches = package_asns(package.material_id, package.supplier_id, code)
+        visits = (await session.execute(
+            matches.add_columns(GateEntryModel).join(GateEntryModel, GateEntryModel.asn_id == AsnModel.id)
+            .options(selectinload(AsnModel.lines))
+        )).unique().all()
+        for prior_asn, visit in visits:
+            manifest = _assigned_materials_for_vehicle(prior_asn, visit.vehicle_number)
+            if manifest is None or any(str(line.get("item_code") or "").strip().upper() == code for line in manifest):
+                raise HTTPException(409, f"Package {code} already has gate entry {visit.gate_entry_number}.")
+
+        # If historical duplicates exist, admit the original shipment only.
+        claim = claimed_package_asns(package.material_id, package.supplier_id, code)
+        first_asn = await session.scalar(
+            claim.with_only_columns(AsnModel.id).order_by(AsnModel.created_at, AsnModel.id).limit(1)
+        )
+        if first_asn != asn.id:
+            raise HTTPException(409, f"Package {code} is already assigned to another ASN.")
 
 
 async def _asn_supplier_name(session, asn: AsnModel, po: PurchaseOrderModel | None = None) -> str | None:
@@ -2810,11 +2982,17 @@ async def create_gate_entry(
         except ValueError:
             pass
         result = await uow.session.execute(
-            select(AsnModel).options(selectinload(AsnModel.lines)).where(or_(*asn_filters))
+            select(AsnModel).options(selectinload(AsnModel.lines)).where(or_(*asn_filters)).with_for_update()
         )
         asn = result.scalars().first()
         if asn is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"ASN '{reference}' not found")
+        if asn.superseded_at is not None or str(asn.status or "").upper() in {"CANCELLED", "SUPERSEDED"}:
+            raise HTTPException(409, "Use the active ASN for gate entry.")
+        if asn.shipment_type == "REPLACEMENT" and await uow.session.scalar(
+            select(GateEntryModel.id).where(GateEntryModel.asn_id == asn.id).limit(1)
+        ):
+            raise HTTPException(409, "This replacement shipment already has a gate entry.")
 
     selected_transport = None
     assigned_transports = []
@@ -2908,6 +3086,15 @@ async def create_gate_entry(
         raise DomainRuleViolationException("Total quantity is mandatory and must be greater than 0.")
 
     await validate_gate_duplicates(uow.session, plate, asn.id if asn else None)
+    if asn:
+        await _validate_package_gate_arrival(uow.session, asn, vehicle_materials)
+    elif po_record and po_record.po_id:
+        po_codes = set((await uow.session.scalars(
+            select(func.upper(func.trim(PurchaseOrderItemModel.material_code)))
+            .where(PurchaseOrderItemModel.purchase_order_id == uuid.UUID(po_record.po_id))
+        )).all())
+        if await lock_packages(uow.session, material_codes=po_codes):
+            raise HTTPException(409, "Use the supplier ASN to admit a registered DG or AE package.")
 
     # 2. Dynamic OCR processing or extraction
     ocr_res: Optional[OcrResult] = None
@@ -3670,7 +3857,7 @@ async def assign_arrival_dock(
     # directed to the correct receiving bay immediately after assignment.
     uow.session.add(NotificationModel(
         user_role="GATE_SECURITY",
-        title=f"Dock Assigned · {dock_id}",
+        title=f"Dock Assigned Â· {dock_id}",
         message=(
             f"Gate Pass {entry.gate_entry_number} / vehicle {entry.vehicle_plate} "
             f"is assigned to {dock_id}. Direct the vehicle to the receiving dock."
@@ -4056,7 +4243,7 @@ async def quarantine_damaged_material(
     await uow.session.flush()
     return {
         "item_code": item_code, "damaged_quantity": float(line.damaged_quantity),
-        "status": "QUARANTINED_DAMAGED", "status_label": "Quarantine – Damaged",
+        "status": "QUARANTINED_DAMAGED", "status_label": "Quarantine â€“ Damaged",
         "location": line.quarantine_location, "quarantined_by": user.username,
         "quarantined_at": moved_at.isoformat(), "available_inventory_quantity": 0,
     }
@@ -4280,8 +4467,9 @@ async def send_quality_issue_to_procurement(
 
 
 
-@router.post("/{entry_id}/handling-units")
-async def generate_handling_units(
+@router.get("/{entry_id}/handling-units")
+@router.post("/{entry_id}/handling-units", include_in_schema=False)
+async def get_historical_handling_units(
     entry_id: str,
     user: CurrentUser = Depends(require_permission("gate:verify")),
     uow: UnitOfWork = Depends(get_uow),
@@ -4299,39 +4487,9 @@ async def generate_handling_units(
         raise HTTPException(status_code=409, detail="Dock assignment was not found")
     lines_result = await uow.session.execute(select(ReceivingLineModel).where(ReceivingLineModel.dock_assignment_id == assignment.id))
     lines = lines_result.scalars().all()
-    if not lines or any(line.condition_checked_at is None or line.good_quantity is None for line in lines):
-        raise HTTPException(status_code=409, detail="Complete condition verification before generating material labels")
-    if any(line.inspection_required for line in lines) and model.status not in {GateEntryStatus.QUALITY_PASSED.value, GateEntryStatus.RECEIVING_COMPLETED.value}:
-        raise HTTPException(status_code=409, detail="Required quality inspections must pass before generating labels")
-    po = await uow.session.get(PurchaseOrderModel, assignment.po_id) if assignment.po_id else None
-    asn = await uow.session.get(AsnModel, assignment.asn_id)
-    if asn is None:
-        raise HTTPException(status_code=409, detail="ASN context was not found")
-    supplier_name = await _asn_supplier_name(uow.session, asn, po)
-    warehouse_id = await _warehouse_for_gate_assignment(uow.session, asn, assignment, po)
-    if not warehouse_id:
-        raise HTTPException(status_code=409, detail="A receiving warehouse could not be resolved from the ASN and dock assignment")
-    existing_result = await uow.session.execute(select(HandlingUnitModel).where(HandlingUnitModel.receiving_line_id.in_([line.id for line in lines])))
-    by_line = {unit.receiving_line_id: unit for unit in existing_result.scalars().all()}
-    now = datetime.datetime.now(datetime.timezone.utc)
-    units = []
-    for line in lines:
-        if (line.good_quantity or 0) <= 0:
-            continue
-        unit = by_line.get(line.id)
-        if unit is None:
-            hu_number = f"HU-{now.year}-{uuid.uuid4().hex[:12].upper()}"
-            unit = HandlingUnitModel(
-                hu_number=hu_number, barcode_value=hu_number, receiving_line_id=line.id,
-                item_code=line.item_code, material_name=line.material_name or line.item_code,
-                quantity=line.good_quantity, uom=line.uom or "PCS", supplier_name=supplier_name,
-                po_number=model.po_number, asn_number=asn.asn_number,
-                warehouse_id=warehouse_id, current_location="RECEIVING_AREA",
-                status="QR_GENERATED", generated_by=user.username, generated_at=now, updated_at=now,
-            )
-            uow.session.add(unit)
-            await uow.session.flush()
-        units.append(unit)
+    units = list(await uow.session.scalars(select(HandlingUnitModel).where(
+        HandlingUnitModel.receiving_line_id.in_([line.id for line in lines])
+    )))
     return {"gate_entry_id": entry_id, "items": [
         {"id": str(unit.id), "hu_number": unit.hu_number, "barcode_value": unit.barcode_value,
          "item_code": unit.item_code, "material_name": unit.material_name, "quantity": float(unit.quantity),
@@ -4772,7 +4930,7 @@ async def approve_vehicle_exit(
         raise HTTPException(status_code=409, detail="ASN or GRN verification context is missing")
     if po is not None and not request.po_verified:
         raise HTTPException(status_code=422, detail="Purchase order verification must be confirmed when a PO is linked")
-    if grn.status != "GRN_POSTED":
+    if grn.status not in {"GRN_POSTED", "POSTED", "COMPLETED", "RECEIVING_COMPLETE"}:
         raise HTTPException(status_code=409, detail="GRN must be posted before vehicle exit approval")
     existing = await uow.session.execute(select(VehicleExitApprovalModel.id).where(VehicleExitApprovalModel.gate_entry_id == gate_entry.id))
     if existing.first() is not None:
@@ -4786,19 +4944,17 @@ async def approve_vehicle_exit(
     uow.session.add(approval)
     gate_entry.status = GateEntryStatus.EXIT_APPROVED.value
     gate_entry.updated_at = approved_at
-    existing_tasks = await uow.session.execute(select(PutawayTaskModel.id).where(PutawayTaskModel.grn_id == grn.id))
-    if existing_tasks.first() is not None:
-        raise HTTPException(status_code=409, detail="Putaway tasks already exist for this GRN")
+    existing_items = set(await uow.session.scalars(select(PutawayTaskModel.item_code).where(
+        PutawayTaskModel.grn_id == grn.id
+    )))
     handling_units_result = await uow.session.execute(select(HandlingUnitModel).where(HandlingUnitModel.grn_line_id.in_([line.id for line in grn.lines])))
     handling_units_by_line = {unit.grn_line_id: unit for unit in handling_units_result.scalars().all()}
     tasks_created = 0
     for line in grn.lines:
         accepted = line.accepted_quantity or 0
-        if accepted <= 0:
+        if accepted <= 0 or line.item_code in existing_items:
             continue
         handling_unit = handling_units_by_line.get(line.id)
-        if handling_unit is None:
-            raise HTTPException(status_code=409, detail=f"Handling unit is missing for {line.item_code}")
         location_result = await uow.session.execute(
             select(StorageLocationModel).where(
                 StorageLocationModel.warehouse_id == grn.warehouse_id,
@@ -4809,7 +4965,7 @@ async def approve_vehicle_exit(
         suggested_location = location_result.scalar_one_or_none()
         uow.session.add(PutawayTaskModel(
             task_number=f"PUT-{approved_at.year}-{uuid.uuid4().hex[:8].upper()}", grn_id=grn.id,
-            grn_number=grn.grn_number, handling_unit_id=handling_unit.id, item_code=line.item_code,
+            grn_number=grn.grn_number, handling_unit_id=handling_unit.id if handling_unit else None, item_code=line.item_code,
             material_name=line.material_name or line.item_code, quantity=accepted, uom=line.uom or "PCS",
             warehouse_id=grn.warehouse_id, source_location="RECEIVING_AREA",
             destination_warehouse_ref_id=getattr(assignment, "assigned_warehouse_ref_id", None),
@@ -4824,8 +4980,9 @@ async def approve_vehicle_exit(
             location_assigned_at=approved_at if suggested_location else None,
             status="PUTAWAY_PENDING", created_by=user.username, created_at=approved_at,
         ))
-        handling_unit.status = "PUTAWAY_PENDING"
-        handling_unit.updated_at = approved_at
+        if handling_unit:
+            handling_unit.status = "PUTAWAY_PENDING"
+            handling_unit.updated_at = approved_at
         tasks_created += 1
 
     if assignment.assigned_warehouse_ref_id:
@@ -5080,6 +5237,18 @@ async def post_grn(
         source = receiving_lines[line.item_code]
         if line.received_quantity != source.received_quantity or line.accepted_quantity != source.good_quantity or line.damaged_quantity != (source.damaged_quantity or 0) or line.quality_result != source.condition_result:
             raise HTTPException(status_code=409, detail=f"GRN line {line.item_code} does not match receiving and quality results")
+    from app.modules.receiving.application.component_putaway import sync_component_putaways
+    from app.modules.receiving.infrastructure.persistence.repository_impl import SqlAlchemyGrnRepository
+
+    receipt_repository = SqlAlchemyGrnRepository(uow.session)
+    try:
+        bound_packages = await receipt_repository.bind_registered_packages(grn)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    try:
+        await receipt_repository.create_or_get_damage_lots_for_grn(grn.id, user.username)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     posted_at = datetime.datetime.now(datetime.timezone.utc)
     prior_postings = await uow.session.execute(select(InventoryReceiptPostingModel.id).where(InventoryReceiptPostingModel.grn_id == grn.id))
     if prior_postings.first() is not None:
@@ -5089,6 +5258,33 @@ async def post_grn(
     handling_units_by_line = {unit.grn_line_id: unit for unit in handling_units_result.scalars().all()}
     for line in grn.lines:
         accepted = line.accepted_quantity or 0
+        if line.id in bound_packages:
+            try:
+                await sync_component_putaways(
+                    uow.session, grn, line, accepted, user.username, grn.warehouse_id,
+                    package_id=bound_packages[line.id], warehouse_ref_id=assignment.assigned_warehouse_ref_id,
+                    assigned_to=(assignment.assigned_warehouse_operator_username or assignment.assigned_warehouse_operator_name
+                                 or assignment.assigned_warehouse_operator_id),
+                    assigned_by=assignment.assigned_by, assigned_at=assignment.assigned_at,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if accepted > 0:
+                before = await uow.session.scalar(select(func.coalesce(func.sum(MaterialStockModel.on_hand), 0)).where(
+                    MaterialStockModel.material_code == line.item_code,
+                    MaterialStockModel.warehouse_id == grn.warehouse_id,
+                ))
+                uow.session.add(InventoryReceiptPostingModel(
+                    grn_id=grn.id, grn_number=grn.grn_number, po_id=grn.po_id, po_number=grn.po_number,
+                    asn_id=grn.asn_id, asn_number=grn.asn_number, supplier_name=grn.supplier_name,
+                    item_code=line.item_code, material_name=line.material_name or line.item_code,
+                    uom=line.uom or "SET", warehouse_id=grn.warehouse_id,
+                    posted_quantity=accepted, on_hand_before=before, on_hand_after=before,
+                    posted_by=user.username, posted_at=posted_at,
+                ))
+                inventory_updates.append({"item_code": line.item_code, "quantity": float(accepted),
+                                          "on_hand_before": float(before), "on_hand_after": float(before)})
+            continue
         stock_result = await uow.session.execute(
             select(MaterialStockModel).where(MaterialStockModel.material_code == line.item_code).with_for_update()
         )
@@ -5127,23 +5323,9 @@ async def post_grn(
             handling_unit = handling_units_by_line.get(line.id)
             putaway_task_created = False
             if handling_unit is None:
-                # Repair drafts created before handling-unit generation became
-                # mandatory. New receipts create these during completion, but
-                # legacy drafts must remain postable and putaway-capable.
-                source = receiving_lines[line.item_code]
-                hu_number = f"HU-{posted_at.year}-{uuid.uuid4().hex[:12].upper()}"
-                handling_unit = HandlingUnitModel(
-                    hu_number=hu_number, barcode_value=hu_number,
-                    receiving_line_id=source.id, grn_line_id=line.id,
-                    item_code=line.item_code, material_name=line.material_name or line.item_code,
-                    quantity=accepted, uom=line.uom or "PCS", supplier_name=grn.supplier_name,
-                    po_number=grn.po_number, asn_number=grn.asn_number,
-                    grn_number=grn.grn_number, warehouse_id=grn.warehouse_id,
-                    current_location="RECEIVING_AREA", status="PUTAWAY_PENDING",
-                    generated_by=user.username, generated_at=posted_at, updated_at=posted_at,
-                )
-                uow.session.add(handling_unit)
-                await uow.session.flush()
+                # A putaway task can reference the GRN and batch without a handling-unit label.
+                batches = await receipt_repository.create_batches_for_line(line.id, [Decimal(str(accepted))], user.username)
+                batch_number = batches[0].batch_number if batches else None
                 suggested_location, placement = await recommend_storage_location(
                     uow.session, warehouse_id=grn.warehouse_id, material_code=line.item_code,
                     material_name=line.material_name or line.item_code,
@@ -5152,7 +5334,7 @@ async def post_grn(
                 uow.session.add(PutawayTaskModel(
                     task_number=f"PT-{posted_at.year}-{uuid.uuid4().hex[:8].upper()}",
                     grn_id=grn.id, grn_number=grn.grn_number,
-                    handling_unit_id=handling_unit.id, item_code=line.item_code,
+                    batch_number=batch_number, item_code=line.item_code,
                     material_name=line.material_name or line.item_code, quantity=accepted,
                     uom=line.uom or "PCS", warehouse_id=grn.warehouse_id,
                     source_location=f"Receiving / {assignment.dock_number}" if assignment else "RECEIVING_AREA",
@@ -5211,8 +5393,9 @@ async def post_grn(
                     ))
             # Posting makes the receipt official, but the physical material
             # remains in the receiving area until its putaway task is completed.
-            handling_unit.status = "PUTAWAY_PENDING"
-            handling_unit.updated_at = posted_at
+            if handling_unit:
+                handling_unit.status = "PUTAWAY_PENDING"
+                handling_unit.updated_at = posted_at
     grn.status = "GRN_POSTED"
     grn.posted_by = user.username
     grn.posted_at = posted_at

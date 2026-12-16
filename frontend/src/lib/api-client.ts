@@ -1,8 +1,9 @@
 import { normalizeGrnResponse } from "./grn-response";
+import type { ChildLabel, MaterialTemplate, PackageDetail, PackagePage } from "./material-packages";
+import type { HseDefinition, HseModule, HseRecord, HseRegisterPage, HseReport, PermitAction, PermitDetail, PermitPage, PermitTemplate } from "./hse";
 /**
  * Central API Client using native fetch.
- * Links frontend components to the backend python business-service (port 8000)
- * and Java auth-service (port 8080).
+ * Links frontend components to the local backend business service (port 8000).
  */
 
 function resolveBusinessApiUrl(): string {
@@ -128,9 +129,57 @@ export function invalidateApiCache(pattern?: string): void {
   }
 }
 
+let pendingStaffRefresh: { token: string; promise: Promise<void> } | undefined;
+
+async function refreshStaffAccessIfNeeded(): Promise<void> {
+  const user = getUserInfo();
+  if (!user?.refresh_token || !user.access_expires_at || user.access_expires_at > Date.now() + 5_000) {
+    return;
+  }
+  if (pendingStaffRefresh?.token === user.token) return pendingStaffRefresh.promise;
+
+  const promise = (async () => {
+    const response = await fetch(`${BUSINESS_API_URL}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: user.refresh_token }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (getAuthToken() !== user.token) return;
+    if (!response.ok) {
+      if ([401, 404].includes(response.status)) clearAuthSession();
+      throw new Error("Could not renew your WMS session.");
+    }
+    const result = await response.json();
+    if (getAuthToken() !== user.token) return;
+    if (
+      typeof result.token !== "string" || typeof result.refresh_token !== "string" ||
+      !Number.isFinite(result.expires_in) || result.expires_in <= 0
+    ) {
+      clearAuthSession();
+      throw new Error("The session renewal response is incomplete.");
+    }
+    storeAuthSession({
+      ...user,
+      token: result.token,
+      refresh_token: result.refresh_token,
+      access_expires_at: Date.now() + result.expires_in * 1_000,
+    }, false);
+  })();
+  pendingStaffRefresh = { token: user.token, promise };
+  try {
+    await promise;
+  } finally {
+    if (pendingStaffRefresh?.promise === promise) pendingStaffRefresh = undefined;
+  }
+}
+
 // Request helper with automatic header injection, deduplication and caching
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method || "GET").toUpperCase();
+  if (url.startsWith(`${BUSINESS_API_URL}/`) && !/\/auth\/(?:login|supplier-login|magic-login)$/.test(url)) {
+    await refreshStaffAccessIfNeeded();
+  }
 
   // Invalidate cache on mutations (POST, PUT, DELETE, PATCH)
   if (method !== "GET") {
@@ -138,8 +187,10 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   }
 
   // Deduplicate and cache eligible GET requests
+  const token = getAuthToken();
   const isCachable =
     method === "GET" &&
+    !token?.startsWith("supplier-team-db-") &&
     options.cache !== "no-store" &&
     !options.signal &&
     !url.includes("nocache");
@@ -154,7 +205,6 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
 
-  const token = getAuthToken();
   const headers = new Headers(options.headers || {});
 
   // Fetch treats a string body as plain text unless its media type is declared.
@@ -225,7 +275,7 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
       }
       const httpError = new Error(errorMessage) as Error & { status?: number };
       httpError.status = response.status;
-      if (response.status === 401) clearAuthSession();
+      if (response.status === 401 && getAuthToken() === token) clearAuthSession();
       throw httpError;
     }
 
@@ -292,6 +342,157 @@ async function requestWithTimeout<T>(
 export type SubMaterial = { name: string; code: string; uom: string; quantity: number };
 
 export const api = {
+  getHseRegisters() {
+    return request<{ modules: Record<HseModule, HseDefinition>; can_write: boolean }>(`${BUSINESS_API_URL}/api/v1/hse/registers`);
+  },
+  getHseRegister(module: HseModule, query = new URLSearchParams()) {
+    return request<HseRegisterPage>(`${BUSINESS_API_URL}/api/v1/hse/registers/${module}?${query}`, { cache: "no-store" });
+  },
+  getHseRecord(id: string) {
+    return request<HseRecord>(`${BUSINESS_API_URL}/api/v1/hse/records/${encodeURIComponent(id)}`);
+  },
+  saveHseRecord(module: HseModule, body: FormData, id?: string) {
+    const path = id ? `records/${encodeURIComponent(id)}` : `registers/${module}`;
+    return request<HseRecord>(`${BUSINESS_API_URL}/api/v1/hse/${path}`, { method: id ? "PATCH" : "POST", body });
+  },
+  transitionHseRecord(id: string, status: string, remarks: string) {
+    return request<HseRecord>(`${BUSINESS_API_URL}/api/v1/hse/records/${encodeURIComponent(id)}/transition`,
+      { method: "POST", body: JSON.stringify({ status, remarks }) });
+  },
+  lookupHseEquipment(payload: string) {
+    return request<HseRecord>(`${BUSINESS_API_URL}/api/v1/hse/equipment-qr?${new URLSearchParams({ payload })}`);
+  },
+  getHseReport(query = new URLSearchParams()) {
+    return request<HseReport>(`${BUSINESS_API_URL}/api/v1/hse/reports?${query}`, { cache: "no-store" });
+  },
+  async getHsePrivateFile(path: string): Promise<Blob> {
+    await refreshStaffAccessIfNeeded();
+    const token = getAuthToken();
+    if (!token) throw new Error("Sign in to download this file.");
+    const response = await fetch(`${BUSINESS_API_URL}/api/v1/hse/${path}`,
+      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+    if (!response.ok) throw new Error("Unable to download this file.");
+    return response.blob();
+  },
+  getHseTemplates() {
+    return request<PermitTemplate[]>(`${BUSINESS_API_URL}/api/v1/hse/templates`, { cache: "no-store" });
+  },
+  getHsePermits(query: URLSearchParams, signal?: AbortSignal) {
+    return request<PermitPage>(`${BUSINESS_API_URL}/api/v1/hse/permits?${query}`, { cache: "no-store", signal });
+  },
+  getHsePermit(id: string) {
+    return request<PermitDetail>(`${BUSINESS_API_URL}/api/v1/hse/permits/${encodeURIComponent(id)}`, { cache: "no-store" });
+  },
+  saveHsePermit(body: FormData, id?: string) {
+    const suffix = id ? `/${encodeURIComponent(id)}` : "";
+    return request<PermitDetail>(`${BUSINESS_API_URL}/api/v1/hse/permits${suffix}`, { method: id ? "PATCH" : "POST", body });
+  },
+  transitionHsePermit(id: string, action: Exclude<PermitAction, "edit">, note: string) {
+    return request<PermitDetail>(`${BUSINESS_API_URL}/api/v1/hse/permits/${encodeURIComponent(id)}/transition`,
+      { method: "POST", body: JSON.stringify({ action, note }) });
+  },
+  async downloadHseAttachment(id: string): Promise<Blob> {
+    await refreshStaffAccessIfNeeded();
+    const token = getAuthToken();
+    if (!token) throw new Error("Sign in to download this document.");
+    const response = await fetch(`${BUSINESS_API_URL}/api/v1/hse/permits/${encodeURIComponent(id)}/attachment`,
+      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+    if (!response.ok) throw new Error("Unable to download this attachment.");
+    return response.blob();
+  },
+  getSystemAdminWorkspace<T>() {
+    return request<T>(`${BUSINESS_API_URL}/api/v1/system-admin/workspace`, { cache: "no-store" });
+  },
+  getMaterialPackageTemplates() {
+    return request<MaterialTemplate[]>(`${BUSINESS_API_URL}/api/v1/material-packages/templates`, { cache: "no-store" });
+  },
+  getMaterialPackages(query: URLSearchParams, signal?: AbortSignal) {
+    return request<PackagePage>(`${BUSINESS_API_URL}/api/v1/material-packages?${query}`, { cache: "no-store", signal });
+  },
+  validateMaterialParent(image: File) {
+    const body = new FormData();
+    body.append("image", image);
+    return request<{ payload: string }>(`${BUSINESS_API_URL}/api/v1/material-packages/validate`, { method: "POST", body });
+  },
+  registerMaterialPackage(image: File, registration: unknown) {
+    const body = new FormData();
+    body.append("image", image);
+    body.append("registration", JSON.stringify(registration));
+    return request<PackageDetail>(`${BUSINESS_API_URL}/api/v1/material-packages`, { method: "POST", body });
+  },
+  getMaterialPackage(id: string) {
+    return request<PackageDetail>(`${BUSINESS_API_URL}/api/v1/material-packages/${encodeURIComponent(id)}`, { cache: "no-store" });
+  },
+  lookupMaterialPackage(payload: string) {
+    return request<{ package: PackageDetail; matched_child: ChildLabel | null }>(
+      `${BUSINESS_API_URL}/api/v1/material-packages/lookup`, { method: "POST", body: JSON.stringify({ payload }) },
+    );
+  },
+  editMaterialPackage(id: string, payload: { material_code: string; type: string; status: string; material_name: string; description: string }) {
+    return request<PackageDetail>(`${BUSINESS_API_URL}/api/v1/material-packages/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: JSON.stringify(payload),
+    });
+  },
+  async getMaterialPackageImage(id: string, signal: AbortSignal) {
+    await refreshStaffAccessIfNeeded();
+    const token = getAuthToken();
+    if (!token) throw new Error("Sign in to view the original Parent QR");
+    const response = await fetch(`${BUSINESS_API_URL}/api/v1/material-packages/${encodeURIComponent(id)}/image`, {
+      headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal,
+    });
+    if (!response.ok) throw new Error("Unable to load the original Parent QR image");
+    return response.blob();
+  },
+  getSupplierPrimaryStatus() {
+    return request<{
+      account: { id: string; full_name: string; username: string; email: string; organization: string; status: string } | null;
+      can_create: boolean;
+      can_activate?: boolean;
+      message: string | null;
+    }>(`${BUSINESS_API_URL}/api/v1/admin/supplier-primary`, { cache: "no-store" });
+  },
+  createSupplierPrimary(payload: { username: string; full_name: string; email: string; password: string }) {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/supplier-primary`, { method: "POST", body: JSON.stringify(payload) });
+  },
+  manageSupplierPrimary(payload: { account_id: string } & (
+    { action: "edit"; username: string; full_name: string; email: string } |
+    { action: "reset-password"; password: string } |
+    { action: "activate" | "deactivate" | "revoke-sessions" }
+  )) {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/supplier-primary`, { method: "PATCH", body: JSON.stringify(payload) });
+  },
+  getSupplierTeam<T>() {
+    return request<T>(`${BUSINESS_API_URL}/api/v1/supplier-team`, { cache: "no-store" });
+  },
+  saveSupplierTeamUser(id: string | null, payload: { username: string; full_name: string; email: string; password?: string; page_permissions: Record<string, string> }) {
+    const url = `${BUSINESS_API_URL}/api/v1/supplier-team${id ? "/" + encodeURIComponent(id) : ""}`;
+    return request(url, { method: id ? "PATCH" : "POST", body: JSON.stringify(payload) });
+  },
+  changeSupplierTeamAccess(id: string, action: "activate" | "deactivate" | "revoke-sessions") {
+    return request(`${BUSINESS_API_URL}/api/v1/supplier-team/${encodeURIComponent(id)}/lifecycle`, {
+      method: "POST", body: JSON.stringify({ action }),
+    });
+  },
+  provisionHeadAdmin(payload: { full_name: string; username: string; email: string; password: string }) {
+    return request(`${BUSINESS_API_URL}/api/v1/system-admin/head-admins`, {
+      method: "POST", body: JSON.stringify(payload),
+    });
+  },
+  updateHeadAdmin(id: string, payload: { full_name: string; username: string; email: string }) {
+    return request(`${BUSINESS_API_URL}/api/v1/system-admin/head-admins/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: JSON.stringify(payload),
+    });
+  },
+  changeHeadAdminAccess(id: string, action: "activate" | "deactivate" | "revoke-sessions", password?: string) {
+    return request(`${BUSINESS_API_URL}/api/v1/system-admin/head-admins/${encodeURIComponent(id)}/lifecycle`, {
+      method: "POST", body: JSON.stringify({ action, password }),
+    });
+  },
+  revokeSystemAdminSession(id: string) {
+    return request(`${BUSINESS_API_URL}/api/v1/system-admin/sessions/${encodeURIComponent(id)}/revoke`, {
+      method: "POST",
+    });
+  },
   async getPackageMaterials(itemCodes: string[]): Promise<{ code: string; sub_materials: (SubMaterial | string)[] }[]> {
     const pages = await Promise.all(Array.from({ length: Math.ceil(itemCodes.length / 100) }, (_, index) => {
       const query = new URLSearchParams({ status: "ALL", limit: "100" });
@@ -302,6 +503,15 @@ export const api = {
       );
     }));
     return pages.flat();
+  },
+  getPackageChildIdentities(grnId: string, itemCodes: string[]): Promise<{
+    code: string;
+    children: { payload: string; name: string; quantity: number | string; uom: string }[];
+  }[]> {
+    const query = new URLSearchParams();
+    query.set("grn_id", grnId);
+    for (const code of itemCodes) query.append("item_codes", code);
+    return request(`${BUSINESS_API_URL}/api/receiving/grn/package-child-identities?${query}`, { cache: "no-store" });
   },
   async getOperationalReport(resource: "catalog" | "summary" | "records" | "detail" | "journeys", params: Record<string, string>): Promise<any> {
     const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== ""));
@@ -326,24 +536,28 @@ export const api = {
       throw new Error("Invalid username or password");
     }
     if (username.startsWith("supplier_") || username === "supplier") {
-      const response = await requestWithTimeout<any>(
-        `${BUSINESS_API_URL}/api/v1/auth/supplier-login`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, password }),
-        },
-        15_000,
-      );
-      const supplierUser = {
-        token: response.token,
-        username: response.username,
-        roles: ["SUPPLIER"],
-        supplierId: response.supplierId,
-        mustChangePassword: response.mustChangePassword,
-      };
-      storeAuthSession(supplierUser, rememberMe);
-      return supplierUser;
+      try {
+        const response = await requestWithTimeout<any>(
+          `${BUSINESS_API_URL}/api/v1/auth/supplier-login`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, password }),
+          },
+          15_000,
+        );
+        const supplierUser = {
+          token: response.token,
+          username: response.username,
+          roles: ["SUPPLIER"],
+          supplierId: response.supplierId,
+          mustChangePassword: response.mustChangePassword,
+        };
+        storeAuthSession(supplierUser, rememberMe);
+        return supplierUser;
+      } catch (error) {
+        if ((error as { status?: number })?.status !== 401) throw error;
+      }
     }
     const response = await requestWithTimeout<any>(
       `${BUSINESS_API_URL}/api/v1/auth/login`,
@@ -360,8 +574,14 @@ export const api = {
     }
     const databaseUser = {
       token: response.token,
+      refresh_token: response.refresh_token,
+      access_expires_at: response.refresh_token ? Date.now() + response.expires_in * 1_000 : undefined,
       username: response.username,
       roles: response.roles,
+      supplierId: response.supplier_id,
+      supplierRole: response.supplier_role,
+      accountRole: response.account_role,
+      assigned_assembly_unit_codes: response.assigned_assembly_unit_codes || [],
       employee_id: response.employee_id,
       full_name: response.full_name,
       warehouse_ref_id: response.warehouse_ref_id,
@@ -874,11 +1094,6 @@ export const api = {
     return request<any>(`${BUSINESS_API_URL}/api/damage-claims/${id}/close`, { method: "POST" });
   },
 
-  async generateHandlingUnits(gateEntryId: string): Promise<any> {
-    return request<any>(`${BUSINESS_API_URL}/api/gate-entries/${gateEntryId}/handling-units`, {
-      method: "POST",
-    });
-  },
 
   async completeQualityInspection(
     gateEntryId: string,
@@ -1201,6 +1416,9 @@ export const api = {
   },
 
   async getSupplier(id: string): Promise<any> {
+    if (getAuthToken()?.startsWith("supplier-team-db-")) {
+      return request(`${BUSINESS_API_URL}/api/v1/supplier-team/profile`, { cache: "no-store" });
+    }
     return request<any>(`${BUSINESS_API_URL}/api/v1/procurement/suppliers/${id}`).catch(() => null);
   },
 
@@ -1635,6 +1853,23 @@ export const api = {
     return this.getNotifications("GATE_SECURITY");
   },
 
+  listAsnDocuments(reference: string) {
+    return request<Array<{ id: string; file_name: string; uploaded_at: string }>>(
+      `${BUSINESS_API_URL}/api/gate/asns/${encodeURIComponent(reference)}/documents`,
+      { cache: "no-store" },
+    );
+  },
+  async getAsnDocument(reference: string, documentId: string): Promise<Blob> {
+    await refreshStaffAccessIfNeeded();
+    const token = getAuthToken();
+    if (!token) throw new Error("Sign in to open the ASN attachment.");
+    const response = await fetch(
+      `${BUSINESS_API_URL}/api/gate/asns/${encodeURIComponent(reference)}/documents/${encodeURIComponent(documentId)}/content`,
+      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+    );
+    if (!response.ok) throw new Error("Unable to download the ASN attachment.");
+    return response.blob();
+  },
   async createAsn(data: any): Promise<any> {
     const result = await request<any>(`${BUSINESS_API_URL}/api/gate/asns`, {
       method: "POST",
@@ -2063,6 +2298,10 @@ export const api = {
     search?: string;
     category?: string;
     status?: string;
+    asnAvailable?: boolean;
+    editingAsn?: string | null;
+    limit?: number;
+    offset?: number;
   }): Promise<any[]> {
     const params = new URLSearchParams();
 
@@ -2077,6 +2316,10 @@ export const api = {
     if (filters?.status) {
       params.append("status", filters.status);
     }
+    if (filters?.asnAvailable) params.set("asn_available", "true");
+    if (filters?.editingAsn) params.set("editing_asn", filters.editingAsn);
+    if (filters?.limit !== undefined) params.set("limit", String(filters.limit));
+    if (filters?.offset !== undefined) params.set("offset", String(filters.offset));
 
     const query = params.toString();
 
@@ -2783,11 +3026,11 @@ export const api = {
       },
     );
   },
-  async resolveGrnQr(qrCode: string): Promise<any> {
+  async resolveGrnQr(qrCode: string, taskId?: string): Promise<any> {
     return request<any>(`${BUSINESS_API_URL}/api/storage/putaway-tasks/resolve-grn-qr`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ qr_code: qrCode }),
+      body: JSON.stringify({ qr_code: qrCode, task_id: taskId }),
     });
   },
   async resolveFinishedGoodsQr(qrCode: string): Promise<any> {
@@ -2857,6 +3100,9 @@ export const api = {
     availability?: string;
     status_filter?: string;
     search?: string;
+    limit?: number;
+    offset?: number;
+    include_package?: boolean;
   }): Promise<any[]> {
     const query = new URLSearchParams();
     if (params?.material_code) query.append("material_code", params.material_code);
@@ -2879,6 +3125,9 @@ export const api = {
     if (params?.status_filter && params.status_filter !== "ALL")
       query.append("status_filter", params.status_filter);
     if (params?.search) query.append("search", params.search);
+    if (params?.limit !== undefined) query.set("limit", String(params.limit));
+    if (params?.offset !== undefined) query.set("offset", String(params.offset));
+    if (params?.include_package) query.set("include_package", "true");
     const qs = query.toString() ? `?${query.toString()}` : "";
     return request<any[]>(`${BUSINESS_API_URL}/api/storage/inventory/warehouse-summary${qs}`);
   },
@@ -2907,9 +3156,9 @@ export const api = {
       body: JSON.stringify(data),
     });
   },
-  async getMaterialInventoryDetail(materialCode: string): Promise<any> {
+  async getMaterialInventoryDetail(materialCode: string, includePackage = false): Promise<any> {
     return request<any>(
-      `${BUSINESS_API_URL}/api/storage/inventory/materials/${encodeURIComponent(materialCode)}/detail`,
+      `${BUSINESS_API_URL}/api/storage/inventory/materials/${encodeURIComponent(materialCode)}/detail${includePackage ? "?include_package=true" : ""}`,
     );
   },
   async getStockLedger(params?: {
@@ -3086,22 +3335,25 @@ export const api = {
       body: JSON.stringify({ lines }),
     });
   },
-  async createGrnBatches(grnLineId: string, batches: { batch_quantity: number }[]): Promise<any[]> {
-    return normalizeGrnResponse(await request<any[]>(`${BUSINESS_API_URL}/api/receiving/grn/lines/${grnLineId}/batches`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(batches),
-    }));
+  getGrnMaterialLabels(grnId: string) {
+    return request<{
+      type: "PARENT" | "CHILD" | "BATCH" | "QUARANTINE";
+      title: string; qr_id: string; payload: string; material_code: string;
+      material_name: string | null; quantity: number | string; uom: string;
+    }[]>(`${BUSINESS_API_URL}/api/receiving/grn/${encodeURIComponent(grnId)}/material-labels`, { cache: "no-store" });
   },
-  async generateDamageQrs(grnId: string): Promise<any[]> {
-    return request<any[]>(
-      `${BUSINESS_API_URL}/api/receiving/grn/${encodeURIComponent(grnId)}/damage-qrs`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-      },
+  async getGrnDocumentContent(grnId: string, documentId: string, signal: AbortSignal): Promise<Blob> {
+    await refreshStaffAccessIfNeeded();
+    const token = getAuthToken();
+    if (!token) throw new Error("Sign in to open this document.");
+    const response = await fetch(
+      `${BUSINESS_API_URL}/api/receiving/grn/${encodeURIComponent(grnId)}/documents/${encodeURIComponent(documentId)}/content`,
+      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal },
     );
+    if (!response.ok) throw new Error("Unable to open this GRN document.");
+    return response.blob();
   },
+
   async uploadGrnDocument(grnId: string, formData: FormData): Promise<any> {
     const token = getAuthToken();
     const headers: Record<string, string> = {};
@@ -3112,8 +3364,18 @@ export const api = {
       body: formData,
     });
     if (!res.ok) {
-      const err = await res.text();
-      throw new Error(err || "Failed to upload GRN document");
+      const body = await res.text();
+      let detail = body;
+      try {
+        const parsed = JSON.parse(body);
+        detail = typeof parsed?.detail === "string" ? parsed.detail : body;
+      } catch {
+        // Keep plain-text proxy and server errors readable.
+      }
+      if (res.status === 404 && detail === "Not Found") {
+        throw new Error("This backend instance does not have the GRN document upload route. Restart the backend on port 8000 and retry.");
+      }
+      throw new Error(detail || `Failed to upload GRN document (HTTP ${res.status})`);
     }
     return res.json();
   },
@@ -3220,8 +3482,8 @@ export const api = {
     });
   },
   async lookupQrCode(code: string): Promise<any> {
-    const encoded = encodeURIComponent(code.trim());
-    return request<any>(`${BUSINESS_API_URL}/api/receiving/grn/qr-lookup?code=${encoded}`);
+    const encoded = encodeURIComponent(code);
+    return normalizeGrnResponse(await request<any>(`${BUSINESS_API_URL}/api/receiving/grn/qr-lookup?code=${encoded}`));
   },
   async getNextVariantCode(materialId: string): Promise<{
     material_code: string;
@@ -3465,6 +3727,12 @@ export const api = {
       },
     );
   },
+  getAssemblyPackageComponents(type: "DG" | "AE") {
+    return request<AssemblyPackageComponents>(
+      `${BUSINESS_API_URL}/api/v1/assembly/package-components?type=${type}`,
+      { cache: "no-store" },
+    );
+  },
   async getAssemblyMaterialRequestDetail(requestId: string): Promise<AssemblyMaterialRequest> {
     return request<AssemblyMaterialRequest>(
       `${BUSINESS_API_URL}/api/v1/assembly/material-requests/${encodeURIComponent(requestId)}`,
@@ -3519,23 +3787,35 @@ export const api = {
       },
     );
   },
-  async confirmAssemblyMaterialReceipt(
+  getPreassemblyInspection(requestId: string) {
+    return request<PreassemblyInspection>(
+      `${BUSINESS_API_URL}/api/v1/assembly/material-requests/${encodeURIComponent(requestId)}/receipt-inspection`,
+      { cache: "no-store" },
+    );
+  },
+  getPreassemblyExceptions() {
+    return request<Array<{ request_id: string; request_number: string; inspector: string; created_at: string; project_unit: PreassemblyInspection["project_unit"] }>>(
+      `${BUSINESS_API_URL}/api/v1/assembly/receipt-inspections/exceptions`, { cache: "no-store" },
+    );
+  },
+  async getPreassemblyEvidence(requestId: string, inspectionId: string, index: number) {
+    await refreshStaffAccessIfNeeded();
+    const token = getAuthToken();
+    if (!token) throw new Error("Sign in to view inspection evidence.");
+    const response = await fetch(
+      `${BUSINESS_API_URL}/api/v1/assembly/material-requests/${encodeURIComponent(requestId)}/receipt-inspection/${encodeURIComponent(inspectionId)}/evidence/${index}`,
+      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+    );
+    if (!response.ok) throw new Error("Unable to open the inspection photo.");
+    return response.blob();
+  },
+  confirmAssemblyMaterialReceipt(
     requestId: string,
-    payload?: {
-      received_items?: Array<{
-        material_code: string;
-        received_quantity: number;
-        material_scan?: string;
-      }>;
-      remarks?: string;
-    },
-  ): Promise<any> {
-    return request<any>(
+    payload: { submission_id: string; exceptions: boolean; components: PreassemblyResult[] },
+  ) {
+    return request<{ status: string; message: string }>(
       `${BUSINESS_API_URL}/api/v1/assembly/material-requests/${encodeURIComponent(requestId)}/confirm-receipt`,
-      {
-        method: "POST",
-        body: JSON.stringify(payload || {}),
-      },
+      { method: "POST", body: JSON.stringify(payload) },
     );
   },
   async getAssemblyProductionOrders(params?: {
@@ -3566,7 +3846,7 @@ export const api = {
     );
   },
   async recordAssemblyMaterialConsumption(orderId: string, payload: {
-    material_code: string; grn_batch_id: string; material_qr: string;
+    material_code: string; grn_batch_id: string | null; component_putaway_id?: string | null; material_qr: string;
     actual_consumed: number; uom: string; idempotency_key: string;
   }): Promise<any> {
     return request<any>(`${BUSINESS_API_URL}/api/v1/assembly/orders/${encodeURIComponent(orderId)}/material-consumption`, {
@@ -3624,7 +3904,6 @@ export const api = {
 
   async performAssemblyQualityInspection(payload: {
     order_id: string;
-    inspector_name: string;
     authorized_person_confirmed: boolean;
     passed_quantity: number;
     failed_quantity?: number;
@@ -3889,6 +4168,36 @@ export const api = {
   async getAdminAssemblyUnits(): Promise<Array<{ id: string; code: string; name: string; description?: string | null; status: string }>> {
     return request(`${BUSINESS_API_URL}/api/v1/admin/assembly-units`);
   },
+  async getSiteProjects(): Promise<any[]> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/projects`);
+  },
+  async getMySiteWorkspace(): Promise<{ units: any[]; project_count: number; assembly_order_count: number }> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/my-workspace`);
+  },
+  async createSiteProject(payload: Record<string, unknown>): Promise<any> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/projects`, { method: "POST", body: JSON.stringify(payload) });
+  },
+  async updateSiteProject(projectId: string, payload: Record<string, unknown>): Promise<any> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/projects/${encodeURIComponent(projectId)}`, { method: "PATCH", body: JSON.stringify(payload) });
+  },
+  async getSiteUnits(): Promise<any[]> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/units`);
+  },
+  async createSiteUnit(projectId: string, payload: { unit_name: string; description?: string }): Promise<any> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/projects/${encodeURIComponent(projectId)}/units`, { method: "POST", body: JSON.stringify(payload) });
+  },
+  async updateSiteUnit(unitId: string, payload: Record<string, unknown>): Promise<any> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/units/${encodeURIComponent(unitId)}`, { method: "PATCH", body: JSON.stringify(payload) });
+  },
+  async getSiteEngineers(): Promise<any[]> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/engineers`);
+  },
+  async createSiteEngineer(payload: { username: string; full_name: string; email: string; password: string; assembly_unit_ids: string[] }): Promise<any> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/engineers`, { method: "POST", body: JSON.stringify(payload) });
+  },
+  async updateSiteEngineer(engineerId: string, payload: Record<string, unknown>): Promise<any> {
+    return request(`${BUSINESS_API_URL}/api/v1/admin/site-hierarchy/engineers/${encodeURIComponent(engineerId)}`, { method: "PATCH", body: JSON.stringify(payload) });
+  },
   async createAdminAssemblyUnit(payload: { unit_name: string; description?: string }): Promise<any> {
     return request(`${BUSINESS_API_URL}/api/v1/admin/assembly-units`, {
       method: "POST",
@@ -3905,9 +4214,6 @@ export const api = {
     return request<Array<{ id: string; code: string; name: string }>>(
       `${BUSINESS_API_URL}/api/v1/admin/warehouses`,
     );
-  },
-  async getAdminSuppliers(): Promise<any[]> {
-    return request<any[]>(`${BUSINESS_API_URL}/api/v1/admin/suppliers`);
   },
   async createAdminUser(payload: Record<string, unknown>): Promise<any> {
     return request<any>(`${BUSINESS_API_URL}/api/v1/admin/users`, {
@@ -3954,6 +4260,8 @@ export type AssemblyQcChecklist = {
 };
 
 export interface AssemblyQualityInspectionItem {
+  source_package_codes?: string[];
+  assembly_unit_code?: string | null;
   has_checklist?: boolean;
   order_id: string;
   order_number: string;
@@ -3968,7 +4276,6 @@ export interface AssemblyQualityInspectionItem {
   held_quantity: number;
   qc_status: string;
   order_status: string;
-  inspected_by?: string | null;
   inspected_at?: string | null;
   notes?: string | null;
   can_inspect: boolean;
@@ -3976,6 +4283,11 @@ export interface AssemblyQualityInspectionItem {
 }
 
 export interface AssemblyFinishedGoodItem {
+  assembly_unit_code?: string | null;
+  source_package_codes?: string[];
+  main_fg_id?: string | null;
+  dispatch_status?: string | null;
+  qc_approved_quantity?: number;
   batches?: AssemblyFinishedGoodItem[];
   id: string;
   order_id: string;
@@ -4022,7 +4334,8 @@ export interface AssemblyFinishedGoodDetail extends AssemblyFinishedGoodItem {
 export interface AssemblyFinishedGoodsTraceabilityMaterial {
   material_code: string;
   material_name: string;
-  grn_batch_id: string;
+  grn_batch_id: string | null;
+  component_putaway_id?: string | null;
   batch_number: string | null;
   original_qr_identity: string;
   original_qr_payload: string | null;
@@ -4031,12 +4344,33 @@ export interface AssemblyFinishedGoodsTraceabilityMaterial {
   grn_reference: { grn_id: string | null; grn_number: string | null };
   supplier: { supplier_name: string | null; source: string | null };
   consumption_event_ids: string[];
+  genealogy?: {
+    source_package_code: string | null;
+    asn_number: string | null;
+    putaway_location: string | null;
+    putaway_at: string | null;
+  };
+}
+
+export interface AssemblyFinishedGoodsSection {
+  sub_id: string;
+  qr_identity: string;
+  status: string;
+  loaded_at?: string | null;
+  dispatched_at?: string | null;
+  dispatch?: {
+    request_number: string;
+    gate_pass_number: string;
+    vehicle_number: string;
+    exited_at: string | null;
+  };
 }
 
 export interface AssemblyFinishedGoodsTraceabilityEvent {
   consumption_event_id: string;
   material_code: string;
-  grn_batch_id: string;
+  grn_batch_id: string | null;
+  component_putaway_id?: string | null;
   batch_number: string | null;
   original_material_qr_reference: string | null;
   quantity_consumed: number;
@@ -4069,11 +4403,16 @@ export interface AssemblyFinishedGoodsTraceability {
     uom: string;
     qc_status: string | null;
     qr_identity: string | null;
+    main_fg_id?: string | null;
+    dispatch_status?: string | null;
+    sections?: AssemblyFinishedGoodsSection[];
   };
   assembly: {
     assembly_order_id: string;
     assembly_order_number: string;
     production_status: string;
+    assembly_unit_code?: string | null;
+    serialized_unit_count?: number;
   };
   traceability: {
     overall_status: "COMPLETE" | "PARTIAL" | "UNLINKED" | "NOT_AVAILABLE";
@@ -4083,11 +4422,43 @@ export interface AssemblyFinishedGoodsTraceability {
     data_quality_warnings: string[];
   };
   consumed_materials: AssemblyFinishedGoodsTraceabilityMaterial[];
+  required_materials?: {
+    material_code: string;
+    material_name: string;
+    uom: string;
+    required_quantity: number | null;
+    verified_quantity: number;
+  }[];
   consumption_events: AssemblyFinishedGoodsTraceabilityEvent[];
   unlinked_material_records: AssemblyFinishedGoodsUnlinkedMaterialRecord[];
 }
 
+export type PreassemblyQcStatus = "PENDING" | "PASSED" | "EXCEPTIONS" | "LEGACY";
+export type PreassemblyResult = {
+  key: string; scanned_qr: string; accepted: number; damaged: number;
+  rejected: number; missing: number; remarks: string; photo?: string;
+};
+export type PreassemblyComponent = {
+  key: string; name: string; material_code: string; master_code: string | null;
+  parent_qr: string | null; child_qr: string | null; issued_qr: string | null;
+  expected: string | number; issued: string | number; uom: string;
+  tracking?: "INDIVIDUAL" | "BATCH" | null;
+};
+export type PreassemblyInspection = {
+  request_number: string; order_number: string;
+  project_unit: { project_code: string | null; project_name: string | null; unit_code: string | null; unit_name: string | null };
+  components: PreassemblyComponent[];
+  status: PreassemblyQcStatus;
+  can_inspect: boolean;
+  history: Array<{
+    id: string; inspector: string; created_at: string; status: PreassemblyQcStatus;
+    results: Array<Omit<PreassemblyResult, "photo"> & PreassemblyComponent & { has_photo: boolean; received: string; failed: boolean }>;
+  }>;
+};
+
 export interface AssemblyProductionOrder {
+  source_package_codes?: string[];
+  preassembly_qc_status?: PreassemblyQcStatus;
   id: string;
   order_number: string;
   assembly_unit_code?: string | null;
@@ -4112,7 +4483,7 @@ export interface AssemblyProductionOrder {
 }
 
 export interface AssemblyMaterialQrVerification {
-  material_code: string; material_name: string; grn_batch_id: string; batch_number: string;
+  material_code: string; material_name: string; grn_batch_id: string | null; component_putaway_id?: string | null; batch_number: string;
   material_qr: string; quantity_issued: number; quantity_received: number;
   quantity_already_consumed: number; remaining_quantity: number; uom: string; verified: boolean;
 }
@@ -4120,7 +4491,8 @@ export interface AssemblyMaterialQrVerification {
 export interface AssemblyMaterialConsumptionSummary {
   assembly_order_id: string; traceability_required: boolean; traceability_status: string;
   missing_material_codes: string[]; can_complete: boolean;
-  events: Array<{ consumption_event_id: string; material_code: string; grn_batch_id: string;
+  events: Array<{ consumption_event_id: string; material_code: string; grn_batch_id: string | null;
+    component_putaway_id?: string | null;
     batch_number?: string | null; material_qr: string; consumed_quantity: number; uom: string;
     consumed_at: string; recorded_by: string; status: string }>;
 }
@@ -4139,6 +4511,8 @@ export interface AssemblyMaterialRequestItem {
 }
 
 export interface AssemblyMaterialRequest {
+  preassembly_qc_status?: PreassemblyQcStatus;
+  requested_by?: string | null;
   id: string;
   request_number: string;
   assembly_unit_code?: string | null;
@@ -4184,6 +4558,27 @@ export interface CreateAssemblyMaterialRequestPayload {
   priority?: string;
   assembly_line?: string;
   order_id?: string;
+  assembly_unit_code?: string;
+  component_qrs?: string[];
+}
+
+export interface AssemblyPackageComponents {
+  product_code: "DG" | "AE";
+  product_name: string;
+  provisional: boolean;
+  components: {
+    key: string;
+    name: string;
+    quantity: number | null;
+    uom: string | null;
+    options: {
+      code: string;
+      package_code: string;
+      quantity: number;
+      available_quantity: number;
+      uom: string;
+    }[];
+  }[];
 }
 
 export interface AssemblyProductBOMResponse {
@@ -4237,6 +4632,7 @@ export interface AssemblyWorkStep {
 }
 
 export interface AssemblyOrder {
+  source_package_codes?: string[];
   id: string;
   order_number: string;
   assembly_unit_code?: string | null;

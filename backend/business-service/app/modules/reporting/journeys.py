@@ -20,8 +20,8 @@ DENIED = {"REJECTED", "DENIED_ENTRY"}
 
 def require_journey_role(user):
     roles = {r.strip().upper() for r in user.roles}
-    if not roles.intersection({"ADMIN", "SUPER_ADMIN", "SUPERUSER", "SUPPLIER"}):
-        raise HTTPException(403, "ASN journey reporting is available to Admin and Supplier")
+    if not roles.intersection({"ADMIN", "SUPER_ADMIN", "SUPERUSER", "SUPPLIER", "HEAD_ADMIN"}):
+        raise HTTPException(403, "ASN journey reporting is outside your role")
 
 def rows_by(rows, key):
     grouped = defaultdict(list)

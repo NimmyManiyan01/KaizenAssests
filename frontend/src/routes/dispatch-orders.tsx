@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstTime, istDateKey } from "@/lib/ist-date-time";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
@@ -60,7 +62,7 @@ const STATUS_OPTIONS = [
 ];
 
 function dateOnly(value: string | null | undefined): string {
-  return value ? (String(value).split("T")[0] ?? "") : "";
+  return value ? istDateKey(value) : "";
 }
 
 function DispatchOrdersPage() {
@@ -114,7 +116,7 @@ function DispatchOrdersPage() {
     if (!isCreateOpen) return;
     setAutosaveStatus("Autosaving...");
     const timer = setTimeout(() => {
-      const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const timeStr = formatIstTime(new Date(), { hour: "2-digit", minute: "2-digit" });
       setAutosaveStatus(`Draft Autosaved (${timeStr})`);
     }, 1000);
     return () => clearTimeout(timer);
@@ -145,7 +147,7 @@ function DispatchOrdersPage() {
     const newDoNum = getNextDispatchNumber(orders);
     setDispatchNumber(newDoNum);
     setAutosaveStatus("Draft Autosaved");
-    setDispatchDate(dateOnly(new Date().toISOString()));
+    setDispatchDate(istDateKey());
     setIsStockReserved(false);
     setSelectedSo("");
     setOrderNumber("");
@@ -355,7 +357,7 @@ function DispatchOrdersPage() {
   };
 
   const handleAutosaveDraft = () => {
-    const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const timeStr = formatIstTime(new Date(), { hour: "2-digit", minute: "2-digit" });
     setAutosaveStatus(`Draft Saved (${timeStr})`);
     toast.success("Dispatch draft autosaved successfully");
   };
@@ -936,10 +938,10 @@ function DispatchOrdersPage() {
                                 >
                                   <td className="px-3 py-3">
                                     <div className="font-mono font-bold text-primary">
-                                      {item.material_code}
+                                      {displayMaterialCode(item.material_code)}
                                     </div>
                                     <div className="text-[11px] text-muted-foreground font-medium">
-                                      {item.material_name}
+                                      {displayMaterialCode(item.material_name)}
                                     </div>
                                   </td>
                                   <td className="px-3 py-3 font-semibold">{item.uom || "PCS"}</td>

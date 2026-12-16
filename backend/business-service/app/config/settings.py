@@ -7,7 +7,7 @@ See .env.example at the service root for the full list.
 from functools import lru_cache
 from typing import List, Optional
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -46,6 +46,17 @@ class Settings(BaseSettings):
     jwt_algorithm: str = Field(default="RS256")
     jwks_cache_ttl_seconds: int = Field(default=300)
     local_session_lifetime_minutes: int = Field(default=60, ge=5, le=1440)
+    staff_refresh_enabled: bool = False
+    staff_refresh_lifetime_hours: int = Field(default=8, ge=1, le=168)
+    oidc_callback_base_url: str = ""
+    oidc_state_key: SecretStr = SecretStr("")
+    oidc_staff_links: dict[str, str] = Field(default_factory=dict)
+    oidc_google_client_id: str = ""
+    oidc_google_client_secret: SecretStr = SecretStr("")
+    oidc_microsoft_tenant_id: str = ""
+    oidc_microsoft_client_id: str = ""
+    oidc_microsoft_client_secret: SecretStr = SecretStr("")
+    azure_grn_private_container: str = ""
     login_max_failures: int = Field(default=5, ge=3, le=20)
     login_lockout_minutes: int = Field(default=15, ge=1, le=1440)
 
@@ -68,7 +79,7 @@ class Settings(BaseSettings):
     gemini_model: str = Field(default="gemini-3.1-flash-lite-preview")
 
     # --- CORS ------------------------------------------------------------------
-    cors_allow_origins: List[str] = Field(default_factory=lambda: ["http://localhost:8080", "http://127.0.0.1:8080"])
+    cors_allow_origins: List[str] = Field(default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"])
     trusted_hosts: List[str] = Field(default_factory=lambda: ["localhost", "127.0.0.1"])
     force_https: bool = Field(default=False)
     enable_api_docs: bool = Field(default=True, description="Enable OpenAPI docs and Swagger UI. Should be disabled in production.")
@@ -108,17 +119,20 @@ class Settings(BaseSettings):
     admin_email: str = Field(default="admin@kaizen.local")
     admin_full_name: str = Field(default="System Administrator")
     auto_bootstrap_admin: bool = Field(default=True, description="Automatically ensure default admin account and warehouse exist on startup.")
+    local_demo_mode: bool = Field(default=False, description="Allow the isolated local demo bootstrap and credentials.")
     warehouse_username: str = Field(default="warehouse")
     warehouse_password: str = Field(default="")
     manager_username: str = Field(default="manager")
     manager_password: str = Field(default="", description="Manager login secret.")
     assembly_manager_username: str = Field(default="assembly_manager")
-    assembly_manager_password: str = Field(default="")
+    assembly_manager_password: str = Field(default="assembly123")
     gate_security_username: str = Field(default="gate_entry")
     gate_security_password: str = Field(default="")
     gate_entry_username: str = Field(default="gate_entry")
     gate_entry_password: str = Field(default="")
     supplier_username: str = Field(default="supplier")
+    primary_supplier_code: str = Field(default="", max_length=64)
+    primary_supplier_name: str = Field(default="MTU", min_length=1, max_length=128)
     supplier_password: str = Field(default="")
     grn_username: str = Field(default="grn")
     grn_password: str = Field(default="")
@@ -163,6 +177,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
+        if self.local_demo_mode and self.environment.lower() not in {"local", "dev", "development", "test"}:
+            raise ValueError("LOCAL_DEMO_MODE is only permitted in an explicitly local environment")
+        if self.local_demo_mode and not self.auto_bootstrap_admin:
+            raise ValueError("LOCAL_DEMO_MODE requires AUTO_BOOTSTRAP_ADMIN=true")
         if self.environment.lower() not in {"prod", "production"}:
             return self
         unsafe_origins = {

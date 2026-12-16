@@ -3,9 +3,14 @@ import { getPageAccess, type PageAccess } from "@/lib/page-permissions";
 
 export interface UserInfo {
   token: string;
+  refresh_token?: string;
+  access_expires_at?: number;
   username: string;
   roles: string[];
   supplierId?: string;
+  supplierRole?: "SUPPLIER_ADMIN" | "SUPPLIER_USER";
+  accountRole?: string;
+  assigned_assembly_unit_codes?: string[];
   warehouse_ref_id?: string;
   warehouse_code?: string;
   warehouseRefId?: string;
@@ -85,25 +90,75 @@ export function getUserInfo(): UserInfo | null {
   }
 }
 
+const reservedAdministrativeRoles = new Set(["SYSTEM_ADMIN", "HEAD_ADMIN", "SUPPLIER_ADMIN", "SUPPLIER_USER", "SAFETY_ENGINEER"]);
+
+export function isSafetyEngineer(user = getUserInfo()) {
+  return Boolean(user?.roles.length === 1 && user.roles[0] === "SAFETY_ENGINEER" && user.token.startsWith("safety-engineer-db-"));
+}
+
+export function isSystemAdmin(user = getUserInfo()): boolean {
+  return Boolean(
+    user?.roles.length === 1 && user.roles[0] === "SYSTEM_ADMIN" && user.token.startsWith("system-admin-db-"),
+  );
+}
+
+export function isHeadAdmin(user = getUserInfo()): boolean {
+  return Boolean(user?.roles.length === 1 && user.roles[0] === "HEAD_ADMIN" && user.token.startsWith("head-admin-db-"));
+}
+
+export function isManagedSupplier(user = getUserInfo()): boolean {
+  return Boolean(user?.token.startsWith("supplier-team-db-") && user.roles.length === 1 &&
+    user.roles[0] === "SUPPLIER" && user.supplierId &&
+    (user.supplierRole === "SUPPLIER_ADMIN" || user.supplierRole === "SUPPLIER_USER"));
+}
+
+export const supplierTeamPages = [
+  { path: "/supplier-dashboard", label: "Dashboard" },
+  { path: "/supplier-materials", label: "Material Master" },
+  { path: "/supplier/asns", label: "ASN Management" },
+  { path: "/supplier/dispatch", label: "FG Dispatch Requests" },
+  { path: "/damage-claims", label: "Damage Claims" },
+  { path: "/reports", label: "Reports & Analytics" },
+] as const;
+
+export function managedSupplierPageAccess(user: UserInfo | null, pathname: string): PageAccess | null {
+  if (!isManagedSupplier(user)) return null;
+  if (pathname === "/supplier/team") return user?.supplierRole === "SUPPLIER_ADMIN" ? "WRITE" : null;
+  const page = supplierTeamPages.find(({ path }) => pathname === path || (path === "/supplier/asns" && pathname.startsWith(path + "/")));
+  const access = page ? user?.page_permissions?.[page.path] : undefined;
+  if (pathname === "/supplier/asns/new" && access !== "WRITE") return null;
+  return access === "READ" || access === "WRITE" ? access : null;
+}
+
+function hasReservedAdministrativeRole(roles: string[]): boolean {
+  return roles.some((role) => reservedAdministrativeRoles.has(normalizeRole(role).replace(/[\s-]+/g, "_")));
+}
+
 export function hasRole(roles: string[] | string): boolean {
   const user = getUserInfo();
+  const requiredRoles = (Array.isArray(roles) ? roles : [roles]).map(normalizeRole);
   if (!user) return false;
+  if (isSystemAdmin(user)) return requiredRoles.includes("SYSTEM_ADMIN");
+  if (isHeadAdmin(user)) return requiredRoles.includes("HEAD_ADMIN");
+  if (isSafetyEngineer(user)) return requiredRoles.includes("SAFETY_ENGINEER");
+  if (hasReservedAdministrativeRole(user.roles)) return false;
   const userRoles = user.roles.map(normalizeRole);
   if (userRoles.some((role) => ["ADMIN", "SUPERUSER", "SUPER_ADMIN"].includes(role))) {
-    return true;
+    return requiredRoles.some((role) => role !== "SYSTEM_ADMIN");
   }
-  const requiredRoles = (Array.isArray(roles) ? roles : [roles]).map(normalizeRole);
   return requiredRoles.some((role) => userRoles.includes(role));
 }
 
 export function getRequiredRolesForPath(pathname: string): string[] | null {
+  if (pathname === "/site-manager") return ["ASSEMBLY_MANAGER"];
+  if (pathname === "/site-engineer") return ["ASSEMBLY"];
   if (pathname === "/reports") return ["ADMIN", "SUPERUSER", "SUPER_ADMIN", "SUPPLIER",
     "GATE_SECURITY", "GATE_OPERATOR", "GRN", "GRN_MANAGER", "RECEIVING", "OPERATIONS", "OPERATIONS_MANAGER",
     "WAREHOUSE", "WAREHOUSE_MANAGER", "WAREHOUSE_OPERATOR", "ASSEMBLY", "ASSEMBLY_MANAGER",
     "DISPATCH", "DISPATCH_MANAGER", "DISPATCH_OFFICER", "DISPATCH_OPERATOR", "QUALITY", "QC",
     "PROCUREMENT", "PROCUREMENT_OFFICER", "MANAGER"];
 
-  if (pathname.startsWith("/admin")) return ["ADMIN", "SUPERUSER", "SUPER_ADMIN"];
+  if (pathname.startsWith("/admin")) return ["ADMIN", "HEAD_ADMIN", "SUPERUSER", "SUPER_ADMIN"];
   if (
     pathname.startsWith("/supplier") ||
     pathname === "/supplier-dashboard" ||
@@ -174,14 +229,67 @@ export function isPublicPath(pathname: string): boolean {
   return clean === "/" || clean === "" || clean === "/login" || clean.startsWith("/login");
 }
 
+export function isSiteMonitoringPage(user: UserInfo | null, pathname: string): boolean {
+  return user?.accountRole === "SITE_MANAGER" && [
+    "/assembly-dashboard", "/assembly/material-requests", "/assembly/production",
+    "/assembly/quality", "/assembly/finished-goods", "/assembly/dispatch", "/reports",
+  ].includes(pathname.replace(/\/+$/, ""));
+}
+
+export function getStaffPageAccess(user: UserInfo | null, pathname: string, search = "") {
+  const workspace = pathname.replace(/\/+$/, "");
+  if (workspace === "/site-manager" || workspace.startsWith("/site-manager/")) {
+    return user?.accountRole === "SITE_MANAGER" && user.roles.includes("ASSEMBLY_MANAGER")
+      ? "WRITE" : null;
+  }
+  if (workspace === "/site-engineer") {
+    return user?.accountRole === "SITE_ENGINEER" && user.roles.includes("ASSEMBLY")
+      ? "READ" : null;
+  }
+  if (isSiteMonitoringPage(user, workspace)) return "READ";
+  return getPageAccess(user?.page_permissions, pathname, search);
+}
+
 export function requireRouteAccess(pathname: string, search = ""): void {
-  if (isPublicPath(pathname)) {
+  if (typeof window === "undefined" || isPublicPath(pathname)) {
     return;
   }
   requireAuth();
   const user = getUserInfo();
+  if (isSafetyEngineer(user) || pathname === "/hse" && isHeadAdmin(user)) {
+    if (pathname !== "/hse") throw redirect({ to: "/hse" });
+    return;
+  }
+  if (pathname === "/hse") {
+    redirectToDefault(user, pathname, search);
+    return;
+  }
+  if (["SITE_MANAGER", "SITE_ENGINEER"].includes(user?.accountRole ?? "")) {
+    if (pathname === "/assembly/requests") throw redirect({ to: "/assembly/material-requests" });
+    if (pathname === "/dispatch-loading" || pathname === "/dispatch-picking-packing") {
+      throw redirect({ to: "/assembly/dispatch" });
+    }
+  }
+  if (isSystemAdmin(user)) {
+    if (pathname !== "/admin") throw redirect({ to: "/admin" });
+    return;
+  }
+  if (isHeadAdmin(user)) {
+    if (pathname !== "/head-admin") {
+      const legacyTab = {
+        "/admin/users": "users", "/admin/operations": "inbound",
+        "/reports": "reports",
+      } as const;
+      throw redirect({ to: "/head-admin", search: { tab: legacyTab[pathname as keyof typeof legacyTab] } });
+    }
+    return;
+  }
+  if (isManagedSupplier(user)) {
+    if (!managedSupplierPageAccess(user, pathname)) redirectToDefault(user, pathname, search);
+    return;
+  }
   const supplierDamageClaims = pathname === "/damage-claims" && hasRole("SUPPLIER");
-  if (!supplierDamageClaims && getPageAccess(user?.page_permissions, pathname, search) === null) {
+  if (!supplierDamageClaims && getStaffPageAccess(user, pathname, search) === null) {
     redirectToDefault(user, pathname, search);
   }
   const requiredRoles = getRequiredRolesForPath(pathname);
@@ -219,7 +327,8 @@ function redirectToDefault(user: UserInfo | null, pathname: string, search = "")
 export function isAuthenticated(): boolean {
   const token = getAuthToken();
   const user = getUserInfo();
-  return Boolean(token?.trim() && user && user.token === token);
+  return Boolean(token?.trim() && user && user.token === token &&
+    (isSystemAdmin(user) || isHeadAdmin(user) || isSafetyEngineer(user) || !hasReservedAdministrativeRole(user.roles)));
 }
 
 /**
@@ -240,6 +349,16 @@ export function getSafeRedirectPath(redirectPath: unknown): string | null {
 
 export function getDefaultRouteForUser(user = getUserInfo()): string {
   const roles = user?.roles || [];
+  if (isSystemAdmin(user)) return "/admin";
+  if (isHeadAdmin(user)) return "/head-admin";
+  if (isSafetyEngineer(user)) return "/hse";
+  if (isManagedSupplier(user)) {
+    return supplierTeamPages.find(({ path }) => managedSupplierPageAccess(user, path))?.path ??
+      (user?.supplierRole === "SUPPLIER_ADMIN" ? "/supplier/team" : "/login");
+  }
+  if (hasReservedAdministrativeRole(roles)) return "/login";
+  if (user?.accountRole === "SITE_MANAGER") return "/site-manager";
+  if (user?.accountRole === "SITE_ENGINEER") return "/site-engineer";
   const permissions = user?.page_permissions;
 
   const permittedDefault = (target: string): string | null => {

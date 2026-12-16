@@ -11,13 +11,16 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
-from sqlalchemy import Date, String, text, and_, case, cast, exists, false, func, or_, select
+from sqlalchemy import Date, String, text, and_, case, cast, exists, false, func, literal, or_, select
 
+from app.common.business_time import IST, in_ist, ist_today
+from app.common.material_identity import canonical_material_code_search, display_material_code
 from app.database.base import Base
 from app.database.session import UnitOfWork
 from app.security.dependencies import CurrentUser, get_current_user
 
 router = APIRouter(prefix="/api/v1/reports", tags=["reports"])
+MATERIAL_CODE_COLUMNS = {"material_code", "item_code", "product_code", "package_code", "master_code", "parent_material_code"}
 
 async def get_report_uow(response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -68,7 +71,7 @@ REPORTS = [
  Report("gate_entries","gate","Inbound gate entries","gate_entry","gate_entry_number","created_at",
         "gate_entry_number vehicle_number driver_name status asn_id facility_entry_at exited_at exited_by assigned_dock_id created_at updated_at"),
  Report("gate_pickups","gate","FG pickup entry / exit","finished_goods_pickup_gate_visit","gate_pass_number","created_at",
-        "gate_pass_number supplier_name vehicle_number driver_name request_id assembly_unit_code status arrived_at entered_at exited_at security_officer documents_verified created_at"),
+        "gate_pass_number supplier_name vehicle_number driver_name assembly_unit_code status arrived_at entered_at exited_at security_officer documents_verified created_at"),
  Report("asns","supplier","Advance shipment notices","asn","asn_number","created_at",
         "asn_number supplier_id vehicle_number driver_name transporter warehouse_id status shipment_type shipment_date expected_arrival_at invoice_number challan_number number_of_packages package_type created_at",
         done=("RECEIVED","RECEIVING_COMPLETED","GRN_COMPLETED","CLOSED")),
@@ -87,7 +90,7 @@ REPORTS = [
  Report("putaways","warehouse","Putaway batches","putaway_task","task_number","created_at",
         "task_number grn_number item_code material_name batch_number quantity uom warehouse_id destination_bin_code destination_rack assigned_to status started_at completed_at completed_by created_at"),
  Report("stock","warehouse","Stock by batch and location","inventory_location_balance","material_code","updated_at",
-        "material_code material_name batch_number warehouse_id storage_location_id quantity available_quantity uom last_grn_number updated_at",
+        "material_code material_name batch_number location_code warehouse_id storage_location_id quantity available_quantity uom last_grn_number updated_at",
         status_field=None, fixed_status="ON_HAND"),
  Report("requisitions","warehouse","Assembly requisitions","assembly_requisition","requisition_number","created_at",
         "requisition_number warehouse_id department requested_by priority required_date status assigned_warehouse_code assigned_by assigned_at created_at"),
@@ -145,8 +148,17 @@ def status_expression(report):
     t = table(report.table)
     if report.status_field:
         return func.upper(func.coalesce(t.c[report.status_field], "UNKNOWN"))
-    from sqlalchemy import literal
     return literal(report.fixed_status)
+
+
+def report_column(report, field):
+    source = table(report.table)
+    if report.key == "stock" and field == "location_code":
+        location = table("storage_location")
+        return select(location.c.location_code).where(
+            location.c.id == source.c.storage_location_id
+        ).scalar_subquery().label("location_code")
+    return source.c[field]
 
 def bucket_expression(report):
     states = COMMON_DONE | COMMON_ATTENTION | COMMON_CANCELLED | COMMON_PENDING | COMMON_PROGRESS | set(report.done) | set(report.progress) | set(report.pending) | {"ISSUED","RECORDED","ON_HAND"}
@@ -155,7 +167,7 @@ def bucket_expression(report):
 
 async def access(user, session):
     roles = {r.upper().replace(" ", "_") for r in user.roles}
-    if roles & {"ADMIN","SUPER_ADMIN","SUPERUSER"}:
+    if roles == {"HEAD_ADMIN"} or roles & {"ADMIN","SUPER_ADMIN","SUPERUSER"}:
         return set(MODULES), None, None, None
     modules = set()
     supplier_id = None
@@ -177,11 +189,22 @@ async def access(user, session):
     if roles & {"DISPATCH","DISPATCH_MANAGER","DISPATCH_OFFICER","DISPATCH_OPERATOR"}: modules.add("dispatch")
     if roles & {"QUALITY","QC"}: modules |= {"grn","assembly"}
     if roles & {"PROCUREMENT","PROCUREMENT_OFFICER","MANAGER"}: modules |= {"supplier","grn"}
-    assembly_unit = (
-        str(user.raw_claims.get("assembly_unit_code") or "").strip().upper()
-        if roles & {"ASSEMBLY", "ASSEMBLY_MANAGER"}
-        else None
-    )
+    assembly_unit = None
+    if roles & {"ASSEMBLY", "ASSEMBLY_MANAGER"}:
+        account_role = str(user.raw_claims.get("account_role") or "").upper()
+        if account_role == "SITE_ENGINEER":
+            from app.modules.assembly.infrastructure.persistence.models import AssemblyUnitModel, SiteEngineerUnitAssignmentModel
+            from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel
+            account_id = await session.scalar(select(UserAccountModel.id).where(
+                UserAccountModel.employee_id == user.subject, UserAccountModel.status == "ACTIVE"))
+            codes = (await session.scalars(select(AssemblyUnitModel.unit_code)
+                .join(SiteEngineerUnitAssignmentModel, SiteEngineerUnitAssignmentModel.assembly_unit_id == AssemblyUnitModel.id)
+                .where(SiteEngineerUnitAssignmentModel.site_engineer_account_id == account_id,
+                    SiteEngineerUnitAssignmentModel.is_active.is_(True), AssemblyUnitModel.status == "ACTIVE",
+                    AssemblyUnitModel.project_id.is_not(None)))) if account_id else []
+            assembly_unit = {str(code).strip().upper() for code in codes}
+        elif account_role != "SITE_MANAGER":
+            assembly_unit = str(user.raw_claims.get("assembly_unit_code") or "").strip().upper()
     if "WAREHOUSE_OPERATOR" in roles and not roles & {"WAREHOUSE","WAREHOUSE_MANAGER"}:
         account = table("user_account")
         warehouse = await session.scalar(select(account.c.warehouse_ref_id).where(account.c.username==user.username, account.c.status=="ACTIVE"))
@@ -233,7 +256,17 @@ def scope_condition(report, supplier_id, warehouse, assembly_unit):
             conditions.append(t.c.assigned_warehouse_ref_id==warehouse)
         else: conditions.append(false())
     if assembly_unit is not None:
-        if not assembly_unit:
+        if isinstance(assembly_unit, set):
+            if not assembly_unit:
+                conditions.append(false())
+            elif report.key in {"orders", "dispatches", "gate_pickups", "fg_requests", "material_requests"}:
+                conditions.append(t.c.assembly_unit_code.in_(assembly_unit))
+            elif report.key in {"inspections", "finished_goods", "rework", "scrap"}:
+                order = table("assembly_order")
+                conditions.append(t.c.assembly_order_id.in_(select(order.c.id).where(order.c.assembly_unit_code.in_(assembly_unit))))
+            else:
+                conditions.append(false())
+        elif not assembly_unit:
             conditions.append(false())
         elif report.key in {"orders", "dispatches", "gate_pickups", "fg_requests", "material_requests"}:
             conditions.append(t.c.assembly_unit_code == assembly_unit)
@@ -250,12 +283,23 @@ def filters(report, supplier_id, warehouse, assembly_unit, start, end, search=""
     if end == date.max: raise HTTPException(422,"End date must be earlier than 9999-12-31")
     if start and end and start > end: raise HTTPException(422,"Start date must be on or before end date")
     date_column = t.c[report.date_field]
-    tz = timezone.utc if getattr(date_column.type, "timezone", False) else None
-    if start: conditions.append(date_column >= datetime.combine(start,time.min,tzinfo=tz))
-    if end: conditions.append(date_column < datetime.combine(end+timedelta(days=1),time.min,tzinfo=tz))
+    def boundary(day):
+        if isinstance(date_column.type, Date):
+            return day
+        utc = datetime.combine(day, time.min, tzinfo=IST).astimezone(timezone.utc)
+        return utc if getattr(date_column.type, "timezone", False) else utc.replace(tzinfo=None)
+    if start: conditions.append(date_column >= boundary(start))
+    if end: conditions.append(date_column < boundary(end + timedelta(days=1)))
     if search.strip():
-        value = search.strip().replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
-        conditions.append(or_(*[cast(t.c[f],String).ilike("%"+value+"%",escape="\\") for f in report.fields.split()]))
+        term = search.strip()
+        value = term.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
+        fields = report.fields.split()
+        matches = [cast(report_column(report, field), String).ilike("%"+value+"%", escape="\\") for field in fields]
+        canonical_code = canonical_material_code_search(term)
+        if canonical_code != term:
+            matches.extend(func.upper(cast(report_column(report, field), String)) == canonical_code
+                           for field in fields if field in MATERIAL_CODE_COLUMNS)
+        conditions.append(or_(*matches))
     if status: conditions.append(status_expression(report)==status.upper())
     if bucket:
         if bucket not in BUCKETS: raise HTTPException(422,"Invalid lifecycle group")
@@ -279,11 +323,12 @@ async def selected(key,user,session):
 async def catalog(user:CurrentUser=Depends(get_current_user),uow:UnitOfWork=Depends(get_report_uow)):
     modules,supplier,warehouse,assembly_unit = await access(user,uow.session)
     roles = {r.strip().upper() for r in user.roles}
-    return {"journey_access":bool(roles & {"ADMIN","SUPER_ADMIN","SUPERUSER","SUPPLIER"}),
+    return {"journey_access":bool(roles & {"ADMIN","SUPER_ADMIN","SUPERUSER","SUPPLIER","HEAD_ADMIN"}),
             "modules":[{"key":k,"label":v} for k,v in MODULES.items() if k in modules],
             "reports":[definition(r) for r in REPORTS if eligible(r,modules,supplier)],
             "scope":"Your supplier's receipts and receipt-linked warehouse activity" if supplier is not None else ("Your assigned warehouse" if warehouse else (f"Assembly unit {assembly_unit}" if assembly_unit else "Your authorized modules")),
             "buckets":list(BUCKETS)}
+
 
 @router.get("/summary")
 async def summary(module:str="",start:date|None=None,end:date|None=None,user:CurrentUser=Depends(get_current_user),uow:UnitOfWork=Depends(get_report_uow)):
@@ -299,7 +344,15 @@ async def summary(module:str="",start:date|None=None,end:date|None=None,user:Cur
         statuses = (await uow.session.execute(select(status_expr.label("status"),func.count().label("count")).select_from(t).where(*where).group_by(status_expr))).mappings().all()
         counts = dict.fromkeys(BUCKETS,0)
         for row in statuses: counts[classify(r,row["status"])] += row["count"]
-        trend = (await uow.session.execute(select(cast(t.c[r.date_field], Date).label("day"),func.count()).where(*where).group_by("day"))).all()
+        date_column = t.c[r.date_field]
+        if isinstance(date_column.type, Date):
+            day = date_column
+        elif uow.session.bind.dialect.name == "postgresql":
+            timestamp = date_column if getattr(date_column.type, "timezone", False) else func.timezone("UTC", date_column)
+            day = cast(func.timezone("Asia/Kolkata", timestamp), Date)
+        else:
+            day = func.date(date_column, "+330 minutes")
+        trend = (await uow.session.execute(select(day.label("day"), func.count()).where(*where).group_by("day"))).all()
         for day,count in trend:
             if day: daily[str(day)] = daily.get(str(day),0)+count
         aged_open = 0
@@ -317,6 +370,7 @@ async def summary(module:str="",start:date|None=None,end:date|None=None,user:Cur
             "note":"Activity records across distinct workflows; a receipt and its batches count separately. Status is current; dates filter each report's stated date field. Stock is a current snapshot, not historical stock."}
 
 def csv_cell(value):
+    if isinstance(value, datetime): value = in_ist(value).isoformat(sep=" ", timespec="seconds")
     if isinstance(value,(dict,list)): value=__import__("json").dumps(jsonable_encoder(value),ensure_ascii=False)
     if value is None: return ""
     if isinstance(value, (int, float, Decimal)): return value
@@ -328,7 +382,7 @@ async def query_records(report,supplier,warehouse,assembly_unit,session,start,en
     where = filters(report,supplier,warehouse,assembly_unit,start,end,search,status,bucket)
     total = await session.scalar(select(func.count()).select_from(t).where(*where))
     columns = list(dict.fromkeys(["id"]+report.fields.split()))
-    rows = (await session.execute(select(*[t.c[c] for c in columns]).where(*where).order_by(t.c[report.date_field].desc().nullslast(),t.c.id).limit(limit).offset(offset))).mappings().all()
+    rows = (await session.execute(select(*[report_column(report, c) for c in columns]).where(*where).order_by(t.c[report.date_field].desc().nullslast(),t.c.id).limit(limit).offset(offset))).mappings().all()
     return total,[{**dict(row),"lifecycle":classify(report,row.get(report.status_field) if report.status_field else report.fixed_status)} for row in rows]
 
 async def quantity_totals(report,supplier,warehouse,assembly_unit,session,start,end,search,status,bucket):
@@ -365,15 +419,18 @@ async def export(report:str,start:date|None=None,end:date|None=None,search:str=Q
     writer=csv.writer(output)
     columns=definition(r)["columns"]+["lifecycle"]
     writer.writerow(columns)
-    writer.writerows([csv_cell(row.get(c)) for c in columns] for row in rows)
-    return Response("\ufeff"+output.getvalue(),media_type="text/csv",headers={"Cache-Control":"no-store","Content-Disposition":f'attachment; filename="{r.key}-{date.today().isoformat()}.csv"'})
+    writer.writerows([
+        csv_cell(display_material_code(row[c]) if c in MATERIAL_CODE_COLUMNS and isinstance(row.get(c), str) else row.get(c))
+        for c in columns
+    ] for row in rows)
+    return Response("\ufeff"+output.getvalue(),media_type="text/csv",headers={"Cache-Control":"no-store","Content-Disposition":f'attachment; filename="{r.key}-{ist_today().isoformat()}.csv"'})
 
 @router.get("/detail")
 async def detail(report:str,id:uuid.UUID,user:CurrentUser=Depends(get_current_user),uow:UnitOfWork=Depends(get_report_uow)):
     r,supplier,warehouse,assembly_unit = await selected(report,user,uow.session)
     t=table(r.table)
     columns=definition(r)["columns"]
-    row=(await uow.session.execute(select(*[t.c[c] for c in columns]).where(t.c.id==id,*scope_condition(r,supplier,warehouse,assembly_unit)))).mappings().first()
+    row=(await uow.session.execute(select(*[report_column(r, c) for c in columns]).where(t.c.id==id,*scope_condition(r,supplier,warehouse,assembly_unit)))).mappings().first()
     if row is None: raise HTTPException(404,"Report record not found")
     children=[]
     if r.key in CHILDREN:

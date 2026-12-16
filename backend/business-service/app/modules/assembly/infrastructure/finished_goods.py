@@ -77,7 +77,7 @@ async def dispatch_priorities(session, lock=False):
     return result
 
 
-async def enforce_dispatch_priority(session, request_id):
+async def enforce_dispatch_priority(session, request_id, *, reveal_other_request=True):
     priorities = await dispatch_priorities(session, lock=True)
     entry = priorities.get(request_id)
     if entry and not entry["allocation_eligible"]:
@@ -87,6 +87,8 @@ async def enforce_dispatch_priority(session, request_id):
         if request and request.status in ("PENDING_ASSEMBLY", "APPROVED"):
             raise HTTPException(409, "This pickup already has dispatch progress. Refresh and continue its current step.")
     if entry and not entry["next_to_process"]:
+        if not reveal_other_request:
+            raise HTTPException(409, "An older eligible pickup has priority.")
         first_id = next(key for key, value in priorities.items() if value["next_to_process"])
         first = await session.get(FinishedGoodsRequestModel, first_id)
         raise HTTPException(409, f"Process older eligible request {first.request_number} first (FCFS submission priority).")

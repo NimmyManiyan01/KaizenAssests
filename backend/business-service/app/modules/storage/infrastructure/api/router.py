@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sqlalchemy.orm import selectinload
 
+from app.common.material_identity import find_registered_material_qr, registered_package_for_code
 from app.database.session import UnitOfWork, get_uow
 from app.modules.storage.application.putaway_quantity import validate_grn_putaway_quantity
 from app.modules.dock.infrastructure.persistence.models import (
@@ -25,6 +26,7 @@ from app.modules.dock.infrastructure.persistence.models import (
 )
 from app.modules.gate.infrastructure.persistence.models import DockAssignmentModel
 from app.common.persistence.models import (
+    AsnLineModel,
     MaterialModel,
     MaterialStockModel,
     NotificationModel,
@@ -142,6 +144,27 @@ async def _resolve_task(session: AsyncSession, task_id: Any) -> PutawayTaskModel
 
 async def _material_qr_matches_task(session: AsyncSession, task: PutawayTaskModel, scan: str) -> bool:
     """Resolve existing material/batch QR identities without minting labels."""
+    registered = await find_registered_material_qr(session, scan)
+    if registered:
+        if task.finished_goods_id or task.item_code.casefold() != registered.master_code.casefold():
+            return False
+        line = await session.scalar(select(GrnLineModel).where(
+            GrnLineModel.grn_id == task.grn_id,
+            func.upper(func.trim(GrnLineModel.item_code)) == registered.master_code.upper(),
+        ))
+        if line is None:
+            return False
+        package_id = line.material_package_id
+        if package_id is None and task.grn_id:
+            grn = await session.get(GrnModel, task.grn_id)
+            if grn and grn.asn_id:
+                package_id = await session.scalar(select(AsnLineModel.material_id).where(
+                    AsnLineModel.asn_id == grn.asn_id,
+                    func.upper(func.trim(AsnLineModel.item_code)) == registered.master_code.upper(),
+                ).limit(1))
+        return package_id == registered.material_id
+    if not task.finished_goods_id and await registered_package_for_code(session, task.item_code):
+        return False
     raw = (scan or "").strip()
     if raw.upper() == task.item_code.upper():
         return True
@@ -222,7 +245,12 @@ async def _lock_warehouse_stock(
     session: AsyncSession,
     material_code: str,
     warehouse_id: str,
+    package_material_id: uuid.UUID | None = None,
 ) -> tuple[MaterialStockModel | None, MaterialModel]:
+    material_match = (
+        MaterialModel.id == package_material_id if package_material_id
+        else func.upper(func.trim(MaterialModel.material_code)) == material_code.strip().upper()
+    )
     stock_query = select(MaterialStockModel).where(
         func.upper(func.trim(MaterialStockModel.material_code)) == material_code.strip().upper(),
         func.upper(func.trim(MaterialStockModel.warehouse_id)) == warehouse_id.strip().upper(),
@@ -232,7 +260,7 @@ async def _lock_warehouse_stock(
         raise HTTPException(status_code=409, detail="Material has multiple warehouse stock records; select a material variant before putaway")
     if rows:
         material = await session.scalar(
-            select(MaterialModel).where(func.upper(func.trim(MaterialModel.material_code)) == material_code.strip().upper())
+            select(MaterialModel).where(material_match)
         )
         if material is None:
             raise HTTPException(status_code=409, detail=f"Material master '{material_code}' was not found")
@@ -241,7 +269,7 @@ async def _lock_warehouse_stock(
     # The material master is the lock target when its stock row does not yet
     # exist, serializing first receipts of that material in this warehouse.
     material = await session.scalar(
-        select(MaterialModel).where(func.upper(func.trim(MaterialModel.material_code)) == material_code.strip().upper()).with_for_update()
+        select(MaterialModel).where(material_match).with_for_update()
     )
     if material is None:
         raise HTTPException(status_code=409, detail=f"Material master '{material_code}' was not found")
@@ -263,6 +291,7 @@ async def _resolve_warehouse_entity(session: AsyncSession, warehouse_ref_id: Any
         or_(
             func.lower(WarehouseModel.warehouse_code) == str(warehouse_ref_id).strip().lower(),
             func.lower(WarehouseModel.warehouse_name) == str(warehouse_ref_id).strip().lower(),
+            func.lower(WarehouseModel.warehouse_id) == str(warehouse_ref_id).strip().lower(),
         )
     )
     res = await session.execute(stmt)
@@ -338,6 +367,7 @@ class PutawayConfirmationRequest(BaseModel):
 class ResolveGrnQrRequest(BaseModel):
     qr_code: str
     batch_number: str | None = Field(default=None, max_length=128)
+    task_id: str | None = Field(default=None, max_length=64)
 
 
 class ResolveBinQrRequest(BaseModel):
@@ -410,6 +440,35 @@ async def get_user_warehouse_ref_id(user: CurrentUser, uow: UnitOfWork) -> uuid.
     return next(iter(sids), None)
 
 
+def _component_task_fields(task: PutawayTaskModel, material_qr: str | None) -> dict:
+    metadata = task.placement_metadata or {}
+    return {
+        "material_qr": task.item_code if metadata.get("package_child_qr_id") else material_qr,
+        "parent_material_code": metadata.get("package_material_code"),
+        "quality_hold": bool(metadata.get("quality_hold")),
+        "hold_reason": metadata.get("hold_reason"),
+    }
+
+
+def _validate_component_zone(task: PutawayTaskModel, zone: WarehouseZoneModel | None) -> bool:
+    metadata = task.placement_metadata or {}
+    if not metadata.get("package_child_qr_id"):
+        return False
+    if not zone or (zone.status or "ACTIVE").upper() != "ACTIVE":
+        raise HTTPException(422, "Select a rack in an active storage zone.")
+    held = bool(metadata.get("quality_hold"))
+    is_damage_zone = bool(re.search(
+        r"\b(?:damage|damaged|quarantine)\b",
+        f"{zone.zone_name or ''} {zone.zone_code or ''}".replace("_", " "),
+        re.IGNORECASE,
+    ))
+    if held and not is_damage_zone:
+        raise HTTPException(422, "Assign this damaged component to a rack in an active Damage or Quarantine zone.")
+    if not held and is_damage_zone:
+        raise HTTPException(422, "Choose a regular storage zone for this accepted component.")
+    return held
+
+
 def task_response(task: PutawayTaskModel) -> dict:
     placement_metadata = task.placement_metadata or {}
     stored_quantity = placement_metadata.get("putaway_quantity")
@@ -422,11 +481,11 @@ def task_response(task: PutawayTaskModel) -> dict:
         "item_code": task.item_code,
         "material_name": task.material_name,
         "batch_number": task.batch_number,
-        "material_qr": (task.placement_metadata or {}).get("unit_qr") if task.finished_goods_id else None,
+        **_component_task_fields(task, placement_metadata.get("unit_qr") if task.finished_goods_id else None),
         "barcode_value": None,
         "quantity": float(task.quantity),
         "stored_quantity": float(stored_quantity) if stored_quantity is not None else None,
-        "accepted_quantity": float(task.quantity),
+        "accepted_quantity": 0.0 if placement_metadata.get("quality_hold") else float(task.quantity),
         "remaining_quantity": 0.0 if task.status in {"COMPLETED", "PUTAWAY_COMPLETED"} else float(task.quantity),
         "uom": task.uom,
         "warehouse_id": task.warehouse_id,
@@ -699,10 +758,10 @@ async def enrich_putaway_tasks(tasks: list[PutawayTaskModel], session) -> list[d
                 "item_code": t.item_code,
                 "material_name": t.material_name,
                 "batch_number": t.batch_number,
-                "material_qr": mat_qr,
+                **_component_task_fields(t, mat_qr),
                 "barcode_value": hu.barcode_value if hu else None,
                 "quantity": float(t.quantity),
-                "accepted_quantity": float(t.quantity),
+                "accepted_quantity": 0.0 if unit_metadata.get("quality_hold") else float(t.quantity),
                 "remaining_quantity": 0.0 if t.status in {"COMPLETED", "PUTAWAY_COMPLETED"} else max(0.0, float(Decimal(str(t.quantity)) - assignment_totals.get(t.id, Decimal("0")))),
                 "location_assignments": [
                     {
@@ -893,7 +952,7 @@ async def list_putaway_tasks(
             for line in grn.lines:
                 item_code_val = (line.item_code or "").strip().upper()
                 item_key = (grn.id, item_code_val)
-                approved = line.quality_approved_quantity or line.good_quantity or Decimal("0")
+                approved = line.quality_approved_quantity or line.accepted_quantity or line.good_quantity or Decimal("0")
                 # Zero-quantity ASN balance lines remain visible in the GRN
                 # audit, but they were not received and must never enter the
                 # warehouse putaway queue.
@@ -961,7 +1020,8 @@ async def list_putaway_tasks(
         if task.status in {"CANCELLED", "VOID"}:
             continue
         t_item = (task.item_code or "").strip().upper()
-        item_key = (task.grn_id, t_item)
+        parent_code = (task.placement_metadata or {}).get("package_material_code")
+        item_key = (task.grn_id, (parent_code or t_item).strip().upper())
         canonical_grn_number = reconciled_grn_numbers.get(task.grn_id)
         task_grn_number = str(task.grn_number or "").strip().upper()
         # Never render a legacy task beneath a different GRN number than the
@@ -975,10 +1035,10 @@ async def list_putaway_tasks(
         if task.grn_id in reconciled_grn_ids and item_key not in canonical_grn_materials:
             continue
         batch = str(task.batch_number or "").strip().upper()
-        allowed_batches = canonical_batches.get(item_key)
+        allowed_batches = canonical_batches.get(item_key) if not parent_code else None
         if allowed_batches and batch not in allowed_batches:
             continue
-        if not batch and item_key in batch_materials:
+        if not batch and not parent_code and item_key in batch_materials:
             continue
         key = (task.grn_id, t_item, batch)
         if key in seen_keys:
@@ -1361,6 +1421,11 @@ async def assign_storage_location(
         select(PutawayTaskModel).where(PutawayTaskModel.id == task.id).with_for_update()
     )
     task = locked_task or task
+    if task.status in {"CANCELLED", "VOID", "COMPLETED", "PUTAWAY_COMPLETED", "STORED"}:
+        raise HTTPException(409, "This putaway task can no longer be assigned.")
+    is_component = bool((task.placement_metadata or {}).get("package_child_qr_id"))
+    if is_component and not (request.warehouse_ref_id and request.bin_id):
+        raise HTTPException(422, "Select a destination rack for the component.")
     confirmed_total = await uow.session.scalar(
         select(func.coalesce(func.sum(PutawayMovementModel.confirmed_quantity), 0)).where(
             PutawayMovementModel.putaway_task_id == task.id
@@ -1406,6 +1471,12 @@ async def assign_storage_location(
         warehouse = await _resolve_warehouse_entity(uow.session, request.warehouse_ref_id)
         if warehouse is None or (warehouse.status and warehouse.status.upper() != "ACTIVE"):
             raise HTTPException(status_code=422, detail="Selected destination warehouse is inactive or not found")
+        if is_component:
+            receipt_warehouse = await _resolve_warehouse_entity(
+                uow.session, task.destination_warehouse_ref_id or task.warehouse_id,
+            )
+            if receipt_warehouse and warehouse.id != receipt_warehouse.id:
+                raise HTTPException(422, "Select a rack in the component's receiving warehouse.")
 
         zone = None
         if request.zone_id:
@@ -1428,6 +1499,11 @@ async def assign_storage_location(
                 allowed = {v.strip().upper() for v in bin_obj.allowed_material_category.split(",") if v.strip()}
                 if task.material_category.strip().upper() not in allowed:
                     raise HTTPException(status_code=422, detail="Selected location does not permit this material category")
+
+        if is_component:
+            bin_zone = await uow.session.get(WarehouseZoneModel, bin_obj.zone_id) if bin_obj.zone_id else None
+            _validate_component_zone(task, bin_zone)
+            zone = bin_zone
 
         rack_capacity = None
         if bin_obj:
@@ -1661,10 +1737,21 @@ async def complete_putaway(
     if locked_task is None:
         raise HTTPException(status_code=404, detail="Putaway task not found")
     task = locked_task
+    if (task.placement_metadata or {}).get("package_child_qr_id"):
+        await execute_putaway(
+            ExecutePutawayRequest(
+                task_id=str(task.id), grn_qr_code=request.material_scan,
+                bin_qr_code=request.location_scan, quantity=request.quantity,
+                confirmation_id=request.confirmation_id,
+            ),
+            user=user, uow=uow,
+        )
+        return task_response(task)
+    registered = await find_registered_material_qr(uow.session, request.material_scan)
     confirmation_id = (request.confirmation_id or "").strip() or None
     confirmation_hash = _confirmation_digest(
         task.id,
-        request.material_scan,
+        f"PKGQR:{registered.id}" if registered else request.material_scan,
         request.location_scan,
         request.quantity,
     )
@@ -1723,7 +1810,7 @@ async def complete_putaway(
             raise HTTPException(status_code=409, detail="Putaway task must be in progress")
 
     # 1. Validate Material QR
-    raw_scan = request.material_scan.strip()
+    raw_scan = request.material_scan
     scanned_hu = normalize_hu_scan(raw_scan)
     handling_unit = None
     if task.handling_unit_id:
@@ -1758,6 +1845,11 @@ async def complete_putaway(
             pass
 
     qr_matches_task = await _material_qr_matches_task(uow.session, task, raw_scan)
+    if registered or (not task.finished_goods_id and await registered_package_for_code(uow.session, task.item_code)):
+        if not qr_matches_task:
+            raise HTTPException(422, "Scan the registered Parent or Child QR for this package")
+        if request.quantity != 1:
+            raise HTTPException(422, "This putaway task stores one complete physical package")
     if handling_unit is None and not afg_match and not qr_matches_task:
         raise HTTPException(status_code=422, detail="Scanned Material QR does not match the putaway task")
 
@@ -2121,7 +2213,10 @@ async def complete_putaway(
             handling_unit.status = "STORED"
         handling_unit.updated_at = completed_at
 
-    material_scan_record = (request.material_scan.strip() or scanned_hu)[:64]
+    material_scan_record = (
+        registered.payload if registered and len(registered.payload) <= 64
+        else f"PKGQR:{registered.id}" if registered else (request.material_scan.strip() or scanned_hu)[:64]
+    )
     location_scan_record = (target_bin.bin_code or target_zone.zone_code or request.location_scan.strip())[:64]
 
     dest_loc_str = location.location_code if location else (f"{target_zone.zone_code} / {target_bin.bin_code}" if target_zone and target_bin else "STORAGE")
@@ -2132,6 +2227,7 @@ async def complete_putaway(
             confirmation_hash=confirmation_hash if confirmation_id else None,
             putaway_task_id=task.id,
             material_scan=material_scan_record,
+            material_package_qr_id=registered.id if registered else None,
             location_scan=location_scan_record,
             material_code=task.item_code,
             material_name=getattr(task, "material_name", None) or task.item_code,
@@ -2193,9 +2289,65 @@ async def resolve_grn_qr(
     user: CurrentUser = Depends(get_current_user),
     uow: UnitOfWork = Depends(get_uow),
 ):
+    registered = await find_registered_material_qr(uow.session, request.qr_code)
     raw_code = (request.qr_code or "").strip()
     if not raw_code:
         raise HTTPException(status_code=422, detail="GRN Material QR code is required")
+
+    selected_task = await _resolve_task(uow.session, request.task_id) if request.task_id else None
+    if selected_task and (selected_task.placement_metadata or {}).get("package_child_qr_id"):
+        await require_permission("storage:read", "warehouse:read", "putaway:execute")(user)
+        metadata = selected_task.placement_metadata
+        if not registered or str(registered.id) != metadata["package_child_qr_id"]:
+            raise HTTPException(422, "Scan the original Child QR for the selected sub-material.")
+        receipt = await uow.session.get(GrnModel, selected_task.grn_id)
+        if not receipt or receipt.status not in {"COMPLETED", "GRN_POSTED"}:
+            raise HTTPException(409, "The linked GRN must be posted before component putaway.")
+        if selected_task.status in {"CANCELLED", "VOID"}:
+            raise HTTPException(409, "This component putaway task has been cancelled.")
+        warehouse = await _resolve_warehouse_entity(
+            uow.session, selected_task.destination_warehouse_ref_id or selected_task.warehouse_id,
+        )
+        roles = {role.upper() for role in user.roles}
+        if "WAREHOUSE_OPERATOR" in roles and not roles.intersection({"ADMIN", "SUPERUSER", "WAREHOUSE", "WAREHOUSE_MANAGER"}):
+            refs, codes = await get_user_warehouse_context(user, uow)
+            if not warehouse or not (
+                warehouse.id in refs
+                or warehouse.warehouse_code.strip().upper() in {code.strip().upper() for code in codes}
+                or (warehouse.warehouse_operator_id or "").lower() in {
+                    value.lower() for value in (user.username, user.subject) if value
+                }
+            ):
+                raise HTTPException(403, "This component belongs to a different warehouse.")
+        return {
+            "valid": True,
+            "material_code": selected_task.item_code,
+            "material_name": selected_task.material_name,
+            "material_category": selected_task.material_category,
+            "grn_number": receipt.grn_number,
+            "grn_id": str(receipt.id),
+            "batch_lot_number": selected_task.batch_number,
+            "received_quantity": float(registered.quantity),
+            "already_put_away_quantity": float(registered.quantity - selected_task.quantity),
+            "available_quantity": float(selected_task.quantity),
+            "uom": selected_task.uom,
+            "supplier_name": receipt.supplier_name,
+            "warehouse_id": selected_task.warehouse_id,
+            "warehouse_ref_id": str(warehouse.id) if warehouse else None,
+            "warehouse_name": warehouse.warehouse_name if warehouse else None,
+            "current_location": selected_task.source_location,
+            "putaway_task_id": str(selected_task.id),
+            "putaway_status": selected_task.status,
+            "qr_code": registered.payload,
+            "material_package_qr_id": str(registered.id),
+            "package_material_id": metadata["package_material_id"],
+            "quality_hold": bool(metadata.get("quality_hold")),
+            "scanned_child_name": registered.name,
+        }
+
+    if registered:
+        await require_permission("storage:read", "warehouse:read", "putaway:execute")(user)
+        raw_code = registered.master_code
 
     # Assembly finished goods are produced internally and therefore do not
     # have a supplier GRN. Resolve their Assembly QR directly to the FG
@@ -2323,7 +2475,7 @@ async def resolve_grn_qr(
             "qr_code": raw_code,
         }
 
-    item_code: str | None = None
+    item_code: str | None = registered.master_code if registered else None
     grn_number: str | None = None
     batch_number: str | None = request.batch_number.strip() if request.batch_number else None
     hu_number: str | None = None
@@ -2468,6 +2620,17 @@ async def resolve_grn_qr(
 
     # Step 6: Match PutawayTaskModel
     task_obj: PutawayTaskModel | None = None
+    if registered:
+        task_obj = await _resolve_task(uow.session, request.task_id)
+        if task_obj is None:
+            raise HTTPException(422, "Select the putaway task before scanning its Material Master QR")
+        if task_obj.finished_goods_id or task_obj.item_code.strip().upper() != registered.master_code.strip().upper():
+            raise HTTPException(422, "The Material Master QR does not match the selected putaway task")
+        grn_number = task_obj.grn_number
+        if not grn_number and task_obj.grn_id:
+            task_grn = await uow.session.get(GrnModel, task_obj.grn_id)
+            grn_number = task_grn.grn_number if task_grn else None
+        batch_number = batch_number or task_obj.batch_number
     if not item_code:
         res_pt = await uow.session.execute(
             select(PutawayTaskModel).where(
@@ -2488,6 +2651,9 @@ async def resolve_grn_qr(
             status_code=404,
             detail=f"QR Code '{raw_code}' could not be resolved to any GRN material. Please ensure you are scanning a valid GRN material QR.",
         )
+
+    if not registered and await registered_package_for_code(uow.session, item_code):
+        raise HTTPException(422, "Scan the registered Parent or Child QR for this package")
 
     # Resolve GRN & Line
     grn_line: GrnLineModel | None = None
@@ -2548,7 +2714,7 @@ async def resolve_grn_qr(
     # batch-specific label or provide the batch number explicitly.
     if grn_line and not batch_number:
         batch_rows = (await uow.session.execute(
-            select(GrnBatchModel).where(GrnBatchModel.grn_line_id == grn_line.id)
+            select(GrnBatchModel).where(GrnBatchModel.grn_line_id == grn_line.id, GrnBatchModel.superseded.is_(False))
         )).scalars().all()
         if len(batch_rows) > 1:
             raise HTTPException(status_code=422, detail="This material QR is shared across multiple batches; scan a batch label or enter the batch number")
@@ -2582,15 +2748,34 @@ async def resolve_grn_qr(
         )
     task_query = task_query.order_by(PutawayTaskModel.created_at.desc())
     batch_task = (await uow.session.execute(task_query)).scalars().first()
-    if batch_task is not None:
+    if batch_task is not None and task_obj is None:
         task_obj = batch_task
+    if registered:
+        linked_package_id = grn_line.material_package_id if grn_line else None
+        if linked_package_id is None and grn and grn.asn_id and grn_line:
+            linked_package_id = await uow.session.scalar(select(AsnLineModel.material_id).where(
+                AsnLineModel.asn_id == grn.asn_id,
+                func.upper(func.trim(AsnLineModel.item_code)) == grn_line.item_code.strip().upper(),
+                AsnLineModel.material_id.is_not(None),
+            ).limit(1))
+        if not grn_line or linked_package_id != registered.material_id or task_obj is None:
+            raise HTTPException(409, "The package QR has no matching putaway task")
+        if task_obj.status in {"PUTAWAY_COMPLETED", "COMPLETED", "STORED"}:
+            raise HTTPException(409, "This package has already been put away")
+        if not {"ADMIN", "SUPERUSER"}.intersection(user.roles):
+            scope, _ = await get_user_warehouse_context(user, uow)
+            warehouse = await _resolve_warehouse_entity(
+                uow.session, task_obj.destination_warehouse_ref_id or task_obj.warehouse_id,
+            )
+            if scope and (warehouse is None or warehouse.id not in scope):
+                raise HTTPException(403, "This package belongs to another warehouse")
 
     # Normal GRN putaway tasks are batch-specific. A material-level QR such
     # as QR-MAT-MAT-LSE-022 is not sufficient because another lot of the same
     # material could otherwise be stored against this task.
     required_batch = str(task_obj.batch_number or "").strip() if task_obj else ""
     resolved_batch = str(batch_number or "").strip()
-    if required_batch and (
+    if not registered and required_batch and (
         raw_code.upper().startswith("QR-MAT-")
         or resolved_batch.upper() != required_batch.upper()
     ):
@@ -2742,7 +2927,9 @@ async def resolve_grn_qr(
         "putaway_task_id": str(task_obj.id) if task_obj else None,
         "putaway_status": task_obj.status if task_obj else ("COMPLETED" if available_qty == 0 else ("IN_PROGRESS" if already_put_away > 0 else "READY_FOR_PUTAWAY")),
         "handling_unit_id": str(hu_obj.id) if hu_obj else None,
-        "qr_code": raw_code,
+        "qr_code": registered.payload if registered else raw_code,
+        "material_package_qr_id": str(registered.id) if registered else None,
+        "scanned_child_name": registered.name if registered else None,
     }
 
 
@@ -2927,9 +3114,10 @@ async def execute_putaway(
         raise HTTPException(status_code=422, detail="Putaway quantity must be greater than zero")
 
     confirmation_id = (request.confirmation_id or "").strip() or None
+    registered_scan = await find_registered_material_qr(uow.session, request.grn_qr_code)
     confirmation_hash = _confirmation_digest(
         request.task_id,
-        request.grn_qr_code,
+        f"PKGQR:{registered_scan.id}" if registered_scan else request.grn_qr_code,
         request.bin_qr_code,
         request.quantity,
     )
@@ -2954,11 +3142,15 @@ async def execute_putaway(
 
     # Step 1: Resolve GRN QR strictly on backend
     grn_info = await resolve_grn_qr(
-        ResolveGrnQrRequest(qr_code=request.grn_qr_code, batch_number=request.batch_number),
+        ResolveGrnQrRequest(qr_code=request.grn_qr_code, batch_number=request.batch_number, task_id=str(request.task_id) if request.task_id else None),
         user=user,
         uow=uow,
     )
     item_code = grn_info["material_code"]
+    registered_qr_id = _parse_uuid(grn_info.get("material_package_qr_id"))
+    package_material_id = _parse_uuid(grn_info.get("package_material_id"))
+    if registered_qr_id and not package_material_id and request.quantity != 1:
+        raise HTTPException(422, "This putaway task stores one complete physical package")
     grn_number = grn_info["grn_number"]
     grn_id = uuid.UUID(grn_info["grn_id"]) if grn_info.get("grn_id") else None
     available_qty = Decimal(str(grn_info["available_quantity"]))
@@ -3003,6 +3195,8 @@ async def execute_putaway(
             raise HTTPException(status_code=404, detail="Putaway task was not found")
         qr_task_id = _parse_uuid(grn_info.get("putaway_task_id"))
         if qr_task_id and task.id != qr_task_id:
+            if registered_qr_id:
+                raise HTTPException(422, "The package QR does not belong to the selected task")
             exact_task = await uow.session.get(PutawayTaskModel, qr_task_id)
             if exact_task is not None:
                 task = exact_task
@@ -3084,6 +3278,8 @@ async def execute_putaway(
 
     expected_bin_id = task.destination_bin_id
     expected_bin_code = (task.destination_bin_code or task.destination_bin or "").upper()
+    if package_material_id and not expected_bin_id:
+        raise HTTPException(409, "Assign a destination rack before confirming component putaway.")
     if (expected_bin_id and target_bin.id != expected_bin_id) or (expected_bin_code and target_bin.bin_code.upper() != expected_bin_code):
         expected = task.destination_bin_code or task.destination_bin or str(expected_bin_id)
         raise HTTPException(
@@ -3096,7 +3292,9 @@ async def execute_putaway(
             detail=f"Putaway quantity ({request.quantity}) exceeds remaining task quantity ({task.quantity} {task.uom}).",
         )
 
-    await validate_grn_putaway_quantity(uow.session, grn_id, item_code, request.quantity)
+    quality_hold = _validate_component_zone(task, target_zone)
+    if not package_material_id:
+        await validate_grn_putaway_quantity(uow.session, grn_id, item_code, request.quantity)
 
     allowed_category = (getattr(target_bin, "allowed_material_category", None) or "").strip()
     material_category = (grn_info.get("material_category") or "").strip()
@@ -3200,7 +3398,7 @@ async def execute_putaway(
         await uow.session.flush()
 
     # Step 4: Update MaterialStockModel
-    stock, material = await _lock_warehouse_stock(uow.session, item_code, warehouse_id)
+    stock, material = await _lock_warehouse_stock(uow.session, item_code, warehouse_id, package_material_id)
     if stock is None:
         stock = MaterialStockModel(
             id=uuid.uuid4(),
@@ -3218,9 +3416,10 @@ async def execute_putaway(
         await uow.session.flush()
 
     completed_at = datetime.datetime.now(datetime.timezone.utc)
+    available_increment = Decimal("0") if quality_hold else request.quantity
     available_before = stock.available_quantity or Decimal("0")
     stock.on_hand_quantity = (stock.on_hand_quantity or Decimal("0")) + request.quantity
-    stock.available_quantity = (stock.available_quantity or Decimal("0")) + request.quantity
+    stock.available_quantity = available_before + available_increment
     stock.location_id = location.id
     stock.updated_at = completed_at.replace(tzinfo=None)
 
@@ -3255,7 +3454,7 @@ async def execute_putaway(
         uow.session.add(balance)
 
     balance.quantity = (balance.quantity or Decimal("0")) + request.quantity
-    balance.available_quantity = (balance.available_quantity or Decimal("0")) + request.quantity
+    balance.available_quantity = (balance.available_quantity or Decimal("0")) + available_increment
     balance.last_putaway_task_id = task.id
     balance.last_grn_number = grn_number or (task.grn_number if task else "N/A")
     balance.updated_at = completed_at
@@ -3325,7 +3524,10 @@ async def execute_putaway(
             logger.warning("Failed to update HandlingUnitModel during putaway: %s", exc)
 
     # Step 8: Log PutawayMovementModel & InventoryMovementHistoryModel
-    material_scan_record = request.grn_qr_code[:64]
+    material_scan_record = (
+        f"PKGQR:{registered_qr_id}" if registered_qr_id and len(request.grn_qr_code) > 64
+        else request.grn_qr_code[:64]
+    )
     location_scan_record = target_bin.bin_code[:64]
     dest_loc_str = location.location_code
     src_loc_str = (grn_info.get("current_location") or "RECEIVING_DOCK")[:128]
@@ -3337,6 +3539,7 @@ async def execute_putaway(
             confirmation_hash=confirmation_hash if confirmation_id else None,
             putaway_task_id=task.id,
             material_scan=material_scan_record,
+            material_package_qr_id=registered_qr_id,
             location_scan=location_scan_record,
             material_code=item_code[:64],
             material_name=(mat_name or item_code)[:256],
@@ -3355,7 +3558,7 @@ async def execute_putaway(
     uow.session.add(
         InventoryMovementHistoryModel(
             id=uuid.uuid4(),
-            movement_type="PUTAWAY",
+            movement_type="QUARANTINE" if quality_hold else "PUTAWAY",
             material_code=item_code[:64],
             material_name=(mat_name or item_code)[:256],
             material_qr=material_scan_record[:128],

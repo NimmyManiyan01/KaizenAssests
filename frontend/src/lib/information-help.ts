@@ -74,11 +74,9 @@ export const pageHelp: Record<string, HelpId> = {
   "/notifications": "notifications",
   "/admin": "warehouse",
   "/admin/users": "warehouse",
-  "/admin/suppliers": "supplier",
   "/admin/audit": "qc",
   "/admin_/audit": "qc",
   "/admin_/users": "warehouse",
-  "/admin_/suppliers": "supplier",
   "/admin_/operations": "warehouse",
 };
 export const inventoryHelp: Record<string, HelpId> = {

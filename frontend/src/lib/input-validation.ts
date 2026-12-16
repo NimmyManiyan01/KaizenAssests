@@ -1,3 +1,4 @@
+import { istDateKey } from "@/lib/ist-date-time";
 export function parseNonNegativeNumber(value: unknown): number | null {
   if (typeof value === "string" && value.trim() === "") return null;
   const parsed = typeof value === "number" ? value : Number(value);
@@ -17,7 +18,7 @@ export function isValidDateInput(value: string): boolean {
 }
 
 export function localDateInput(date = new Date()): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  return istDateKey(date);
 }
 
 export function completionDateError(value: string, today = localDateInput()): string | null {

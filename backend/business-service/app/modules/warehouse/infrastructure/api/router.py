@@ -89,7 +89,7 @@ class CreateBinRequest(BaseModel):
     position: str | None = Field(default=None, max_length=64)
     qr_identifier: str | None = Field(default=None, max_length=128)
     storage_type: str = "GENERAL"
-    capacity: Decimal = Field(default=Decimal("1000"), gt=0)
+    capacity: Decimal = Field(default=Decimal("1"), gt=0)
     maximum_weight: Decimal | None = Field(default=None, ge=0)
     maximum_volume: Decimal | None = Field(default=None, ge=0)
     allowed_material_category: str | None = None

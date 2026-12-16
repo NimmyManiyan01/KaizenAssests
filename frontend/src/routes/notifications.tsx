@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstDate, formatIstDateTime } from "@/lib/ist-date-time";
 import { acknowledgeVisibleNotifications, uniqueNotifications } from "@/lib/notification-state";
 import { createFileRoute } from "@tanstack/react-router";
 import { useState, useEffect, useRef } from "react";
@@ -506,7 +508,7 @@ function Notifications() {
     ["Driver contact", asnDispatch[5]],
     ["Expected arrival", !asnDispatch[6] || Number.isNaN(new Date(asnDispatch[6]).getTime())
       ? asnDispatch[6]
-      : new Date(asnDispatch[6] || "").toLocaleDateString([], { day: "2-digit", month: "short", year: "numeric" })],
+      : formatIstDate(asnDispatch[6] || "", { day: "2-digit", month: "short", year: "numeric" })],
     ["Materials", asnDispatch[7]],
   ] : [];
 
@@ -843,7 +845,7 @@ function Notifications() {
                       </div>
                       <span className="notification-centre-date text-[10px] text-muted-foreground font-medium">
                         {notificationDate && !Number.isNaN(new Date(notificationDate).getTime())
-                          ? new Date(notificationDate).toLocaleString()
+                          ? formatIstDateTime(notificationDate)
                           : "Date unavailable"}
                       </span>
                     </div>
@@ -948,8 +950,8 @@ function Notifications() {
                 Reported Date & Time:{" "}
                 <b className="text-foreground">
                   {selectedDamageNotif?.created_at
-                    ? new Date(selectedDamageNotif.created_at).toLocaleString()
-                    : new Date().toLocaleString()}
+                    ? formatIstDateTime(selectedDamageNotif.created_at)
+                    : formatIstDateTime(new Date())}
                 </b>
               </p>
             </div>
@@ -1225,8 +1227,8 @@ function Notifications() {
                 Date & Time:{" "}
                 <b className="text-foreground">
                   {selectedGrnNotif?.created_at
-                    ? new Date(selectedGrnNotif.created_at).toLocaleString()
-                    : new Date().toLocaleString()}
+                    ? formatIstDateTime(selectedGrnNotif.created_at)
+                    : formatIstDateTime(new Date())}
                 </b>
               </p>
             </div>
@@ -1346,10 +1348,10 @@ function Notifications() {
                       <tr key={iIdx} className="hover:bg-muted/10">
                         <td className="p-2.5">
                           <span className="font-bold text-foreground block">
-                            {it.material_name || it.item_code}
+                            {displayMaterialCode(it.material_name || it.item_code)}
                           </span>
                           <span className="font-mono text-[10px] text-muted-foreground">
-                            {it.item_code}
+                            {displayMaterialCode(it.item_code)}
                           </span>
                         </td>
                         <td className="p-2.5 text-right font-bold">

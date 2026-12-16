@@ -1,3 +1,4 @@
+import { formatIstDateTime } from "@/lib/ist-date-time";
 import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
 import { AppShell } from "@/components/wms/app-shell";
@@ -92,7 +93,7 @@ function PickupExitPage() {
             <p><span className="text-muted-foreground">Status:</span> {details.status}</p>
             <p><span className="text-muted-foreground">Finished goods:</span> {details.product_name} · {details.quantity} {details.uom}</p>
             <p><span className="text-muted-foreground">Expected pickup:</span> {details.expected_pickup_date || "—"}</p>
-            <p><span className="text-muted-foreground">Gate entry:</span> {details.entered_at ? new Date(details.entered_at).toLocaleString() : "—"}</p>
+            <p><span className="text-muted-foreground">Gate entry:</span> {details.entered_at ? formatIstDateTime(details.entered_at) : "—"}</p>
             <p><span className="text-muted-foreground">Officer:</span> {details.security_officer || "—"}</p>
           </div>
         )}

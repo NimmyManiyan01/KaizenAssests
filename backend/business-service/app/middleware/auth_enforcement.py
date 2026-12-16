@@ -11,11 +11,19 @@ from typing import Set, Tuple
 
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
+from starlette.requests import Request
+from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config.settings import get_settings
 from app.logging.logger import get_logger
-from app.security.dependencies import is_test_bypass_enabled
+from app.security.dependencies import get_current_user, is_test_bypass_enabled
+from app.security.supplier_scope import MANAGED_SUPPLIER_TOKEN_PREFIX
+from app.security.system_admin_scope import (
+    HEAD_ADMIN_TOKEN_PREFIX, SYSTEM_ADMIN_TOKEN_PREFIX, permits_head_admin_request, permits_system_admin_request,
+    SAFETY_ENGINEER_TOKEN_PREFIX, permits_safety_engineer_request,
+)
 
 logger = get_logger(__name__)
 
@@ -104,11 +112,51 @@ class AuthenticationEnforcementMiddleware:
             return
 
         path = scope.get("path", "")
+        headers = Headers(scope=scope)
+        auth_hdr = headers.get("authorization", "").strip()
+        if (auth_hdr.lower().startswith("bearer ")
+                and auth_hdr[7:].strip().startswith(SAFETY_ENGINEER_TOKEN_PREFIX)
+                and not permits_safety_engineer_request(path, method)):
+            await JSONResponse(
+                {"detail": "Safety Engineer access is restricted to HSE"}, status_code=403,
+                headers=_cors_headers(headers),
+            )(scope, receive, send)
+            return
+        if auth_hdr.lower().startswith("bearer ") and auth_hdr[7:].strip().startswith(MANAGED_SUPPLIER_TOKEN_PREFIX):
+            try:
+                await get_current_user(Request(scope, receive), HTTPAuthorizationCredentials(
+                    scheme="Bearer", credentials=auth_hdr[7:].strip(),
+                ))
+            except HTTPException as exc:
+                await JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=_cors_headers(headers))(
+                    scope, receive, send,
+                )
+                return
+        if (
+            auth_hdr.lower().startswith("bearer ")
+            and auth_hdr[7:].strip().startswith(HEAD_ADMIN_TOKEN_PREFIX)
+            and not permits_head_admin_request(path, method)
+        ):
+            await JSONResponse(
+                {"detail": "Business administration access is restricted"}, status_code=403,
+                headers=_cors_headers(headers),
+            )(scope, receive, send)
+            return
+        if (
+            auth_hdr.lower().startswith("bearer ")
+            and SYSTEM_ADMIN_TOKEN_PREFIX in auth_hdr[7:].strip()
+            and not permits_system_admin_request(path, method)
+        ):
+            await JSONResponse(
+                {"detail": "System administration access is restricted"},
+                status_code=403,
+                headers=_cors_headers(headers),
+            )(scope, receive, send)
+            return
         if is_public_route(path):
             await self.app(scope, receive, send)
             return
 
-        headers = Headers(scope=scope)
         settings = get_settings()
 
         # 1. Check for standard Authorization: Bearer <token>

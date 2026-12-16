@@ -16,17 +16,19 @@ export function StatCard({
   compact = false,
   sparkline,
   infoTooltip,
+  layout = "stacked",
 }: {
   label: string;
   value: string;
   delta?: string;
   icon: LucideIcon;
-  tone?: "primary" | "teal" | "success" | "warning" | "danger";
+  tone?: "primary" | "teal" | "success" | "warning" | "danger" | "violet";
   to?: string;
   showArrow?: boolean;
   compact?: boolean;
   sparkline?: { label: string; value: number }[];
   infoTooltip?: string;
+  layout?: "stacked" | "horizontal";
 }) {
   const tones: Record<string, string> = {
     primary: "bg-primary-soft text-primary",
@@ -34,18 +36,30 @@ export function StatCard({
     success: "bg-success-soft text-success",
     warning: "bg-warning-soft text-warning-foreground",
     danger: "bg-danger-soft text-destructive",
+    violet: "bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300",
   };
+  const bottomAccent = {
+    primary: "after:bg-primary",
+    teal: "after:bg-teal",
+    success: "after:bg-success",
+    warning: "after:bg-warning-foreground",
+    danger: "after:bg-destructive",
+    violet: "after:bg-violet-500",
+  };
+  const horizontal = layout === "horizontal";
   const cardContent = (
     <Card
       className={cn(
         "relative flex h-full flex-col gap-0 rounded-2xl border-border/70 shadow-soft transition-all duration-300 group-hover:-translate-y-0.5 group-hover:shadow-lift",
         sparkline && "pr-24",
         compact ? "min-h-24 justify-center p-4" : "min-h-36 p-4",
+        horizontal && "grid min-h-36 grid-cols-[auto_minmax(0,1fr)] content-center items-center gap-x-3 overflow-hidden after:absolute after:bottom-0 after:left-0 after:h-1 after:w-[32%] after:content-[''] sm:gap-x-4",
+        horizontal && bottomAccent[tone],
       )}
     >
-      <div className="flex items-center justify-between">
-        <span className={cn("grid size-9 place-items-center rounded-xl", tones[tone])}>
-          <Icon className="size-4" />
+      <div className={cn("flex items-center justify-between", horizontal && "col-start-1 row-span-3 row-start-1")}>
+        <span className={cn("grid size-9 place-items-center rounded-xl", tones[tone], horizontal && "size-12 rounded-2xl border border-current/20 sm:size-14")}>
+          <Icon aria-hidden="true" className={horizontal ? "size-6 sm:size-7" : "size-4"} />
         </span>
         {to && showArrow && (
           <ArrowRight className="size-3 -translate-x-1 text-muted-foreground opacity-0 transition-all group-hover:translate-x-0 group-hover:opacity-100" />
@@ -54,13 +68,13 @@ export function StatCard({
       <p
         className={cn(
           "font-bold tracking-tight tabular-nums",
-          compact ? "mt-2 text-xl" : "mt-3 text-2xl",
+          horizontal ? "col-start-2 row-start-2 mt-1 text-3xl leading-tight text-foreground" : compact ? "mt-2 text-xl" : "mt-3 text-2xl",
         )}
       >
         {value}
       </p>
-      <div className="mt-0.5 flex items-center gap-1.5 min-w-0">
-        <p className="text-xs font-medium text-muted-foreground truncate">{label}</p>
+      <div className={cn("mt-0.5 flex min-w-0 items-center gap-1.5", horizontal && "col-start-2 row-start-1 mt-0")}>
+        <p className={horizontal ? "text-sm font-semibold leading-snug text-foreground" : "truncate text-xs font-medium text-muted-foreground"}>{label}</p>
         {infoTooltip && (
           <TooltipProvider>
             <Tooltip delayDuration={200}>
@@ -89,6 +103,8 @@ export function StatCard({
           className={cn(
             "mt-1.5 min-h-4 text-[10px] font-semibold text-muted-foreground/80",
             !delta && "invisible",
+            horizontal && "col-start-2 row-start-3 min-h-0 text-xs",
+            horizontal && !delta && "hidden",
           )}
           aria-hidden={!delta}
         >
@@ -102,6 +118,7 @@ export function StatCard({
             "text-success": tone === "success",
             "text-warning-foreground": tone === "warning",
             "text-destructive": tone === "danger",
+            "text-violet-700 dark:text-violet-300": tone === "violet",
           })}>
           {sparkline.map((bar, index) => <span key={bar.label} title={`${bar.label}: ${bar.value}`}
             className="block flex-1 rounded-t bg-current"

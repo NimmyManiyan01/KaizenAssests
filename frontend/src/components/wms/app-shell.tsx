@@ -1,7 +1,9 @@
+import { formatIstDateTime, parseWareHubDate } from "@/lib/ist-date-time";
 import { useNotificationAlerts } from "@/hooks/use-notification-alerts";
 import { Link, useRouterState, useNavigate } from "@tanstack/react-router";
 import {
   LayoutDashboard,
+  ArrowLeft,
   Truck,
   ListOrdered,
   Warehouse,
@@ -47,8 +49,9 @@ import { isDashboardSearchVisible } from "@/lib/dashboard-search";
 import { searchModule } from "@/lib/module-search";
 import logoUrl from "@/assets/Logo.png";
 import { toast } from "sonner";
-import { getUserInfo, type UserInfo } from "@/lib/auth-utils";
-import { getPageAccess } from "@/lib/page-permissions";
+import { getStaffPageAccess, getUserInfo, isHeadAdmin, isManagedSupplier, isSafetyEngineer, isSiteMonitoringPage, isSystemAdmin, managedSupplierPageAccess, type UserInfo } from "@/lib/auth-utils";
+import { headAdminPages } from "@/lib/head-admin-navigation";
+import { hseModules } from "@/lib/hse";
 import { SecureAssistant } from "@/components/wms/secure-assistant";
 
 function getUserDisplayName(user: UserInfo | null): string {
@@ -75,6 +78,13 @@ function getUserInitials(user: UserInfo | null): string {
 function getUserRoleLabel(user: UserInfo | null): string {
   if (!user?.roles || user.roles.length === 0) return "User";
   const roles = user.roles;
+  if (roles.includes("SYSTEM_ADMIN")) return "System Admin";
+  if (roles.includes("HEAD_ADMIN")) return "Head Admin";
+  if (roles.includes("SAFETY_ENGINEER")) return "Safety Engineer";
+  if (user.accountRole === "SITE_MANAGER") return "Site Manager";
+  if (user.accountRole === "SITE_ENGINEER") return "Site Engineer";
+  if (user.supplierRole === "SUPPLIER_ADMIN") return "Supplier Admin";
+  if (user.supplierRole === "SUPPLIER_USER") return "Supplier User";
   if (roles.includes("ADMIN") || roles.includes("SUPERUSER") || roles.includes("SUPER_ADMIN")) {
     return "Administrator";
   }
@@ -134,7 +144,7 @@ function getSearchPlaceholder(path: string, searchStr: string): string {
     return "Search material, SKU, batch, or location...";
   }
   if (route.startsWith("/assembly/material-requests") || route.startsWith("/warehouse/assembly-requisitions")) return "Search request, production order, or material...";
-  if (route.startsWith("/assembly/production") || route.startsWith("/assembly/orders") || route.startsWith("/assembly-dashboard")) return "Search production order, product, or work order...";
+  if (["/site-manager", "/site-engineer"].includes(route) || route.startsWith("/assembly/production") || route.startsWith("/assembly/orders") || route.startsWith("/assembly-dashboard")) return "Search production order, product, or work order...";
   if (route.startsWith("/assembly/quality")) return "Search inspection, product, or serial number...";
   if (route.startsWith("/assembly/finished-goods")) return "Search product, order, or serial number...";
   if (route.startsWith("/dispatch")) return "Search dispatch order, customer, or vehicle...";
@@ -147,8 +157,24 @@ type NavItem = {
   to: string;
   icon: any;
   count?: number;
-  section?: "Administration" | "Operational Monitoring";
+  deferred?: boolean;
+  section?: "Administration" | "Management" | "Operational Monitoring";
 };
+
+const hseNav: NavItem[] = [
+  { label: "Dashboard", to: "/hse", icon: LayoutDashboard },
+  { label: "Work Permits", to: "/hse?tab=permits", icon: ClipboardList },
+  { label: hseModules.observations, to: "/hse?tab=observations", icon: ShieldAlert },
+  { label: hseModules.equipment, to: "/hse?tab=equipment", icon: Factory },
+  { label: hseModules.inspections, to: "/hse?tab=inspections", icon: FileCheck2 },
+  { label: hseModules.incidents, to: "/hse?tab=incidents", icon: AlertTriangle },
+  { label: hseModules["near-misses"], to: "/hse?tab=near-misses", icon: ShieldCheck },
+  { label: hseModules.training, to: "/hse?tab=training", icon: Users },
+  { label: hseModules.toolbox, to: "/hse?tab=toolbox", icon: ClipboardList },
+  { label: hseModules.hours, to: "/hse?tab=hours", icon: ListOrdered },
+  { label: hseModules.sops, to: "/hse?tab=sops", icon: FileBadge },
+  { label: "Reports & Analytics", to: "/hse?tab=reports", icon: BarChart3 },
+];
 
 const grnNav: NavItem[] = [
   { label: "Dashboard", to: "/grn?tab=dashboard", icon: LayoutDashboard },
@@ -177,6 +203,29 @@ const assemblyNav = [
   { label: "Production", to: "/assembly/production", icon: Factory },
   { label: "Quality Check", to: "/assembly/quality", icon: ShieldCheck },
   { label: "Finished Goods Records", to: "/assembly/finished-goods", icon: PackageCheck },
+  { label: "FG Dispatch", to: "/assembly/dispatch", icon: Truck },
+];
+
+const siteManagerNav: NavItem[] = [
+  { label: "Dashboard", to: "/site-manager", icon: LayoutDashboard, section: "Management" },
+  { label: "Projects", to: "/site-manager/projects", icon: Factory, section: "Management" },
+  { label: "Assembly Units", to: "/site-manager/units", icon: Boxes, section: "Management" },
+  { label: "Site Engineers", to: "/site-manager/engineers", icon: Users, section: "Management" },
+  { label: "Assignments", to: "/site-manager/assignments", icon: GitFork, section: "Management" },
+  { label: "Material Requests", to: "/assembly/material-requests", icon: Boxes, section: "Operational Monitoring" },
+  { label: "Production", to: "/assembly/production", icon: Factory, section: "Operational Monitoring" },
+  { label: "Quality Check", to: "/assembly/quality", icon: ShieldCheck, section: "Operational Monitoring" },
+  { label: "Finished Goods Records", to: "/assembly/finished-goods", icon: PackageCheck, section: "Operational Monitoring" },
+  { label: "FG Dispatch", to: "/assembly/dispatch", icon: Truck, section: "Operational Monitoring" },
+  { label: "Reports & Analytics", to: "/reports", icon: BarChart3, section: "Operational Monitoring" },
+];
+
+const siteEngineerNav = [
+  { label: "My Projects & Units", to: "/site-engineer", icon: LayoutDashboard },
+  { label: "Requisitions", to: "/assembly/material-requests", icon: Boxes },
+  { label: "Assembly", to: "/assembly/production", icon: Factory },
+  { label: "Quality", to: "/assembly/quality", icon: ShieldCheck },
+  { label: "Finished Goods", to: "/assembly/finished-goods", icon: PackageCheck },
   { label: "FG Dispatch", to: "/assembly/dispatch", icon: Truck },
 ];
 
@@ -216,9 +265,28 @@ const adminNav: NavItem[] = [
   { label: "Dashboard", to: "/admin", icon: LayoutDashboard, section: "Administration" },
   { label: "User Management", to: "/admin/users", icon: Users, section: "Administration" },
   { label: "Audit Log", to: "/admin/audit", icon: ClipboardList, section: "Administration" },
-  { label: "Suppliers", to: "/admin/suppliers", icon: Truck, section: "Administration" },
   { label: "Operational Monitoring", to: "/admin/operations", icon: BarChart3, section: "Operational Monitoring" },
 ];
+
+export const systemAdminPages = [
+  { key: "dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { key: "directory", label: "User Directory", icon: Users },
+  { key: "head-admins", label: "Head Admin Management", icon: ShieldCheck },
+  { key: "audit", label: "Security Audit Logs", icon: FileBadge },
+  { key: "sessions", label: "Session Management", icon: ShieldAlert },
+  { key: "health", label: "System Health", icon: Database },
+] as const;
+
+const systemAdminNav: NavItem[] = systemAdminPages.map(({ key, label, icon }) => ({
+  label, icon, to: key === "dashboard" ? "/admin" : `/admin?tab=${key}`, section: "Administration",
+}));
+
+const headAdminNav: NavItem[] = headAdminPages.map(({ tab, label, icon }) => ({
+  label,
+  icon,
+  to: tab === "dashboard" ? "/head-admin" : `/head-admin?tab=${tab}`,
+  section: tab === "dashboard" || tab === "users" ? "Administration" : "Operational Monitoring",
+}));
 
 const gateSecurityNav = [
   { label: "Dashboard", to: "/gate-dashboard", icon: LayoutDashboard },
@@ -295,8 +363,10 @@ function getNotificationRole(user: { username?: string; roles?: string[] } | nul
   return "WAREHOUSE";
 }
 
-function getStrictRoleNav(user: { username?: string; roles?: string[] } | null): NavItem[] {
+function getStrictRoleNav(user: { username?: string; roles?: string[]; accountRole?: string } | null): NavItem[] {
   if (!user) return [];
+  if (user.accountRole === "SITE_MANAGER") return siteManagerNav;
+  if (user.accountRole === "SITE_ENGINEER") return siteEngineerNav;
   if (
     hasUserRole(user, "ADMIN") ||
     hasUserRole(user, "SUPERUSER") ||
@@ -318,6 +388,7 @@ function getStrictRoleNav(user: { username?: string; roles?: string[] } | null):
 }
 
 function getRoleLabel(user: { username?: string; roles?: string[] } | null): string {
+  if (hasUserRole(user, "SYSTEM_ADMIN")) return "System Admin";
   if (hasUserRole(user, "ADMIN") || hasUserRole(user, "SUPERUSER")) return "Administrator";
   if (hasUserRole(user, "GATE_SECURITY")) return "Security Officer";
   if (hasUserRole(user, "QUALITY") || hasUserRole(user, "QC")) return "Quality Inspector";
@@ -356,14 +427,19 @@ export function AppShell({
   const location = useRouterState({ select: (s) => s.location });
   const path = location.pathname;
   const searchStr = location.searchStr || "";
-  const showHeaderSearch = isDashboardSearchVisible(path, searchStr);
+  const systemAdmin = mounted && isSystemAdmin();
+  const headAdmin = mounted && isHeadAdmin();
+  const safetyEngineer = mounted && isSafetyEngineer();
+  const hseWorkspace = path === "/hse";
+  const managedSupplier = mounted && isManagedSupplier();
+  const showHeaderSearch = !systemAdmin && !headAdmin && !managedSupplier && !hseWorkspace && isDashboardSearchVisible(path, searchStr);
   const fullHref = path + searchStr;
   const navigate = useNavigate();
   const [user, setUser] = useState<UserInfo | null>(null);
   const isAdmin = Boolean(user?.roles?.some((role) =>
     ["ADMIN", "SUPERUSER", "SUPER_ADMIN"].includes(role.toUpperCase()),
   ));
-  const { unreadCount: unreadNotifications, alert: notificationAlert, dismissAlert } = useNotificationAlerts(user ? getNotificationRole(user) : null, user?.username);
+  const { unreadCount: unreadNotifications, alert: notificationAlert, dismissAlert } = useNotificationAlerts(user && !systemAdmin && !headAdmin && !managedSupplier && !safetyEngineer && !hseWorkspace ? getNotificationRole(user) : null, user?.username);
   const [searchTerm, setSearchTerm] = useState("");
   const [searchResults, setSearchResults] = useState<any[]>([]);
   const [isSearching, setIsSearching] = useState(false);
@@ -454,6 +530,8 @@ export function AppShell({
     (user?.roles?.includes("ASSEMBLY") ||
       user?.roles?.includes("ASSEMBLY_MANAGER") ||
       user?.roles?.includes("ASSEMBLY_OPERATOR"));
+  const isSiteDashboard = path === "/site-manager" || path === "/site-engineer";
+  const hasAssemblyHero = path === "/assembly-dashboard" || isSiteDashboard;
   const isAssemblyRoute =
     path === "/assembly-dashboard" ||
     path === "/dispatch-picking-packing" ||
@@ -512,6 +590,10 @@ export function AppShell({
       ? supplierNav
       : path.startsWith("/admin")
         ? adminNav
+        : user?.accountRole === "SITE_MANAGER"
+          ? siteManagerNav
+          : user?.accountRole === "SITE_ENGINEER"
+            ? siteEngineerNav
         : isAssemblyUser || isAssemblyRoute
           ? assemblyNav
           : isWarehouseUser
@@ -534,25 +616,39 @@ export function AppShell({
                             ? gateSecurityNav
                             : warehouseNav;
   const navigationPending = !mounted && isSharedOperationsRoute;
-  const nav = navigationPending
+  const nav: NavItem[] = hseWorkspace
+    ? headAdmin ? [...hseNav, { label: "Head Admin", to: "/head-admin", icon: ArrowLeft }] : hseNav
+    : systemAdmin ? systemAdminNav : headAdmin
+      ? [...headAdminNav, { label: "HSE Monitoring", to: "/hse", icon: ShieldCheck }]
+      : managedSupplier
+    ? [...supplierNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 },
+        { label: "Team Management", to: "/supplier/team", icon: Users }]
+      .filter((item) => managedSupplierPageAccess(user, item.to))
+    : navigationPending
     ? []
-    : [...resolvedNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 } as NavItem].filter((item) => {
-      const [itemPath, itemSearch = ""] = item.to.split("?");
+    : [...resolvedNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 } as NavItem]
+      .filter((item, index, items) => items.findIndex((candidate) => candidate.to === item.to) === index)
+      .filter((item) => {
+      const [itemPath = "", itemSearch = ""] = item.to.split("?");
       if (hasUserRole(user, "SUPPLIER") && itemPath === "/damage-claims") return true;
-      return getPageAccess(user?.page_permissions, itemPath, itemSearch) !== null;
+      return getStaffPageAccess(user, itemPath, itemSearch) !== null;
     });
   const headingNavItem =
     nav.find((item) => item.to === fullHref) ||
     nav.find((item) => item.to.split("?")[0] === path) ||
     [...nav]
-      .sort((a, b) => b.to.split("?")[0].length - a.to.split("?")[0].length)
+      .sort((a, b) => (b.to.split("?")[0]?.length ?? 0) - (a.to.split("?")[0]?.length ?? 0))
       .find((item) => {
         const itemPath = item.to.split("?")[0];
         return itemPath !== "/" && path.startsWith(`${itemPath}/`);
       });
   const HeadingIcon = headingNavItem?.icon || LayoutDashboard;
-  const currentPageAccess = getPageAccess(user?.page_permissions, path, searchStr);
-  const isReadOnlyPage = path !== "/reports" && currentPageAccess === "READ";
+  const currentPageAccess = managedSupplier ? managedSupplierPageAccess(user, path) : getStaffPageAccess(user, path, searchStr);
+  // These pages gate their own mutations so read-only users can still use filters and lookup.
+  // Assembly monitoring screens hide mutation controls themselves so filters,
+  // pagination and detail dialogs remain interactive.
+  const isReadOnlyPage = path !== "/reports" && path !== "/supplier-materials" &&
+    !isSiteDashboard && !isSiteMonitoringPage(user, path) && currentPageAccess === "READ";
   useEffect(() => {
     setMobileSidebarOpen(false);
   }, [fullHref]);
@@ -563,6 +659,7 @@ export function AppShell({
     navigate({ to: "/login" });
   };
   const isActiveNavItem = (to: string) => {
+    if (systemAdmin || headAdmin || hseWorkspace) return to === fullHref;
     if (to.includes("?")) {
       const [targetPath, targetQuery] = to.split("?");
       const targetParams = new URLSearchParams(targetQuery);
@@ -621,7 +718,7 @@ export function AppShell({
   const desktopSidebarCollapsed = !sidebarHovered;
 
   return (
-    <div className={cn("flex min-h-screen w-full bg-background", isWarehouseWorkspace && "warehouse-visual-workspace", (isAssemblyRoute || path.startsWith("/assembly/")) && "assembly-visual-workspace", (isGateSecurityRoute || path.startsWith("/gate/")) && "gate-visual-workspace", isGrnRoute && "grn-visual-workspace")}>
+    <div className={cn("flex min-h-screen w-full bg-background", isWarehouseWorkspace && "warehouse-visual-workspace", (isAssemblyRoute || isSiteDashboard || path.startsWith("/assembly/")) && "assembly-visual-workspace", (isGateSecurityRoute || path.startsWith("/gate/")) && "gate-visual-workspace", isGrnRoute && "grn-visual-workspace")}>
       {mobileSidebarOpen && (
         <div className="fixed inset-0 z-50 md:hidden">
           <button
@@ -661,7 +758,7 @@ export function AppShell({
                   <div key={index} className="h-10 animate-pulse rounded-xl bg-sidebar-accent/60" />
                 ))}
               {nav.map((item, index) => {
-                const active = isActiveNavItem(item.to);
+                const active = !item.deferred && isActiveNavItem(item.to);
                 const [itemPath, itemQuery = ""] = item.to.split("?", 2);
                 const itemSearch = itemQuery
                   ? Object.fromEntries(new URLSearchParams(itemQuery).entries())
@@ -676,6 +773,9 @@ export function AppShell({
                     <Link
                       to={itemPath as any}
                       search={itemSearch as any}
+                      disabled={item.deferred}
+                      aria-label={item.deferred ? `${item.label} (Phase 2)` : item.label}
+                      title={item.deferred ? `${item.label} (Phase 2)` : item.label}
                       onClick={() => {
                         setMobileSidebarOpen(false);
                       }}
@@ -684,6 +784,7 @@ export function AppShell({
                         "group flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-medium text-sidebar-foreground transition-all",
                         "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
                         active && "bg-sidebar-primary text-sidebar-primary-foreground",
+                        item.deferred && "cursor-default opacity-50",
                       )}
                     >
                       <item.icon className={cn("size-[18px] shrink-0 transition-colors", active ? "text-white" : "text-sidebar-foreground/80 group-hover:text-sidebar-foreground")} />
@@ -755,7 +856,7 @@ export function AppShell({
               <div key={index} className="h-10 animate-pulse rounded-xl bg-sidebar-accent/60" />
             ))}
           {nav.map((item, index) => {
-            const active = isActiveNavItem(item.to);
+            const active = !item.deferred && isActiveNavItem(item.to);
             const [itemPath, itemQuery = ""] = item.to.split("?", 2);
             const itemSearch = itemQuery
               ? Object.fromEntries(new URLSearchParams(itemQuery).entries())
@@ -770,11 +871,15 @@ export function AppShell({
                 <Link
                   to={itemPath as any}
                   search={itemSearch as any}
+                  disabled={item.deferred}
+                  aria-label={item.deferred ? `${item.label} (Phase 2)` : item.label}
+                  title={item.deferred ? `${item.label} (Phase 2)` : item.label}
 
                   className={cn(
                     "group flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-sidebar-foreground transition-all",
                     "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
                     active && "bg-sidebar-primary text-sidebar-primary-foreground",
+                    item.deferred && "cursor-default opacity-50",
                   )}
                 >
                   <item.icon className={cn("size-[18px] shrink-0 transition-colors", active ? "text-white" : "text-sidebar-foreground/80 group-hover:text-sidebar-foreground")} />
@@ -930,7 +1035,7 @@ export function AppShell({
             </form>}
 
             <div className="ml-auto flex items-center gap-1.5">
-              <a
+              {!systemAdmin && !headAdmin && !managedSupplier && !safetyEngineer && !hseWorkspace && <a
                 href="/notifications"
                 aria-label="Notifications"
 
@@ -942,7 +1047,7 @@ export function AppShell({
                     {unreadNotifications}
                   </span>
                 )}
-              </a>
+              </a>}
               <div className="group relative ml-1 flex items-center gap-2.5 rounded-xl border border-border bg-card py-1.5 pl-1.5 pr-3 transition-colors hover:bg-accent/50">
                 <span
                   suppressHydrationWarning
@@ -961,6 +1066,8 @@ export function AppShell({
                 <button
                   suppressHydrationWarning
                   onClick={handleLogout}
+                  aria-label="Sign out"
+                  title="Sign out"
                   className="ml-2 rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
 
                 >
@@ -1005,10 +1112,10 @@ export function AppShell({
         <main className={cn("page-enter flex-1 px-4 py-6 lg:px-7", isWarehouseWorkspace && "px-5 py-5 lg:px-8 lg:py-6")}>
           <div className={cn("mx-auto w-full max-w-[1360px]", isWarehouseWorkspace && "max-w-[1680px]")}>
             {(title || subtitle || actions) && (
-              <div className={cn("mb-6 flex flex-wrap items-end justify-between gap-4", !["/supplier-dashboard", "/warehouse-dashboard", "/gate-dashboard", "/assembly-dashboard", "/admin"].includes(path) && !(path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") === "dashboard") && "app-page-heading", ["/assembly/material-requests", "/assembly/production", "/assembly/quality", "/assembly/finished-goods", "/assembly/dispatch"].includes(path) && "material-requests-header", path === "/supplier-dashboard" && "supplier-heading-image", path === "/supplier-materials" && "material-master-header", ["/supplier/asns/new", "/supplier/dispatch", "/damage-claims", "/supplier-materials"].includes(path) && "supplier-module-header", ["/vehicle-queue", "/gate/finished-goods-pickup", "/gate/finished-goods-pickup-exit"].includes(path) && "gate-entry-header", path === "/notifications" && "notifications-header", path.startsWith("/admin") && "px-0 py-1", path === "/assembly-dashboard" && "assembly-dashboard-hero", path === "/gate-dashboard" && "gate-dashboard-hero", path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") === "dashboard" && "grn-dashboard-hero", path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") !== "dashboard" && "grn-form-header")}>
+              <div className={cn("mb-6 flex flex-wrap items-end justify-between gap-4", !hasAssemblyHero && !["/supplier-dashboard", "/warehouse-dashboard", "/gate-dashboard", "/admin"].includes(path) && !(path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") === "dashboard") && "app-page-heading", ["/assembly/material-requests", "/assembly/production", "/assembly/quality", "/assembly/finished-goods", "/assembly/dispatch"].includes(path) && "material-requests-header", path === "/supplier-dashboard" && "supplier-heading-image", path === "/supplier-materials" && "material-master-header", ["/supplier/asns/new", "/supplier/dispatch", "/damage-claims", "/supplier-materials"].includes(path) && "supplier-module-header", ["/vehicle-queue", "/gate/finished-goods-pickup", "/gate/finished-goods-pickup-exit"].includes(path) && "gate-entry-header", path === "/notifications" && "notifications-header", path.startsWith("/admin") && "px-0 py-1", hasAssemblyHero && "assembly-dashboard-hero", path === "/gate-dashboard" && "gate-dashboard-hero", path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") === "dashboard" && "grn-dashboard-hero", path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") !== "dashboard" && "grn-form-header")}>
                 <div>
                   {title && <h1 className="text-2xl font-semibold tracking-tight lg:text-[28px]">
-                    {typeof title === "string" && !title.toLowerCase().includes("dashboard") ? (
+                    {typeof title === "string" && !hasAssemblyHero && !title.toLowerCase().includes("dashboard") ? (
                       <span className="inline-flex items-center gap-3">
                         <span className="app-heading-title-icon inline-flex size-11 shrink-0 items-center justify-center rounded-xl">
                           <HeadingIcon className="size-5" aria-hidden="true" />
@@ -1030,18 +1137,13 @@ export function AppShell({
                 )}
               </div>
             )}
-            {isReadOnlyPage && (
-              <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900">
-                Read-only access: you can view this page but cannot perform actions.
-              </div>
-            )}
             <fieldset disabled={isReadOnlyPage} className="min-w-0 border-0 p-0">
               {children}
             </fieldset>
           </div>
         </main>
       </div>
-      <SecureAssistant />
+      {!systemAdmin && !headAdmin && !managedSupplier && !safetyEngineer && !hseWorkspace && <SecureAssistant />}
     </div>
   );
 }
@@ -1253,14 +1355,9 @@ function parseDockAllocationDetails(n: any) {
     n?.createdAt;
   let allocatedAt = "N/A";
   if (rawTime) {
-    const d = new Date(rawTime);
-    if (!isNaN(d.getTime())) {
-      // Keep SSR and browser output identical; locale/time-zone formatting
-      // otherwise causes hydration mismatches (for example AM vs U).
-      allocatedAt = d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
-    } else {
-      allocatedAt = String(rawTime);
-    }
+    const date = parseWareHubDate(rawTime);
+    allocatedAt = Number.isNaN(date.getTime()) ? String(rawTime)
+      : formatIstDateTime(date, { dateStyle: "medium", timeStyle: "short" }) + " IST";
   }
 
   return {

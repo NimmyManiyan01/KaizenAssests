@@ -22,7 +22,7 @@ from decimal import Decimal
 from typing import Optional
 import uuid
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, bindparam, func, insert, or_, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,7 +30,11 @@ from sqlalchemy.orm import selectinload
 
 from app.events.outbox_repository import to_outbox_row
 
+from app.common.persistence.material_packages import packages, identities
+from app.common.material_identity import registered_package_for_code
+from app.modules.receiving.application.component_putaway import sync_component_putaways
 from app.common.persistence.models import (
+    AsnLineModel,
     AsnModel,
     MaterialModel,
     MaterialStockModel,
@@ -74,10 +78,8 @@ from app.modules.receiving.domain.value_objects import (
 
 from app.modules.receiving.infrastructure.persistence.models import (
     GrnBatchModel,
-    GrnBatchQrModel,
     GrnDamageEvidenceModel,
     GrnDamageLotModel,
-    GrnDamageQrModel,
     GrnDocumentModel,
     GrnLineModel,
     GrnModel,
@@ -958,7 +960,7 @@ class SqlAlchemyGrnRepository(GrnRepository):
             # Partial receipts are still active work: QC, batch capture, and
             # remaining quantities must be resumable for this same vehicle.
             # Only fully closed receipts should be redirected to history.
-            if not grn_id and str(existing.status).upper().replace(" ", "_") in {"COMPLETED", "POSTED", "RECEIVING_COMPLETE"}:
+            if not grn_id and str(existing.status).upper().replace(" ", "_") in {"COMPLETED", "POSTED", "GRN_POSTED", "RECEIVING_COMPLETE"}:
                 raise ValueError(f"ASN already received under {existing.grn_number}. Open GRN History to view it.")
             existing.dock_number = dock_number
             existing.receipt_type = receipt_type
@@ -1587,8 +1589,7 @@ class SqlAlchemyGrnRepository(GrnRepository):
                     entries = {(entry["package_number"], entry["code"]) for entry in checklist}
                     evidence_ids = {uuid.UUID(entry["evidence_id"]) for entry in checklist}
                     if (
-                        len(packages) != damaged_qty
-                        or any(number > received_qty for number in packages)
+                        any(number < 1 or number > received_qty for number in packages)
                         or len(entries) != len(checklist)
                         or len(evidence_ids) != len(checklist)
                         or any(not entry["remark"].strip() for entry in checklist)
@@ -1603,13 +1604,50 @@ class SqlAlchemyGrnRepository(GrnRepository):
                         )
                         if set(linked) != evidence_ids:
                             raise ValueError(f"Each rejected sub-material needs its own photo for {line.item_code}")
+                    if checklist:
+                        package_id = line.material_package_id
+                        if package_id is None and grn.asn_id:
+                            package_id = await self._session.scalar(select(AsnLineModel.material_id).where(
+                                AsnLineModel.asn_id == grn.asn_id,
+                                func.upper(func.trim(AsnLineModel.item_code)) == line.item_code.strip().upper(),
+                                AsnLineModel.material_id.is_not(None),
+                            ))
+                        if package_id is None:
+                            package_id = await self._session.scalar(select(packages.c.material_id).join(
+                                MaterialModel, MaterialModel.id == packages.c.material_id,
+                            ).where(func.upper(MaterialModel.material_code) == line.item_code.strip().upper()))
+                        if package_id is None:
+                            raise ValueError(f"Damaged component QR is not linked to a Material Master package for {line.item_code}")
+                        qr_payloads = {entry.get("qr_payload") for entry in checklist}
+                        if None in qr_payloads or len(qr_payloads) != len(checklist):
+                            raise ValueError(f"Each damaged component must identify its Material Master Child QR for {line.item_code}")
+                        registered = await self._session.execute(select(
+                            identities.c.payload, identities.c.name,
+                        ).where(
+                            identities.c.material_id == package_id,
+                            identities.c.kind == "CHILD",
+                            identities.c.payload.in_(qr_payloads),
+                        ))
+                        registered_names = {row.payload: row.name for row in registered}
+                        if set(registered_names) != qr_payloads or any(
+                            registered_names.get(entry["qr_payload"]) != entry["name"] for entry in checklist
+                        ):
+                            raise ValueError(f"A damaged component QR does not belong to Material Master package {line.item_code}")
                     line.rejected_sub_materials = checklist
                 line.quality_result = item.get("quality_result", "ACCEPTED")
                 line.accepted_quantity = accepted_qty
                 line.rejected_quantity = rejected_qty
                 line.held_quantity = held_qty
                 line.rejected_reason = item.get("rejected_reason")
-                line.damage_reason = item.get("damage_reason")
+                # Component QR damage is persisted in rejected_sub_materials;
+                # line-level damaged_quantity describes whole received units.
+                # Do not turn a damaged child into a damaged parent package.
+                line.damage_reason = item.get("damage_reason") or (
+                    "; ".join(
+                        f"Package {entry['package_number']}, {entry['name']} ({entry['code']}): {entry['remark'].strip()}"
+                        for entry in (checklist or [])
+                    ) or None
+                )
                 line.held_reason = item.get("held_reason")
                 line.quality_approved_quantity = line.accepted_quantity
                 line.good_quantity = line.accepted_quantity
@@ -1625,145 +1663,52 @@ class SqlAlchemyGrnRepository(GrnRepository):
         batch_quantities: list[Decimal],
         created_by: str,
     ) -> list[GrnBatchModel]:
-        res = await self._session.execute(
-            select(GrnLineModel).where(GrnLineModel.id == grn_line_id)
-        )
-        line = res.scalar_one_or_none()
-        if not line:
+        row = (await self._session.execute(
+            select(GrnLineModel, GrnModel.status)
+            .join(GrnModel, GrnModel.id == GrnLineModel.grn_id)
+            .where(GrnLineModel.id == grn_line_id)
+            .with_for_update(of=GrnModel)
+        )).one_or_none()
+        if row is None:
             raise ValueError(f"GRN Line not found: {grn_line_id}")
-
-        now = datetime.now(timezone.utc)
-        clean_item_code = (line.item_code or "").strip()
-
-        approved_qty = line.quality_approved_quantity if (line.quality_approved_quantity is not None and line.quality_approved_quantity > Decimal("0")) else line.good_quantity
-        if approved_qty <= Decimal("0"):
+        line, status = row
+        approved_qty = line.quality_approved_quantity or line.accepted_quantity or line.good_quantity
+        if not approved_qty or approved_qty <= 0:
             return []
-
-        if not batch_quantities or any(q <= Decimal("0") for q in batch_quantities):
+        if not batch_quantities or any(q <= 0 for q in batch_quantities):
             raise ValueError("Batch quantities must be greater than zero")
-
-        existing_batches = await self._session.execute(
-            select(GrnBatchModel)
-            .where(GrnBatchModel.grn_line_id == grn_line_id)
-            .where(GrnBatchModel.superseded.is_(False))
-            .order_by(GrnBatchModel.created_at.asc())
-        )
-        persisted_batches = list(existing_batches.scalars().all())
-        if persisted_batches:
-            if [b.batch_quantity for b in persisted_batches] == batch_quantities:
-                # Batch creation is idempotent. A retry returns the original
-                # records instead of generating another set of LOT identifiers.
-                return persisted_batches
-            # User adjusted batch allocations: supersede previous batches so new ones take effect
-            for b in persisted_batches:
-                b.superseded = True
-            await self._session.flush()
-
         if sum(batch_quantities, Decimal("0")) != approved_qty:
             raise ValueError("Total batch quantity must equal the QC-accepted quantity")
+        if await registered_package_for_code(self._session, line.item_code) and batch_quantities != [Decimal("1")]:
+            raise ValueError("Use one batch for the complete registered package")
 
-        # Fetch warehouse name for QR payload
-        wh_res = await self._session.execute(
-            select(GrnModel.warehouse_name).where(GrnModel.id == line.grn_id)
-        )
-        wh_name = wh_res.scalar_one_or_none() or "Main Warehouse"
+        persisted_batches = list(await self._session.scalars(
+            select(GrnBatchModel)
+            .where(GrnBatchModel.grn_line_id == grn_line_id, GrnBatchModel.superseded.is_(False))
+            .order_by(GrnBatchModel.created_at.asc(), GrnBatchModel.id)
+        ))
+        if [b.batch_quantity for b in persisted_batches] == batch_quantities:
+            return persisted_batches
+        if (status or "").upper() in {"COMPLETED", "POSTED", "GRN_POSTED", "RECEIVING_COMPLETE"}:
+            raise ValueError("Batches for a posted GRN cannot be changed")
+        for batch in persisted_batches:
+            batch.superseded = True
 
-        # 1. Create primary batch records
-        created_batches: list[GrnBatchModel] = []
-        for idx, qty in enumerate(batch_quantities, 1):
-            batch_num = f"LOT-{clean_item_code}-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-            batch = GrnBatchModel(
+        now = datetime.now(timezone.utc)
+        clean_item_code = line.item_code.strip()
+        created_batches = [
+            GrnBatchModel(
                 id=uuid.uuid4(),
                 grn_line_id=grn_line_id,
-                batch_number=batch_num,
-                batch_quantity=qty,
+                batch_number=f"LOT-{clean_item_code}-{now:%Y%m%d}-{uuid.uuid4().hex[:6].upper()}",
+                batch_quantity=quantity,
                 created_by=created_by,
-                created_at=now,
+                created_at=now + timedelta(microseconds=index),
             )
-            self._session.add(batch)
-            created_batches.append(batch)
-
+            for index, quantity in enumerate(batch_quantities)
+        ]
+        self._session.add_all(created_batches)
         await self._session.flush()
-
-        # 2. Create batch-level QRs (one per batch)
-        for batch in created_batches:
-            self._session.add(GrnBatchQrModel(
-                id=uuid.uuid4(),
-                batch_id=batch.id,
-                item_code=clean_item_code,
-                qr_code=f"QR-BATCH-{batch.batch_number}",
-                qr_payload=(
-                    f"Material Code: {clean_item_code}\n"
-                    f"Material Name: {line.material_name or clean_item_code}\n"
-                    f"GRN ID: {line.grn_id}\n"
-                    f"Batch: {batch.batch_number}\n"
-                    f"Batch Quantity: {batch.batch_quantity} {line.uom or 'PCS'}\n"
-                    "Status: QC_ACCEPTED"
-                ),
-                generated_at=now,
-            ))
-        await self._session.flush()
-
-        # 3. Create or reuse material-level QR safely without blocking batch completion
-        mat_qr_code = f"QR-MAT-{clean_item_code}"
-        qr_res = await self._session.execute(
-            select(GrnBatchQrModel)
-            .where(
-                or_(
-                    and_(
-                        func.upper(func.trim(GrnBatchQrModel.item_code)) == clean_item_code.upper(),
-                        GrnBatchQrModel.batch_id.is_(None),
-                    ),
-                    GrnBatchQrModel.qr_code == mat_qr_code,
-                )
-            )
-            .order_by(GrnBatchQrModel.generated_at.asc())
-        )
-        qr = qr_res.scalars().first()
-        if not qr:
-            qr_payload = "\n".join([
-                f"Material Code: {clean_item_code}",
-                f"Material Name: {line.material_name or clean_item_code}",
-                f"Material Category: {line.material_category or 'Raw Materials'}",
-                f"Material Variant Code: {line.variant_code or f'{clean_item_code}-V001'}",
-                f"Batch: BATCH-{clean_item_code}-001",
-                "Size: 25 mm × 3 m",
-                "Color: White",
-                f"Warehouse: {wh_name}",
-                "Grade: ISI",
-                f"UOM: {line.uom or 'PCS'}",
-                "Inspection Status: COMPLETED",
-                f"Batch Quantity: {approved_qty} {line.uom or 'PCS'}",
-            ])
-            try:
-                savepoint = await self._session.begin_nested()
-                qr = GrnBatchQrModel(
-                    id=uuid.uuid4(),
-                    batch_id=None,
-                    item_code=clean_item_code,
-                    qr_code=mat_qr_code,
-                    qr_payload=qr_payload,
-                    generated_at=now,
-                )
-                self._session.add(qr)
-                await self._session.flush()
-            except (IntegrityError, DBAPIError):
-                await savepoint.rollback()
-                try:
-                    savepoint2 = await self._session.begin_nested()
-                    qr = GrnBatchQrModel(
-                        id=uuid.uuid4(),
-                        batch_id=created_batches[0].id if created_batches else None,
-                        item_code=clean_item_code,
-                        qr_code=f"{mat_qr_code}-{uuid.uuid4().hex[:4].upper()}",
-                        qr_payload=qr_payload,
-                        generated_at=now,
-                    )
-                    self._session.add(qr)
-                    await self._session.flush()
-                except Exception:
-                    await savepoint2.rollback()
-
         return created_batches
 
     async def create_or_get_damage_lots_for_grn(
@@ -1771,166 +1716,106 @@ class SqlAlchemyGrnRepository(GrnRepository):
         grn_id: uuid.UUID,
         created_by: str = "System User",
     ) -> list[GrnDamageLotModel]:
-        """
-        Creates or retrieves Damage Lots and Damage QRs for all GRN lines where
-        damaged_quantity > 0 or rejected_quantity > 0.
-        One Damage Lot = One Damage QR.
-        Chain: GRN -> GRN Line -> Damage Evidence -> Damage Lot -> Damage QR -> Quarantine Area
-        """
-        res = await self._session.execute(
-            select(GrnModel)
+        """Record actual damaged stock without issuing a replacement label."""
+        grn = await self._session.scalar(
+            select(GrnModel).where(GrnModel.id == grn_id).with_for_update()
             .options(
                 selectinload(GrnModel.lines).selectinload(GrnLineModel.damage_evidence),
-                selectinload(GrnModel.lines).selectinload(GrnLineModel.batches),
                 selectinload(GrnModel.lines).selectinload(GrnLineModel.damage_lots).selectinload(GrnDamageLotModel.qr_code),
             )
-            # The same GRN may already be present in this UoW's identity map
-            # from the preceding save/post operation.  Refresh the existing
-            # instances so the selectinload options are applied; otherwise a
-            # relationship access below can fall back to async lazy loading,
-            # which raises MissingGreenlet in this request handler.
-            .execution_options(populate_existing=True)
-            .where(GrnModel.id == grn_id)
         )
-        grn = res.scalar_one_or_none()
-        if not grn:
-            raise ValueError(f"GRN not found: {grn_id}")
-
-        if (grn.status or "").upper() in {"COMPLETED", "POSTED", "APPROVED", "ACCEPTED", "RECEIVING_COMPLETE", "GRN_POSTED"}:
-            # Opening saved labels is read-only for a finalized receipt.
-            # Never regenerate lots or change quantities after completion.
+        if grn is None:
+            return []
+        if (grn.status or "").upper() in {"COMPLETED", "POSTED", "GRN_POSTED", "RECEIVING_COMPLETE"}:
             return [lot for line in grn.lines for lot in line.damage_lots]
-        if not grn.lines:
-            raise ValueError("GRN cannot be completed without material lines")
+
+        damage_lots = []
         for line in grn.lines:
-            accepted_qty = line.quality_approved_quantity or line.good_quantity or Decimal("0")
-            if accepted_qty < Decimal("0"):
-                raise ValueError(f"Accepted quantity is invalid for {line.item_code}")
-            active_batches = [b for b in line.batches if not b.superseded]
-            if active_batches and sum((b.batch_quantity or Decimal("0")) for b in active_batches) != accepted_qty:
-                raise ValueError(f"Batch quantities do not match accepted quantity for {line.item_code}")
-
-        now = datetime.now(timezone.utc)
-        damage_lots: list[GrnDamageLotModel] = []
-
-        for line in grn.lines:
-            ev_qty = Decimal("0")
-            if line.damage_evidence:
-                ev_qty = max((e.damaged_quantity for e in line.damage_evidence if e.damaged_quantity), default=Decimal("0"))
-
-            # Rejected and held quantities are separate QC outcomes. Never
-            # substitute them for the actual damaged quantity.
-            damaged_qty = line.damaged_quantity if line.damaged_quantity > Decimal("0") else ev_qty
-            if damaged_qty <= Decimal("0"):
+            if line.damaged_quantity <= 0:
                 continue
-
-            if line.damaged_quantity != damaged_qty:
-                line.damaged_quantity = damaged_qty
-
-            # 1. Reuse existing Damage Lot for line if present AND update quantity if changed
-            if line.damage_lots:
-                lot = line.damage_lots[0]
-                if lot.damaged_quantity != damaged_qty:
-                    lot.damaged_quantity = damaged_qty
-                    self._session.add(lot)
-
-                reasons = [e.reason for e in line.damage_evidence if e.reason]
-                reason_text = line.damage_evidence[0].reason if line.damage_evidence and line.damage_evidence[0].reason else (reasons[0] if reasons else "Damaged/Rejected during receiving inspection")
-                wh_name = grn.warehouse_name if grn and grn.warehouse_name else "Main Warehouse"
-                qr_code_str = f"DMG-{grn.grn_number}-{line.item_code}-01"
-                qr_payload = "\n".join([
-                    f"Material Code: {line.item_code}",
-                    f"Material Name: {line.material_name or line.item_code}",
-                    f"Material Category: {line.material_category or 'Raw Materials'}",
-                    f"Material Variant Code: {line.item_code}-V001",
-                    f"Batch: {lot.damage_lot_number}",
-                    "Size: 25 mm × 3 m",
-                    "Color: White",
-                    f"Warehouse: {wh_name}",
-                    "Grade: ISI",
-                    f"UOM: {line.uom or 'BUNDLE'}",
-                    "Inspection Status: PARTIAL",
-                    f"Batch Quantity: {lot.damaged_quantity} {line.uom or 'BUNDLE'}",
-                ])
-
-                if not lot.qr_code:
-                    qr = GrnDamageQrModel(
-                        id=uuid.uuid4(),
-                        damage_lot_id=lot.id,
-                        grn_line_id=line.id,
-                        grn_number=grn.grn_number or "",
-                        item_code=line.item_code,
-                        qr_code=qr_code_str,
-                        qr_payload=qr_payload,
-                        generated_by=created_by,
-                        generated_at=now,
-                    )
-                    self._session.add(qr)
-                    lot.qr_code = qr
-                else:
-                    lot.qr_code.qr_payload = qr_payload
-                    lot.qr_code.item_code = line.item_code
-
-                await self._session.flush()
-                damage_lots.append(lot)
-                continue
-
-            # 2. Create new Damage Lot
-            lot_num = f"DMG-LOT-{grn.grn_number}-{line.item_code}"
-            reasons = [e.reason for e in line.damage_evidence if e.reason]
-            reason_text = line.damage_evidence[0].reason if line.damage_evidence and line.damage_evidence[0].reason else (reasons[0] if reasons else "Damaged/Rejected during receiving inspection")
-
-            lot = GrnDamageLotModel(
-                id=uuid.uuid4(),
-                grn_line_id=line.id,
-                damage_lot_number=lot_num,
-                damaged_quantity=damaged_qty,
-                uom=line.uom or "BUNDLE",
-                reason=reason_text,
-                qa_status=line.quality_result or "REJECTED",
-                quarantine_location="QUARANTINE-ZONE-A",
-                status="DAMAGED",
-                created_by=created_by,
-                created_at=now,
-            )
-            self._session.add(lot)
-            await self._session.flush()
-
-            # 3. Create unique Damage QR
-            wh_name = grn.warehouse_name if grn and grn.warehouse_name else "Main Warehouse"
-            qr_code_str = f"DMG-{grn.grn_number}-{line.item_code}-01"
-            qr_payload = "\n".join([
-                f"Material Code: {line.item_code}",
-                f"Material Name: {line.material_name or line.item_code}",
-                f"Material Category: {line.material_category or 'Raw Materials'}",
-                f"Material Variant Code: {line.item_code}-V001",
-                f"Batch: {lot.damage_lot_number}",
-                "Size: 25 mm × 3 m",
-                "Color: White",
-                f"Warehouse: {wh_name}",
-                "Grade: ISI",
-                f"UOM: {line.uom or 'BUNDLE'}",
-                "Inspection Status: PARTIAL",
-                f"Batch Quantity: {damaged_qty} {line.uom or 'BUNDLE'}",
-            ])
-            qr = GrnDamageQrModel(
-                id=uuid.uuid4(),
-                damage_lot_id=lot.id,
-                grn_line_id=line.id,
-                grn_number=grn.grn_number or "",
-                item_code=line.item_code,
-                qr_code=qr_code_str,
-                qr_payload=qr_payload,
-                generated_by=created_by,
-                generated_at=now,
-            )
-            self._session.add(qr)
-            lot.qr_code = qr
-            await self._session.flush()
-
+            reason = line.damage_reason or next((entry.reason for entry in line.damage_evidence if entry.reason), None)
+            lot = next(iter(line.damage_lots), None)
+            if lot is None:
+                lot_number = f"DMG-LOT-{grn.grn_number}-{line.item_code}"
+                lot = GrnDamageLotModel(
+                    id=uuid.uuid4(),
+                    grn_id=grn.id,
+                    grn_line_id=line.id,
+                    damage_lot_number=lot_number if len(lot_number) <= 64 else f"DMG-LOT-{line.id.hex}",
+                    uom=line.uom or "PCS",
+                    quarantine_location="QUARANTINE-ZONE-A",
+                    status="DAMAGED",
+                    created_by=created_by,
+                    created_at=datetime.now(timezone.utc),
+                    qr_code=None,
+                )
+                self._session.add(lot)
+            lot.damaged_quantity = line.damaged_quantity
+            lot.reason = reason or "Damaged during receiving inspection"
+            lot.qa_status = line.quality_result or "REJECTED"
             damage_lots.append(lot)
-
+        await self._session.flush()
         return damage_lots
+
+    async def bind_registered_packages(self, grn: GrnModel) -> dict[uuid.UUID, uuid.UUID]:
+        codes = {line.item_code.strip().upper() for line in grn.lines if line.received_quantity > 0}
+        if not codes:
+            return {}
+        rows = (await self._session.execute(
+            select(packages.c.material_id, packages.c.supplier_id, MaterialModel.material_code)
+            .join(MaterialModel, MaterialModel.id == packages.c.material_id)
+            .where(func.upper(MaterialModel.material_code).in_(codes))
+            .order_by(packages.c.material_id).with_for_update(of=packages)
+        )).all()
+        if not rows:
+            return {}
+        registered = {row.material_code.upper(): row for row in rows}
+        asn = await self._session.get(AsnModel, grn.asn_id) if grn.asn_id else None
+        if asn is None:
+            raise ValueError("Registered packages must be received against their supplier ASN")
+        seen = set()
+        bound_packages = {}
+        for line in grn.lines:
+            package = registered.get(line.item_code.strip().upper())
+            if package is None or line.received_quantity <= 0:
+                continue
+            asn_line = await self._session.scalar(select(AsnLineModel.id).where(
+                AsnLineModel.asn_id == asn.id,
+                func.upper(func.trim(AsnLineModel.item_code)) == package.material_code.upper(),
+                or_(AsnLineModel.material_id == package.material_id, AsnLineModel.material_id.is_(None)),
+                AsnLineModel.shipped_quantity == 1,
+            ).limit(1))
+            if asn.supplier_id != package.supplier_id or not asn_line:
+                raise ValueError(f"Package {package.material_code} does not match the supplier ASN")
+            if line.received_quantity != 1 or package.material_id in seen:
+                raise ValueError(f"Package {package.material_code} represents exactly one physical unit")
+            accepted = line.quality_approved_quantity or line.accepted_quantity or line.good_quantity or 0
+            if accepted not in (0, 1):
+                raise ValueError(f"Package {package.material_code} must be accepted or held as a complete unit")
+            previous_receipt = await self._session.scalar(
+                select(GrnModel.grn_number)
+                .join(GrnLineModel, GrnLineModel.grn_id == GrnModel.id)
+                .outerjoin(AsnModel, AsnModel.id == GrnModel.asn_id)
+                .where(
+                    GrnModel.id != grn.id,
+                    or_(
+                        GrnLineModel.material_package_id == package.material_id,
+                        and_(
+                            GrnModel.posted_at.is_not(None),
+                            AsnModel.supplier_id == package.supplier_id,
+                            func.upper(func.trim(GrnLineModel.item_code)) == package.material_code.upper(),
+                            GrnLineModel.received_quantity > 0,
+                        ),
+                    ),
+                )
+                .limit(1)
+            )
+            if previous_receipt:
+                raise ValueError(f"Package {package.material_code} already has a posted receipt ({previous_receipt})")
+            seen.add(package.material_id)
+            bound_packages[line.id] = package.material_id
+            line.material_package_id = package.material_id
+        return bound_packages
 
     async def add_document(
         self,
@@ -1997,7 +1882,7 @@ class SqlAlchemyGrnRepository(GrnRepository):
 
         # A completed GRN is immutable from the warehouse posting perspective.
         # Return it on retries rather than posting stock/tasks a second time.
-        if (grn.status or "").upper() in {"COMPLETED", "POSTED", "RECEIVING_COMPLETE"}:
+        if (grn.status or "").upper() in {"COMPLETED", "POSTED", "GRN_POSTED", "RECEIVING_COMPLETE"}:
             return grn
 
         # ASN is the authoritative inbound document for this project.  A GRN
@@ -2009,6 +1894,9 @@ class SqlAlchemyGrnRepository(GrnRepository):
         )
         if not has_asn_document:
             raise ValueError("ASN document must be uploaded and saved before completing the GRN")
+
+        bound_packages = await self.bind_registered_packages(grn)
+        await self.create_or_get_damage_lots_for_grn(grn.id, posted_by)
 
         now = datetime.now(timezone.utc)
         now_naive = now.replace(tzinfo=None)
@@ -2152,7 +2040,12 @@ class SqlAlchemyGrnRepository(GrnRepository):
 
             # Only QC-accepted material may create a putaway task. Received
             # but rejected, damaged, or held quantities remain unavailable.
-            post_qty = line.quality_approved_quantity or line.good_quantity or Decimal("0")
+            post_qty = line.quality_approved_quantity or line.accepted_quantity or line.good_quantity or Decimal("0")
+            component_putaway = await sync_component_putaways(
+                self._session, grn, line, post_qty, posted_by, resolved_warehouse_id,
+                package_id=bound_packages.get(line.id), warehouse_ref_id=dest_warehouse_ref_id, assigned_to=assigned_to,
+                assigned_by=assigned_by, assigned_at=assigned_at,
+            )
 
             if post_qty > Decimal("0"):
                 # Record accepted receipt quantity for traceability. The
@@ -2217,6 +2110,9 @@ class SqlAlchemyGrnRepository(GrnRepository):
                             existing_rp.posted_by = posted_by
                             existing_rp.posted_at = now
                             receipt_postings_by_code[norm_item_code] = existing_rp
+
+                if component_putaway:
+                    continue
 
                 # Fetch all existing putaway tasks for this GRN and item code to manage idempotently
                 existing_pt_res = await self._session.execute(

@@ -1,0 +1,128 @@
+<div id="kaizen-readiness-map" class="readiness-map" role="img" aria-label="Kaizen WMS enterprise readiness map showing 50 checklist items: 12 implemented, 17 partially implemented, 5 missing, 10 requiring external verification, 1 unverified, and 5 implemented in infrastructure code but not verified in deployment.">
+  <style>
+    #kaizen-readiness-map { --ink:#17324d; --muted:#65788c; --line:#d9e3ec; --surface:#f7fafc; --done:#168a68; --partial:#d88716; --missing:#c44747; --external:#4277b8; --unverified:#7b61a8; --shadow:0 10px 30px rgba(23,50,77,.08); color:var(--ink); font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; max-width:1024px; margin:0 auto; }
+    #kaizen-readiness-map * { box-sizing:border-box; }
+    #kaizen-readiness-map .title { font-size:22px; font-weight:700; margin:0 0 4px; }
+    #kaizen-readiness-map .subtitle { color:var(--muted); font-size:13px; margin:0 0 18px; }
+    #kaizen-readiness-map .grid { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px; margin-bottom:18px; }
+    #kaizen-readiness-map .stat { background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:12px; min-height:82px; box-shadow:var(--shadow); }
+    #kaizen-readiness-map .stat strong { display:block; font-size:25px; line-height:1; margin-bottom:7px; }
+    #kaizen-readiness-map .stat span { color:var(--muted); font-size:11px; line-height:1.25; }
+    #kaizen-readiness-map .done strong { color:var(--done); }
+    #kaizen-readiness-map .partial strong { color:var(--partial); }
+    #kaizen-readiness-map .missing strong { color:var(--missing); }
+    #kaizen-readiness-map .external strong { color:var(--external); }
+    #kaizen-readiness-map .unverified strong { color:var(--unverified); }
+    #kaizen-readiness-map .panel { border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:16px; background:var(--surface); box-shadow:var(--shadow); }
+    #kaizen-readiness-map h2 { font-size:15px; margin:0 0 12px; }
+    #kaizen-readiness-map .bar { height:18px; display:flex; overflow:hidden; border-radius:999px; background:#e9eff4; margin:10px 0 9px; }
+    #kaizen-readiness-map .seg { height:100%; }
+    #kaizen-readiness-map .seg.done { background:var(--done); width:24%; }
+    #kaizen-readiness-map .seg.partial { background:var(--partial); width:34%; }
+    #kaizen-readiness-map .seg.missing { background:var(--missing); width:10%; }
+    #kaizen-readiness-map .seg.external { background:var(--external); width:20%; }
+    #kaizen-readiness-map .seg.unverified { background:var(--unverified); width:2%; }
+    #kaizen-readiness-map .seg.infra { background:#5d91c9; width:10%; }
+    #kaizen-readiness-map .legend { display:flex; flex-wrap:wrap; gap:8px 16px; color:var(--muted); font-size:11px; }
+    #kaizen-readiness-map .legend span { display:inline-flex; align-items:center; gap:5px; }
+    #kaizen-readiness-map .dot { width:9px; height:9px; border-radius:50%; display:inline-block; }
+    #kaizen-readiness-map .flow { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; align-items:center; }
+    #kaizen-readiness-map .node { min-height:76px; border:1px solid var(--line); border-radius:10px; padding:10px; background:#fff; position:relative; }
+    #kaizen-readiness-map .node strong { display:block; font-size:12px; margin-bottom:5px; }
+    #kaizen-readiness-map .node span { display:block; color:var(--muted); font-size:10px; line-height:1.3; }
+    #kaizen-readiness-map .node::after { content:"→"; position:absolute; right:-14px; top:28px; color:var(--muted); font-size:18px; }
+    #kaizen-readiness-map .node:last-child::after { content:""; }
+    #kaizen-readiness-map .layers { display:grid; gap:8px; }
+    #kaizen-readiness-map .layer { display:grid; grid-template-columns:145px 1fr 70px; gap:10px; align-items:center; font-size:12px; }
+    #kaizen-readiness-map .layer label { font-weight:600; }
+    #kaizen-readiness-map .track { height:10px; background:#e9eff4; border-radius:99px; overflow:hidden; }
+    #kaizen-readiness-map .fill { height:100%; border-radius:99px; background:var(--done); }
+    #kaizen-readiness-map .layer small { color:var(--muted); text-align:right; font-size:11px; }
+    #kaizen-readiness-map .split { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+    #kaizen-readiness-map ul { margin:0; padding-left:18px; color:var(--muted); font-size:12px; line-height:1.55; }
+    #kaizen-readiness-map li::marker { color:var(--missing); }
+    @media (max-width:760px) {
+      #kaizen-readiness-map .grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+      #kaizen-readiness-map .flow { grid-template-columns:1fr; }
+      #kaizen-readiness-map .node::after { content:"↓"; right:auto; top:auto; bottom:-17px; left:50%; }
+      #kaizen-readiness-map .node:last-child::after { content:""; }
+      #kaizen-readiness-map .split { grid-template-columns:1fr; }
+      #kaizen-readiness-map .layer { grid-template-columns:110px 1fr 54px; }
+    }
+  </style>
+  <div class="title">Kaizen WMS — Enterprise Readiness Map</div>
+  <div class="subtitle">Phase 0 evidence across 50 checklist requirements · source inspection only · live Azure state remains unverified</div>
+
+  <div class="grid" aria-label="Readiness counts">
+    <div class="stat done"><strong>12</strong><span>Implemented and verified</span></div>
+    <div class="stat partial"><strong>17</strong><span>Partially implemented</span></div>
+    <div class="stat missing"><strong>5</strong><span>Missing</span></div>
+    <div class="stat external"><strong>10</strong><span>External verification/configuration</span></div>
+    <div class="stat unverified"><strong>1</strong><span>Unverified</span></div>
+    <div class="stat external"><strong>5</strong><span>IaC present, deployment unverified</span></div>
+  </div>
+
+  <section class="panel">
+    <h2>Checklist completion position</h2>
+    <div class="bar" aria-label="24 percent implemented, 34 percent partial, 10 percent missing, 20 percent external, 2 percent unverified, 10 percent infrastructure deployment unverified">
+      <div class="seg done"></div><div class="seg partial"></div><div class="seg missing"></div><div class="seg external"></div><div class="seg unverified"></div><div class="seg infra"></div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--done)"></i>24% done</span>
+      <span><i class="dot" style="background:var(--partial)"></i>34% partial</span>
+      <span><i class="dot" style="background:var(--missing)"></i>10% missing</span>
+      <span><i class="dot" style="background:var(--external)"></i>20% external</span>
+      <span><i class="dot" style="background:var(--unverified)"></i>2% unverified</span>
+      <span><i class="dot" style="background:#5d91c9"></i>10% IaC only</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>What the application currently has</h2>
+    <div class="flow">
+      <div class="node"><strong>Frontend</strong><span>React 19 · TanStack Start · route guards · API client</span></div>
+      <div class="node"><strong>Backend</strong><span>FastAPI · modular domains · middleware · RBAC</span></div>
+      <div class="node"><strong>Data</strong><span>PostgreSQL · SQLAlchemy async · UoW · Alembic</span></div>
+      <div class="node"><strong>Events</strong><span>Outbox · Kafka producer/consumer · scheduler</span></div>
+      <div class="node"><strong>Cloud</strong><span>Azure Bicep · Container Apps · Key Vault · Blob IaC</span></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Readiness by architecture layer</h2>
+    <div class="layers">
+      <div class="layer"><label>Frontend security</label><div class="track"><div class="fill" style="width:65%;background:var(--partial)"></div></div><small>65%</small></div>
+      <div class="layer"><label>Backend security</label><div class="track"><div class="fill" style="width:70%;background:var(--partial)"></div></div><small>70%</small></div>
+      <div class="layer"><label>Business rules</label><div class="track"><div class="fill" style="width:85%"></div></div><small>85%</small></div>
+      <div class="layer"><label>Database design</label><div class="track"><div class="fill" style="width:70%;background:var(--partial)"></div></div><small>70%</small></div>
+      <div class="layer"><label>Azure infrastructure</label><div class="track"><div class="fill" style="width:55%;background:var(--external)"></div></div><small>55%</small></div>
+      <div class="layer"><label>Operations / DR</label><div class="track"><div class="fill" style="width:45%;background:var(--missing)"></div></div><small>45%</small></div>
+      <div class="layer"><label>CI/CD safety</label><div class="track"><div class="fill" style="width:65%;background:var(--partial)"></div></div><small>65%</small></div>
+    </div>
+  </section>
+
+  <div class="split">
+    <section class="panel">
+      <h2>Highest-priority work remaining</h2>
+      <ul>
+        <li>Add login and magic-link rate limiting.</li>
+        <li>Remove production reliance on X-User-* identity headers.</li>
+        <li>Implement inactivity timeout and secure session expiry UX.</li>
+        <li>Resolve Alembic multiple-head migration history.</li>
+        <li>Add a migration gate before production deployment.</li>
+        <li>Add container image vulnerability scanning.</li>
+      </ul>
+    </section>
+    <section class="panel">
+      <h2>Evidence still needed outside the repository</h2>
+      <ul>
+        <li>Azure firewall and private-network state.</li>
+        <li>Key Vault secret access and managed-identity role assignments.</li>
+        <li>Blob Storage production connectivity across replicas.</li>
+        <li>Backup, geo-redundancy, and restoration drill evidence.</li>
+        <li>Live security headers, CORS behavior, alerts, and log ingestion.</li>
+        <li>Current deployed revision and production test results.</li>
+      </ul>
+    </section>
+  </div>
+</div>
