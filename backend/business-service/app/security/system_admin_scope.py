@@ -26,7 +26,9 @@ def permits_safety_engineer_request(path: str, method: str) -> bool:
 def permits_head_admin_request(path: str, method: str) -> bool:
     path = path.rstrip("/")
     if is_hse_path(path):
-        return method in {"GET", "HEAD"}
+        # Equipment categories are the only HSE data a Head Admin maintains.
+        return (method in {"GET", "HEAD"} or (method, path) == ("POST", HSE_API + "/equipment-categories")
+                or method in {"PATCH", "DELETE"} and re.fullmatch(HSE_API + r"/equipment-categories/[0-9a-fA-F-]{36}", path) is not None)
     if method in {"GET", "HEAD"} and (
         path == "/api/v1/assembly/receipt-inspections/exceptions"
         or re.fullmatch(r"/api/v1/assembly/material-requests/[^/]+/receipt-inspection(?:/[^/]+/evidence/[0-9]+)?", path)

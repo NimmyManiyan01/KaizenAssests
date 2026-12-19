@@ -35,6 +35,13 @@ class Settings(BaseSettings):
     database_echo: bool = False
     startup_schema_compatibility: bool = False
 
+    # --- HSE authority (comma-separated employee IDs or staff account IDs) ---
+    hse_permit_approver_ids: str = ""
+    hse_permit_issuer_ids: str = ""
+    hse_template_approver_ids: str = ""
+    hse_sop_reviewer_ids: str = ""
+    hse_sop_publisher_ids: str = ""
+
     # --- Auth / JWT (validated locally, never call the Java service per-request) ---
     auth_service_base_url: str = Field(default="http://auth-service:8080")
     jwt_jwks_url: str = Field(

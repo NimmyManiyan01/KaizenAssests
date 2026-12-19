@@ -145,7 +145,7 @@ async def get_notifications(
     uow: UnitOfWork = Depends(get_uow),
 ) -> List[dict[str, Any]]:
     try:
-        stmt = select(NotificationModel)
+        stmt = select(NotificationModel).where(_public_notification())
         cond = _build_role_condition(role, warehouse_code)
         if cond is not None:
             stmt = stmt.where(cond)
@@ -173,12 +173,22 @@ class CreateNotificationPayload(BaseModel):
     supplier_name: Optional[str] = None
 
 
+HSE_KINDS = ("HSE_INSPECTION_EXPIRY", "HSE_OVERDUE_CORRECTIVE_ACTION", "HSE_PERMIT")
+
+
+def _public_notification():
+    kind = NotificationModel.notification_type
+    return or_(kind.is_(None), kind.not_in(HSE_KINDS))
+
+
 @router.post("/api/v1/notifications", status_code=201)
 async def create_notification(
     payload: CreateNotificationPayload,
     user: CurrentUser = Depends(get_current_user),
     uow: UnitOfWork = Depends(get_uow),
 ) -> dict[str, Any]:
+    if payload.notification_type in HSE_KINDS:
+        raise HTTPException(403, "Reserved notification type")
     n = NotificationModel(
         id=uuid.uuid4(),
         user_role=payload.user_role,
@@ -209,7 +219,7 @@ async def mark_notification_read(
 ) -> dict[str, Any]:
     try:
         nid = uuid.UUID(notification_id)
-        stmt = update(NotificationModel).where(NotificationModel.id == nid).values(is_read=True)
+        stmt = update(NotificationModel).where(NotificationModel.id == nid, _public_notification()).values(is_read=True)
         await uow.session.execute(stmt)
         await uow.commit()
     except Exception as exc:
@@ -227,7 +237,7 @@ async def mark_all_notifications_read(
     uow: UnitOfWork = Depends(get_uow),
 ) -> dict[str, Any]:
     try:
-        stmt = update(NotificationModel).values(is_read=True)
+        stmt = update(NotificationModel).where(_public_notification()).values(is_read=True)
         cond = _build_role_condition(role, warehouse_code)
         if cond is not None:
             stmt = stmt.where(cond)

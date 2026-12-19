@@ -250,16 +250,38 @@ export function getStaffPageAccess(user: UserInfo | null, pathname: string, sear
   return getPageAccess(user?.page_permissions, pathname, search);
 }
 
+const assignedHseActionsPath = "/hse?tab=assigned";
+
+export function isAssignedHseActionsPage(pathname: string, search = ""): boolean {
+  return pathname === "/hse" && new URLSearchParams(search).get("tab") === "assigned";
+}
+
+/** Mirrors the backend rule for who can be assigned a corrective action. */
+export function canOpenAssignedHseActions(user = getUserInfo()): boolean {
+  return Boolean(user?.token && !isSystemAdmin(user) && !isHeadAdmin(user) && !isManagedSupplier(user) &&
+    !user.roles.some((role) => ["SYSTEM_ADMIN", "HEAD_ADMIN", "SUPPLIER", "SUPPLIER_ADMIN", "SUPPLIER_USER"].includes(role)));
+}
+
+/** Where the HSE page must send this session, or null when it may stay. */
+export function getHseRedirect(search = "", user = getUserInfo()): string | null {
+  if (isSafetyEngineer(user) || isHeadAdmin(user)) return null;
+  const assigned = isAssignedHseActionsPage("/hse", search);
+  if (!user) return `/login?redirect=${encodeURIComponent(assigned ? assignedHseActionsPath : "/hse")}`;
+  return assigned && canOpenAssignedHseActions(user) ? null : getDefaultRouteForUser(user);
+}
+
 export function requireRouteAccess(pathname: string, search = ""): void {
   if (typeof window === "undefined" || isPublicPath(pathname)) {
     return;
   }
-  requireAuth();
+  const assignedHseActions = isAssignedHseActionsPage(pathname, search);
+  requireAuth(assignedHseActions ? assignedHseActionsPath : undefined);
   const user = getUserInfo();
   if (isSafetyEngineer(user) || pathname === "/hse" && isHeadAdmin(user)) {
     if (pathname !== "/hse") throw redirect({ to: "/hse" });
     return;
   }
+  if (assignedHseActions && canOpenAssignedHseActions(user)) return;
   if (pathname === "/hse") {
     redirectToDefault(user, pathname, search);
     return;
@@ -423,13 +445,13 @@ export function getDefaultRouteForUser(user = getUserInfo()): string {
   return "/inventory?tab=dashboard";
 }
 
-export function requireAuth() {
+export function requireAuth(returnTo?: string) {
   if (typeof window === "undefined") return;
   if (!isAuthenticated()) {
     throw redirect({
       to: "/login",
       search: {
-        redirect: window.location.pathname,
+        redirect: returnTo ?? window.location.pathname,
       },
     });
   }

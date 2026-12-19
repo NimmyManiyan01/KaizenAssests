@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { headAdminPages, resolveHeadAdminTab } from "@/lib/head-admin-navigation";
 import {
   getAuthToken, storeAuthSession, clearAuthSession, getUserInfo, hasRole,
-  getDefaultRouteForUser, requireRouteAccess, isAuthenticated, type UserInfo,
+  getDefaultRouteForUser, requireRouteAccess, isAuthenticated, getHseRedirect, type UserInfo,
 } from "@/lib/auth-utils";
 
 describe("Frontend Authentication Utils", () => {
@@ -21,6 +21,22 @@ describe("Frontend Authentication Utils", () => {
     expect(() => requireRouteAccess("/inventory")).toThrow();
     storeAuthSession({ ...user, token: "mock-jwt-db-user-fixture" }, false);
     expect(isAuthenticated()).toBe(false);
+  });
+
+  it("opens only assigned HSE actions for staff outside the HSE roles", () => {
+    const token = "staff-db-token-fixture";
+    storeAuthSession({ token, username: "fixture", roles: ["WAREHOUSE_OPERATOR"] }, false);
+    expect(() => requireRouteAccess("/hse", "?tab=assigned")).not.toThrow();
+    expect(getHseRedirect("?tab=assigned")).toBeNull();
+    for (const search of ["", "?tab=permits", "?tab=incidents"]) {
+      expect(() => requireRouteAccess("/hse", search)).toThrow();
+      expect(getHseRedirect(search)).toBe(getDefaultRouteForUser());
+    }
+    storeAuthSession({ token, username: "fixture", roles: ["SUPPLIER"] }, false);
+    expect(() => requireRouteAccess("/hse", "?tab=assigned")).toThrow();
+    expect(getHseRedirect("?tab=assigned")).not.toBeNull();
+    clearAuthSession();
+    expect(getHseRedirect("?tab=assigned")).toBe("/login?redirect=%2Fhse%3Ftab%3Dassigned");
   });
 
   it("stores and retrieves auth session in sessionStorage", () => {

@@ -331,6 +331,9 @@ async def lifespan(app: FastAPI):
         max_instances=1,
         coalesce=True,
     )
+    from app.modules.hse.reminders import schedule_inspection_reminders
+
+    schedule_inspection_reminders(scheduler)
     scheduler.start()
 
     try:

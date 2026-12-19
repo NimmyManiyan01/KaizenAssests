@@ -49,7 +49,7 @@ import { isDashboardSearchVisible } from "@/lib/dashboard-search";
 import { searchModule } from "@/lib/module-search";
 import logoUrl from "@/assets/Logo.png";
 import { toast } from "sonner";
-import { getStaffPageAccess, getUserInfo, isHeadAdmin, isManagedSupplier, isSafetyEngineer, isSiteMonitoringPage, isSystemAdmin, managedSupplierPageAccess, type UserInfo } from "@/lib/auth-utils";
+import { canOpenAssignedHseActions, getStaffPageAccess, getUserInfo, isHeadAdmin, isManagedSupplier, isSafetyEngineer, isSiteMonitoringPage, isSystemAdmin, managedSupplierPageAccess, type UserInfo } from "@/lib/auth-utils";
 import { headAdminPages } from "@/lib/head-admin-navigation";
 import { hseModules } from "@/lib/hse";
 import { SecureAssistant } from "@/components/wms/secure-assistant";
@@ -174,6 +174,7 @@ const hseNav: NavItem[] = [
   { label: hseModules.hours, to: "/hse?tab=hours", icon: ListOrdered },
   { label: hseModules.sops, to: "/hse?tab=sops", icon: FileBadge },
   { label: "Reports & Analytics", to: "/hse?tab=reports", icon: BarChart3 },
+  { label: "Settings", to: "/hse?tab=settings", icon: Settings },
 ];
 
 const grnNav: NavItem[] = [
@@ -616,7 +617,8 @@ export function AppShell({
                             ? gateSecurityNav
                             : warehouseNav;
   const navigationPending = !mounted && isSharedOperationsRoute;
-  const nav: NavItem[] = hseWorkspace
+  const staffOnHse = hseWorkspace && mounted && !safetyEngineer && !headAdmin;
+  const nav: NavItem[] = hseWorkspace && !staffOnHse
     ? headAdmin ? [...hseNav, { label: "Head Admin", to: "/head-admin", icon: ArrowLeft }] : hseNav
     : systemAdmin ? systemAdminNav : headAdmin
       ? [...headAdminNav, { label: "HSE Monitoring", to: "/hse", icon: ShieldCheck }]
@@ -626,10 +628,12 @@ export function AppShell({
       .filter((item) => managedSupplierPageAccess(user, item.to))
     : navigationPending
     ? []
-    : [...resolvedNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 } as NavItem]
+    : [...resolvedNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 } as NavItem,
+        { label: "Assigned HSE Actions", to: "/hse?tab=assigned", icon: ShieldAlert } as NavItem]
       .filter((item, index, items) => items.findIndex((candidate) => candidate.to === item.to) === index)
       .filter((item) => {
       const [itemPath = "", itemSearch = ""] = item.to.split("?");
+      if (itemPath === "/hse") return canOpenAssignedHseActions(user);
       if (hasUserRole(user, "SUPPLIER") && itemPath === "/damage-claims") return true;
       return getStaffPageAccess(user, itemPath, itemSearch) !== null;
     });

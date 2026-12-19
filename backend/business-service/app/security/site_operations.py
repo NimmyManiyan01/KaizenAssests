@@ -26,6 +26,10 @@ ENGINEER_DISPATCH_OPERATIONS = {
 
 def permits_site_request(role: str, path: str, method: str) -> bool:
     path = path.rstrip("/")
+    if path == "/api/v1/hse/assigned-actions" and method in SAFE_METHODS:
+        return True
+    if method == "POST" and re.fullmatch(r"/api/v1/hse/assigned-actions/[0-9a-fA-F-]{36}/evidence", path):
+        return True
     if path.startswith("/api/v1/auth/"):
         action = path.removeprefix("/api/v1/auth/")
         return (method in SAFE_METHODS and action == "sessions") or (

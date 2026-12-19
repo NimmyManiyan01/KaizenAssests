@@ -1,13 +1,49 @@
 ﻿"""Add demo-only HSE permits and provision example checklist templates."""
 
+import sqlalchemy as sa
 from alembic import op
 
-from app.modules.hse.models import PermitTemplate, WorkPermit
+from app.database.base import GUID, NAMING_CONVENTION
 
 revision = "hse_phase1_20261215"
 down_revision = "asn_attachments_20261215"
 branch_labels = None
 depends_on = None
+
+# Frozen copy of the tables as first released. Later revisions add columns, so
+# this must not follow the live models.
+metadata = sa.MetaData(naming_convention=NAMING_CONVENTION)
+permit_template = sa.Table(
+    "hse_permit_template", metadata,
+    sa.Column("code", sa.String(32), primary_key=True),
+    sa.Column("name", sa.String(100), nullable=False),
+    sa.Column("checks", sa.JSON(), nullable=False),
+)
+work_permit = sa.Table(
+    "hse_work_permit", metadata,
+    sa.Column("id", GUID(), primary_key=True),
+    sa.Column("number", sa.String(40), nullable=False, unique=True),
+    sa.Column("permit_type", sa.String(32),
+              sa.ForeignKey("hse_permit_template.code", ondelete="RESTRICT"), nullable=False),
+    sa.Column("template_name", sa.String(100), nullable=False),
+    sa.Column("checks", sa.JSON(), nullable=False),
+    sa.Column("responses", sa.JSON(), nullable=False),
+    sa.Column("status", sa.String(24), nullable=False, index=True),
+    sa.Column("description", sa.Text(), nullable=False),
+    sa.Column("location", sa.String(180), nullable=False),
+    sa.Column("responsible_person", sa.String(180), nullable=False),
+    sa.Column("worker_count", sa.Integer(), nullable=False),
+    sa.Column("starts_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("ends_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("remarks", sa.Text(), nullable=False),
+    sa.Column("created_by_id", GUID(), nullable=False),
+    sa.Column("created_by", sa.String(128), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("approved_by", sa.String(128)),
+    sa.Column("decision_note", sa.Text()),
+    sa.Column("attachment_name", sa.String(256)),
+    sa.Column("attachment", sa.LargeBinary()),
+)
 
 COMMON = [
     "Is the demo work scope and location recorded?",
@@ -49,9 +85,9 @@ EXAMPLES = {
 
 
 def upgrade():
-    PermitTemplate.__table__.create(op.get_bind())
-    WorkPermit.__table__.create(op.get_bind())
-    op.bulk_insert(PermitTemplate.__table__, [
+    permit_template.create(op.get_bind())
+    work_permit.create(op.get_bind())
+    op.bulk_insert(permit_template, [
         {"code": code, "name": name, "checks": [
             {"id": str(index), "question": question, "mandatory": index != 7}
             for index, question in enumerate(
@@ -63,5 +99,5 @@ def upgrade():
 
 
 def downgrade():
-    WorkPermit.__table__.drop(op.get_bind())
-    PermitTemplate.__table__.drop(op.get_bind())
+    work_permit.drop(op.get_bind())
+    permit_template.drop(op.get_bind())

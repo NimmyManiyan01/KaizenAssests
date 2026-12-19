@@ -1,6 +1,6 @@
 ﻿import { Link } from "@tanstack/react-router";
-import { useEffect, useState, type FormEvent } from "react";
-import { ClipboardCheck, ClipboardList, Clock3, Download, Eye, MoreHorizontal, Plus, Printer, RefreshCw, Search, ShieldCheck } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Camera, ChevronDown, ClipboardCheck, ClipboardList, Clock3, Download, Eye, MoreHorizontal, Plus, Printer, RefreshCw, Search, ShieldCheck, UserPlus } from "lucide-react";
 import { toast } from "sonner";
 import { AdminTablePagination } from "@/components/admin/admin-table-pagination";
 import { Badge } from "@/components/ui/badge";
@@ -13,41 +13,74 @@ import { Textarea } from "@/components/ui/textarea";
 import { AppShell } from "@/components/wms/app-shell";
 import { api } from "@/lib/api-client";
 import { formatIstDateTime } from "@/lib/ist-date-time";
-import { permitResponses, permitStatuses, type PermitAction, type PermitDetail, type PermitPage, type PermitResponse, type PermitStatus, type PermitSummary, type PermitTemplate } from "@/lib/hse";
+import { PermitImageView } from "./hse-fields";
+import { PermitForm, type PermitFormStart } from "./hse-permit-form";
+import { workflowPermitStatuses, type PermitAction, type PermitAnswer, type PermitDetail, type PermitPage, type PermitResponse, type PermitStatus, type PermitSummary, type PermitTemplate } from "@/lib/hse";
 
 const pageSize = 15;
-const demoNotice = "Demonstration only. Provisional checklists are pending client HSE approval. These permits cannot authorize real work.";
+const demoNotice = "Demonstration only. This checklist is pending HSE approval, so the permit cannot authorize real work.";
 const field = "grid gap-1.5 text-sm font-semibold";
 const select = "h-10 w-full rounded-lg border border-input bg-background px-3 text-sm";
 const actionLabel: Record<PermitAction, string> = {
-  edit: "Edit draft", submit: "Submit for approval", approve: "Approve permit", reject: "Reject permit",
+  edit: "Edit draft", submit: "Submit for approval", review: "Start authorized review", approve: "Approve permit", authorize: "Authorize issue", reject: "Reject permit",
   activate: "Activate permit", suspend: "Suspend permit", resume: "Resume permit", close: "Close permit",
+  return: "Return for correction", completion_review: "Send to completion review", cancel: "Cancel permit",
 };
 const tones: Record<PermitStatus, string> = {
   Draft: "border-slate-200 bg-slate-50 text-slate-800",
+  Submitted: "border-amber-200 bg-amber-50 text-amber-900",
   "Pending Approval": "border-amber-200 bg-amber-50 text-amber-900",
+  "Under Review": "border-amber-200 bg-amber-50 text-amber-900",
   Approved: "border-blue-200 bg-blue-50 text-blue-900",
+  "Authorized Issue": "border-blue-200 bg-blue-50 text-blue-900",
   Active: "border-emerald-200 bg-emerald-50 text-emerald-900",
+  "Completion Review": "border-teal-200 bg-teal-50 text-teal-900",
   Closed: "border-teal-200 bg-teal-50 text-teal-900",
+  "Returned for Correction": "border-orange-200 bg-orange-50 text-orange-900",
   Rejected: "border-rose-200 bg-rose-50 text-rose-900",
   Suspended: "border-orange-200 bg-orange-50 text-orange-900",
   Expired: "border-slate-300 bg-slate-100 text-slate-800",
+  Cancelled: "border-slate-300 bg-slate-100 text-slate-800",
 };
 
 function StatusBadge({ status }: { status: PermitStatus }) {
   return <Badge variant="outline" className={tones[status]}>{status}</Badge>;
 }
 
-function errorText(error: unknown) {
-  return error instanceof Error ? error.message : "The request could not be completed.";
+function answerValue(response: PermitAnswer | PermitResponse | undefined) {
+  return typeof response === "string" ? response : response?.answer;
 }
 
-function localIstInput(value?: string) {
-  if (!value) return "";
-  const parts = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
-  }).format(new Date(value));
-  return parts.replace(" ", "T");
+function answerNotes(response: PermitAnswer | PermitResponse | undefined) {
+  if (!response || typeof response === "string") return [];
+  return [response.na_justification && `Not applicable because: ${response.na_justification}`, response.remarks, response.evidence]
+    .filter((note): note is string => Boolean(note));
+}
+
+function permitFacts(permit: PermitDetail): [string, string][] {
+  const facts: [string, string | number | null | undefined][] = [
+    ["To Action / Attention Of", permit.actioner_name],
+    ["Requester", [permit.requester_name, permit.requester_designation].filter(Boolean).join(", ")],
+    ["Contractor / company", permit.contractor_company], ["Responsible supervisor", permit.supervisor_name],
+    ["Responsible person", permit.responsible_person], ["Workers", permit.worker_count],
+    ["Plant", permit.plant], ["Area", permit.area], ["Zone", permit.zone], ["Location", permit.location],
+    ["Start (IST)", formatIstDateTime(permit.starts_at)], ["End (IST)", formatIstDateTime(permit.ends_at)],
+    ["Project / unit reference", permit.project_reference],
+    ["Risk assessment / RAMS-AI reference", permit.risk_assessment_reference],
+    ["High Risk Activity", permit.high_risk_activity], ["Additional controls", permit.additional_controls],
+    ["Associated equipment", permit.associated_equipment], ["Required PPE", permit.required_ppe],
+    ...(permit.field_values ?? []).map(({ label, value }): [string, string] => [label, value]),
+    ["Created by", permit.created_by],
+    ["Requester sign-off", permit.requester_declaration && permit.requester_signed_at
+      ? `${permit.requester_signed_by} · ${formatIstDateTime(permit.requester_signed_at)}` : "Not signed"],
+    ["Approved by", permit.approved_by || "Awaiting approval"],
+  ];
+  return facts.filter(([, value]) => value !== null && value !== undefined && value !== "")
+    .map(([label, value]) => [label, String(value)]);
+}
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : "The request could not be completed.";
 }
 
 function printPermit(permit: PermitDetail) {
@@ -63,18 +96,33 @@ function printPermit(permit: PermitDetail) {
     return element;
   };
   block("h1", `WareHub HSE · ${permit.number}`);
-  block("p", demoNotice).style.fontWeight = "bold";
+  if (permit.demo_only) block("p", demoNotice).style.fontWeight = "bold";
   block("h2", permit.template_name);
-  block("p", `Status ${permit.status} · Location ${permit.location}`);
-  block("p", `Responsible person ${permit.responsible_person} · Workers ${permit.worker_count}`);
-  block("p", `Validity (IST) ${formatIstDateTime(permit.starts_at)} to ${formatIstDateTime(permit.ends_at)}`);
-  block("p", `Created by ${permit.created_by} · Approved by ${permit.approved_by || "Awaiting approval"}`);
+  block("p", `Status: ${permit.status}`);
+  const facts = block("table", "");
+  facts.style.cssText = "width: 100%; border-collapse: collapse";
+  for (const [label, value] of permitFacts(permit)) {
+    const row = view.document.createElement("tr");
+    for (const text of [label, value]) {
+      const cell = view.document.createElement("td");
+      cell.textContent = text;
+      cell.style.cssText = "border: 1px solid #c8d3e0; padding: 5px 8px; vertical-align: top";
+      row.append(cell);
+    }
+    facts.append(row);
+  }
+  block("h2", "Work description");
   block("p", permit.description).style.whiteSpace = "pre-wrap";
-  block("h2", "Demonstration checklist");
+  block("h2", "HSE precautions checklist");
   const checklist = block("ol", "");
   for (const check of permit.checks) {
     const item = view.document.createElement("li");
-    item.textContent = `${check.question} ${permit.responses[check.id] ?? "Unanswered"}`;
+    item.textContent = `${check.question} ${answerValue(permit.responses[check.id]) ?? "Unanswered"}`;
+    for (const note of answerNotes(permit.responses[check.id])) {
+      const line = view.document.createElement("div");
+      line.textContent = note;
+      item.append(line);
+    }
     checklist.append(item);
   }
   if (permit.remarks) block("p", `Remarks · ${permit.remarks}`);
@@ -82,95 +130,6 @@ function printPermit(permit: PermitDetail) {
   if (permit.attachment_name) block("p", `Supporting document · ${permit.attachment_name}`);
   view.focus();
   view.print();
-}
-
-function PermitForm({ templates, record, close, saved }: {
-  templates: PermitTemplate[]; record?: PermitDetail; close: () => void; saved: (record: PermitDetail) => void;
-}) {
-  const [type, setType] = useState(record?.permit_type ?? "");
-  const [responses, setResponses] = useState<Record<string, PermitResponse>>(record?.responses ?? {});
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const selected = templates.find((template) => template.code === type);
-  const checks = record?.permit_type === type ? record.checks : selected?.checks ?? [];
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    const fields = new FormData(event.currentTarget);
-    const starts = String(fields.get("starts_at"));
-    const ends = String(fields.get("ends_at"));
-    const file = fields.get("attachment");
-    const body = new FormData();
-    body.set("permit", JSON.stringify({
-      permit_type: type, description: fields.get("description"), location: fields.get("location"),
-      responsible_person: fields.get("responsible_person"), worker_count: Number(fields.get("worker_count")),
-      starts_at: `${starts}+05:30`, ends_at: `${ends}+05:30`, remarks: fields.get("remarks"), responses,
-    }));
-    if (file instanceof File && file.size > 0) body.set("attachment", file);
-    try { saved(await api.saveHsePermit(body, record?.id)); }
-    catch (failure) { setError(errorText(failure)); }
-    finally { setBusy(false); }
-  }
-  return <Dialog open onOpenChange={(open) => { if (!open && !busy) close(); }}>
-    <DialogContent className="flex max-h-[90dvh] flex-col overflow-hidden p-0 sm:max-w-3xl">
-      <DialogHeader className="border-b px-6 py-5">
-        <DialogTitle>{record ? "Edit draft permit" : "Create Permit"}</DialogTitle>
-        <DialogDescription>{record?.number ?? "A demonstration permit number is assigned when you save the draft."}</DialogDescription>
-      </DialogHeader>
-      <form onSubmit={submit} className="flex min-h-0 flex-col">
-        <div className="min-h-0 space-y-4 overflow-y-auto px-6 py-5">
-          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">{demoNotice}</div>
-          <label className={field}>Permit type
-            <select className={select} aria-label="Permit type" required value={type} onChange={(event) => {
-              const next = event.target.value;
-              setType(next); setResponses(next === record?.permit_type ? record.responses : {});
-            }}>
-              <option value="">Select a permit type</option>
-              {templates.map((template) => <option key={template.code} value={template.code}>{template.name}</option>)}
-            </select>
-          </label>
-          <label className={field}>Work description
-            <Textarea name="description" defaultValue={record?.description} required maxLength={4000} />
-          </label>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <label className={field}>Location<Input name="location" defaultValue={record?.location} required maxLength={180} /></label>
-            <label className={field}>Responsible person<Input name="responsible_person" defaultValue={record?.responsible_person} required maxLength={180} /></label>
-            <label className={field}>Start date and time (IST)<Input type="datetime-local" name="starts_at" defaultValue={localIstInput(record?.starts_at)} required /></label>
-            <label className={field}>End date and time (IST)<Input type="datetime-local" name="ends_at" defaultValue={localIstInput(record?.ends_at)} required /></label>
-            <label className={field}>Number of workers<Input type="number" name="worker_count" min={1} max={10000} defaultValue={record?.worker_count ?? 1} required /></label>
-            <label className={field}>Supporting document (optional)
-              <Input type="file" name="attachment" accept=".pdf,.png,.jpg,.jpeg" />
-              <span className="text-xs font-normal text-muted-foreground">{record?.attachment_name ? `Current file · ${record.attachment_name}` : "PDF, PNG, or JPEG up to 2 MB"}</span>
-            </label>
-          </div>
-          {checks.length > 0 && <fieldset className="space-y-2 rounded-xl border p-4">
-            <legend className="px-2 font-semibold">Provisional demonstration checklist</legend>
-            {checks.map((check) => <label key={check.id} className="grid items-center gap-2 rounded-md bg-muted/40 p-2 text-sm sm:grid-cols-[1fr_135px]">
-              <span>{check.question}{check.mandatory && <span className="ml-1 text-xs text-amber-900">Required for approval</span>}</span>
-              <select className={select} value={responses[check.id] ?? ""} onChange={(event) => {
-                const response = event.target.value as PermitResponse | "";
-                setResponses((current) => {
-                  const next = { ...current };
-                  if (response) next[check.id] = response; else delete next[check.id];
-                  return next;
-                });
-              }}>
-                <option value="">Unanswered</option>
-                {permitResponses.map((response) => <option key={response}>{response}</option>)}
-              </select>
-            </label>)}
-          </fieldset>}
-          <label className={field}>Remarks (optional)<Textarea name="remarks" defaultValue={record?.remarks} maxLength={4000} /></label>
-          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        </div>
-        <DialogFooter className="border-t px-6 py-4">
-          <Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button>
-          <Button type="submit" disabled={busy || !type}>{busy ? "Saving…" : "Save Draft"}</Button>
-        </DialogFooter>
-      </form>
-    </DialogContent>
-  </Dialog>;
 }
 
 function PermitDetails({ record, close }: { record: PermitDetail; close: () => void }) {
@@ -189,26 +148,39 @@ function PermitDetails({ record, close }: { record: PermitDetail; close: () => v
         <DialogTitle>{record.number}</DialogTitle><DialogDescription>{record.template_name}</DialogDescription>
       </DialogHeader>
       <div className="min-h-0 space-y-4 overflow-y-auto px-6 py-5">
-        <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">{demoNotice}</p>
+        {record.demo_only && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">{demoNotice}</p>}
         <StatusBadge status={record.status} />
+        {["Submitted", "Under Review", "Pending Approval"].includes(record.status) && !record.actions.length &&
+          <p className="text-sm text-muted-foreground">Awaiting another Safety Engineer with permit approval authority.</p>}
         <dl className="grid gap-3 rounded-xl border bg-muted/30 p-4 text-sm sm:grid-cols-2">
-          {[
-            ["Location", record.location], ["Responsible person", record.responsible_person],
-            ["Workers", record.worker_count], ["Created by", record.created_by],
-            ["Start (IST)", formatIstDateTime(record.starts_at)], ["End (IST)", formatIstDateTime(record.ends_at)],
-            ["Approved by", record.approved_by || "—"],
-          ].map(([label, value]) => <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="font-semibold">{value}</dd></div>)}
+          {permitFacts(record).map(([label, value]) => <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="whitespace-pre-wrap break-words font-semibold">{value}</dd></div>)}
         </dl>
         <section><h3 className="font-semibold">Work description</h3><p className="whitespace-pre-wrap text-sm">{record.description}</p></section>
+        {!!record.equipment_certifications?.length && <section><h3 className="font-semibold">Equipment certification</h3>
+          {record.equipment_certifications.map(item => <p className="text-sm" key={item.number}>
+            {item.number} · {item.name} · {item.status} · {item.inspections.map(inspection =>
+              [`${inspection.title}: ${inspection.status}`, inspection.certificate_number, inspection.expiry_date && `Expires ${inspection.expiry_date}`].filter(Boolean).join(" · ")
+            ).join(", ") || "Inspection Pending"}
+          </p>)}
+        </section>}
+        {!!record.applicable_sops?.length && <section><h3 className="font-semibold">Applicable published SOP revisions</h3>
+          <ul>{record.applicable_sops.map(sop => <li key={sop.id}><Link className="text-primary underline"
+            to="/hse" search={{ tab: "sops", reference: sop.number }}>{sop.number} · {sop.title} · Revision {sop.revision}</Link></li>)}</ul>
+        </section>}
         <section><h3 className="font-semibold">Checklist responses</h3>
           <ul className="mt-2 divide-y rounded-xl border px-3">
             {record.checks.map((check) => <li className="flex items-start justify-between gap-3 py-2 text-sm" key={check.id}>
-              {check.question}<Badge className="shrink-0" variant="secondary">{record.responses[check.id] ?? "Unanswered"}</Badge>
+              <span>{check.question}{answerNotes(record.responses[check.id]).map((note) =>
+                <span className="block text-muted-foreground" key={note}>{note}</span>)}</span><Badge className="shrink-0" variant="secondary">{answerValue(record.responses[check.id]) ?? "Unanswered"}</Badge>
             </li>)}
           </ul>
         </section>
+        {!!record.images?.length && <section><h3 className="mb-2 font-semibold">Document images and signature</h3>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">{record.images.map(image => <PermitImageView key={image.id} permitId={record.id} image={image} />)}</div>
+        </section>}
         {record.remarks && <section><h3 className="font-semibold">Remarks</h3><p className="whitespace-pre-wrap text-sm">{record.remarks}</p></section>}
         {record.decision_note && <section><h3 className="font-semibold">Workflow note</h3><p className="whitespace-pre-wrap text-sm">{record.decision_note}</p></section>}
+        {record.history && <section><h3 className="font-semibold">Approval and status history</h3><ul className="mt-2 divide-y rounded-xl border px-3">{record.history.map((event) => <li className="py-2 text-sm" key={`${event.created_at}-${event.action}`}><span className="font-semibold">{event.from_status || "Created"} → {event.to_status}</span><span className="ml-2 text-muted-foreground">{event.action} by {event.actor}</span>{event.note && <p className="text-muted-foreground">{event.note}</p>}</li>)}</ul></section>}
         {record.attachment_name && <Button variant="outline" onClick={() => void download()}><Download /> {record.attachment_name}</Button>}
       </div>
       <DialogFooter className="border-t px-6 py-4">
@@ -219,16 +191,49 @@ function PermitDetails({ record, close }: { record: PermitDetail; close: () => v
   </Dialog>;
 }
 
+/** The permit types, laid out as in the reference template. */
+function PermitTypeList({ templates, search, canWrite, start }: {
+  templates: PermitTemplate[]; search: string; canWrite: boolean; start: (form: PermitFormStart) => void;
+}) {
+  const [open, setOpen] = useState(true);
+  const camera = useRef<HTMLInputElement>(null);
+  const photoType = useRef("");
+  const shown = templates.filter(({ name }) => name.toLowerCase().includes(search.trim().toLowerCase()));
+  if (search && !shown.length) return null;
+  return <section aria-label="Permit types">
+    <input ref={camera} type="file" className="hidden" accept="image/*" capture="environment" aria-label="Photo for a new permit"
+      onChange={event => {
+        const photo = event.target.files?.[0];
+        event.target.value = "";
+        if (photo) start({ type: photoType.current, photo });
+      }} />
+    <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}
+      className={`flex w-full items-center gap-3 rounded-lg border px-4 py-3 text-sm font-bold ${open ? "bg-primary text-primary-foreground" : "bg-card"}`}>
+      PERMITS <span className={`rounded-full px-2 py-0.5 text-xs ${open ? "bg-white text-primary" : "bg-primary text-primary-foreground"}`}>{shown.length}</span>
+      <ChevronDown aria-hidden="true" className={`ml-auto size-5 ${open ? "rotate-180" : ""}`} />
+    </button>
+    {open && <ul className="mt-2 space-y-2">{shown.map(({ code, name }) =>
+      <li key={code} className="flex items-center gap-1 rounded-lg border border-l-4 border-l-slate-800! bg-card pr-2">
+        <button type="button" disabled={!canWrite} className="min-h-14 min-w-0 flex-1 px-4 text-left text-sm font-semibold"
+          onClick={() => start({ type: code })}>{name}</button>
+        {canWrite && <>
+          <Button size="icon" variant="ghost" aria-label={`Assign ${name}`} onClick={() => start({ type: code, assign: true })}><UserPlus /></Button>
+          <Button size="icon" variant="ghost" aria-label={`Photo for ${name}`} onClick={() => { photoType.current = code; camera.current?.click(); }}><Camera /></Button>
+        </>}
+      </li>)}</ul>}
+  </section>;
+}
+
 type Transition = { row: PermitSummary; action: Exclude<PermitAction, "edit"> };
 
 function TransitionDialog({ selection, close, saved }: { selection: Transition; close: () => void; saved: (record: PermitDetail) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const { action, row } = selection;
-  const needsReason = action === "reject" || action === "suspend";
+  const needsReason = ["reject", "suspend", "return", "cancel"].includes(action);
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close(); }}>
     <DialogContent>
-      <DialogHeader><DialogTitle>{actionLabel[action]}</DialogTitle><DialogDescription>{row.number} · Demonstration only</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>{actionLabel[action]}</DialogTitle><DialogDescription>{row.number}{row.demo_only && " · Demonstration only"}</DialogDescription></DialogHeader>
       <form className="space-y-4" onSubmit={async (event) => {
         event.preventDefault();
         const note = String(new FormData(event.currentTarget).get("note") ?? "");
@@ -259,7 +264,7 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [templateError, setTemplateError] = useState("");
-  const [form, setForm] = useState<{ record?: PermitDetail }>();
+  const [form, setForm] = useState<PermitFormStart>();
   const [detail, setDetail] = useState<PermitDetail>();
   const [transition, setTransition] = useState<Transition>();
 
@@ -311,26 +316,33 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
     toast.success(`Permit saved · ${record.status}`);
   }
   const count = (state: PermitStatus) => result?.counts[state] ?? 0;
-  const total = permitStatuses.reduce((sum, state) => sum + count(state), 0);
+  const total = workflowPermitStatuses.reduce((sum, state) => sum + count(state), 0);
   const rows = permitsPage ? result?.items : result?.items.slice(0, 5);
 
   return <AppShell title={permitsPage ? "Work Permits" : "HSE Dashboard"}
-    subtitle={permitsPage ? "Register, review, and track demonstration work permits." : "Monitor work permit approvals, active permits, and validity."}
+    subtitle={permitsPage ? "Register, review, and track work permits." : "Monitor work permit approvals, active permits, and validity."}
     actions={<div className="flex gap-2">
       <Button size="icon" variant="outline" aria-label="Refresh HSE" onClick={() => setRefresh((value) => value + 1)}><RefreshCw className={busy ? "animate-spin" : ""} /></Button>
       {result?.can_write && <Button onClick={() => setForm({})} disabled={!templates.length}><Plus /> Create Permit</Button>}
     </div>}>
     <div className="space-y-5">
-      <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
-        <ShieldCheck className="mt-0.5 size-5 shrink-0" />
-        <span>{demoNotice}{result && !result.can_write && " Head Admin monitoring is read-only."}</span>
-      </div>
+      {permitsPage && <div className="relative"><Search aria-hidden="true" className="absolute left-3 top-3 size-4 text-muted-foreground" />
+        <Input className="pl-9" placeholder="Search permits" aria-label="Search permits" maxLength={180}
+          value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
+      </div>}
+      {(templates.some((template) => template.demo_only) || result && !result.can_write) &&
+        <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
+          <ShieldCheck className="mt-0.5 size-5 shrink-0" />
+          <span>{templates.some((template) => template.demo_only) && "Some permit checklists are pending HSE approval. Their permits are demonstration only and cannot authorize work."}
+            {result && !result.can_write && " Head Admin monitoring is read-only."}</span>
+        </div>}
+      {permitsPage && <PermitTypeList templates={templates} search={search} canWrite={Boolean(result?.can_write)} start={setForm} />}
       {templateError && <p role="alert" className="text-sm text-destructive">{templateError}</p>}
       {!permitsPage && result && <div className="space-y-5">
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {[
             { label: "Total permits", value: total, Icon: ClipboardList, color: "bg-blue-100 text-blue-800" },
-            { label: "Pending approval", value: count("Pending Approval"), Icon: Clock3, color: "bg-amber-100 text-amber-900" },
+            { label: "Pending review", value: count("Submitted") + count("Under Review") + count("Pending Approval"), Icon: Clock3, color: "bg-amber-100 text-amber-900" },
             { label: "Active permits", value: count("Active"), Icon: ShieldCheck, color: "bg-emerald-100 text-emerald-900" },
             { label: "Closed permits", value: count("Closed"), Icon: ClipboardCheck, color: "bg-teal-100 text-teal-900" },
           ].map(({ label, value, Icon, color }) => <Card className="flex items-center gap-4 p-5" key={label}>
@@ -341,7 +353,7 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
         <Card className="p-5">
           <h2 className="mb-4 font-semibold">Permits by status</h2>
           <ul className="grid gap-x-8 gap-y-3 sm:grid-cols-2">
-            {permitStatuses.map((state) => <li key={state} className="space-y-1">
+            {workflowPermitStatuses.map((state) => <li key={state} className="space-y-1">
               <div className="flex justify-between gap-2 text-sm"><span>{state}</span><span className="font-semibold">{count(state)}</span></div>
               <div className="h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
                 <div className="h-full rounded-full bg-primary" style={{ width: `${total ? count(state) / total * 100 : 0}%` }} />
@@ -354,13 +366,9 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
         <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/30 p-4">
           <h2 className="font-semibold">{permitsPage ? "Permit register" : "Recent permits"}</h2>
           {permitsPage ? <div className="flex flex-wrap gap-2">
-            <div className="relative"><Search aria-hidden="true" className="absolute left-3 top-3 size-4 text-muted-foreground" />
-              <Input className="pl-8" placeholder="Search permits" aria-label="Search permits" maxLength={180}
-                value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
-            </div>
             <select className={`${select} w-auto`} aria-label="Permit status" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
               <option value="">All statuses</option>
-              {permitStatuses.map((state) => <option key={state}>{state}</option>)}
+              {workflowPermitStatuses.map((state) => <option key={state}>{state}</option>)}
             </select>
             <select className={`${select} w-auto`} aria-label="Permit type filter" value={type} onChange={(event) => { setType(event.target.value); setPage(1); }}>
               <option value="">All permit types</option>
@@ -396,7 +404,11 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
         {permitsPage && (result?.total ?? 0) > pageSize && <AdminTablePagination page={page} pageSize={pageSize} total={result!.total} itemLabel="permits" onPageChange={setPage} />}
       </Card>
     </div>
-    {form && <PermitForm templates={templates} record={form.record} close={() => setForm(undefined)} saved={saved} />}
+    {permitsPage && <div className="fixed bottom-6 right-4 z-30 flex flex-col gap-2 md:hidden">
+      <Button size="icon" variant="outline" aria-label="Scroll up" className="rounded-full bg-card shadow" onClick={() => window.scrollBy({ top: -400, behavior: "smooth" })}><ArrowUp /></Button>
+      <Button size="icon" variant="outline" aria-label="Scroll down" className="rounded-full bg-card shadow" onClick={() => window.scrollBy({ top: 400, behavior: "smooth" })}><ArrowDown /></Button>
+    </div>}
+    {form && <PermitForm templates={templates} {...form} close={() => setForm(undefined)} saved={saved} />}
     {detail && <PermitDetails record={detail} close={() => setDetail(undefined)} />}
     {transition && <TransitionDialog selection={transition} close={() => setTransition(undefined)} saved={saved} />}
   </AppShell>;

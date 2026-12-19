@@ -1,6 +1,6 @@
 import { normalizeGrnResponse } from "./grn-response";
 import type { ChildLabel, MaterialTemplate, PackageDetail, PackagePage } from "./material-packages";
-import type { HseDefinition, HseModule, HseRecord, HseRegisterPage, HseReport, PermitAction, PermitDetail, PermitPage, PermitTemplate } from "./hse";
+import type { HseDefinition, HseEquipmentCategory, HseMasterData, HseMasterKind, HseModule, HseRecord, HseRegisterPage, HseReport, HseRow, HseParticipant, PermitAction, PermitDetail, PermitPage, PermitTemplate } from "./hse";
 /**
  * Central API Client using native fetch.
  * Links frontend components to the local backend business service (port 8000).
@@ -342,6 +342,20 @@ async function requestWithTimeout<T>(
 export type SubMaterial = { name: string; code: string; uom: string; quantity: number };
 
 export const api = {
+  searchHseEmployees(search: string) {
+    return request<{ id: string; name: string; reference: string; username: string }[]>(`${BUSINESS_API_URL}/api/v1/hse/attendance/employees?${new URLSearchParams({ search })}`);
+  },
+  getHseAttendanceHistory(key: string) {
+    return request<(HseRow & { attendance_status: HseParticipant["status"] })[]>(
+      `${BUSINESS_API_URL}/api/v1/hse/attendance/history?${new URLSearchParams({ key })}`);
+  },
+  getAssignedHseActions() {
+    return request<{ id: string; number: string; module: HseModule; status: string; target_date?: string; instructions?: string }[]>(
+      `${BUSINESS_API_URL}/api/v1/hse/assigned-actions`, { cache: "no-store" });
+  },
+  submitAssignedHseEvidence(id: string, body: FormData) {
+    return request(`${BUSINESS_API_URL}/api/v1/hse/assigned-actions/${encodeURIComponent(id)}/evidence`, { method: "POST", body });
+  },
   getHseRegisters() {
     return request<{ modules: Record<HseModule, HseDefinition>; can_write: boolean }>(`${BUSINESS_API_URL}/api/v1/hse/registers`);
   },
@@ -376,6 +390,37 @@ export const api = {
   },
   getHseTemplates() {
     return request<PermitTemplate[]>(`${BUSINESS_API_URL}/api/v1/hse/templates`, { cache: "no-store" });
+  },
+  approveHseTemplate(code: string, version: number) {
+    return request(`${BUSINESS_API_URL}/api/v1/hse/templates/${encodeURIComponent(code)}/approve?version=${version}`, { method: "POST" });
+  },
+  getHseMasterData() {
+    return request<HseMasterData>(`${BUSINESS_API_URL}/api/v1/hse/master-data`, { cache: "no-store" });
+  },
+  addHseMasterData(entry: { kind: HseMasterKind; name: string; parent: string }) {
+    return request(`${BUSINESS_API_URL}/api/v1/hse/master-data`, { method: "POST", body: JSON.stringify(entry) });
+  },
+  removeHseMasterData(id: string) {
+    return request<void>(`${BUSINESS_API_URL}/api/v1/hse/master-data/${encodeURIComponent(id)}`, { method: "DELETE" });
+  },
+  getHseEquipmentCategories() {
+    return request<HseEquipmentCategory[]>(`${BUSINESS_API_URL}/api/v1/hse/equipment-categories`, { cache: "no-store" });
+  },
+  addHseEquipmentCategory(entry: { name: string; code: string }) {
+    return request<HseEquipmentCategory>(`${BUSINESS_API_URL}/api/v1/hse/equipment-categories`, { method: "POST", body: JSON.stringify(entry) });
+  },
+  changeHseEquipmentCategory(id: string, change: { name?: string; code?: string; active?: boolean }) {
+    return request<HseEquipmentCategory>(`${BUSINESS_API_URL}/api/v1/hse/equipment-categories/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(change) });
+  },
+  deleteHseEquipmentCategory(id: string) {
+    return request<void>(`${BUSINESS_API_URL}/api/v1/hse/equipment-categories/${encodeURIComponent(id)}`, { method: "DELETE" });
+  },
+  getHseActioners() {
+    return request<{ id: string; name: string; reference: string }[]>(`${BUSINESS_API_URL}/api/v1/hse/permits/actioners`, { cache: "no-store" });
+  },
+  getHseSiteDocuments() {
+    return request<{ count: number }>(`${BUSINESS_API_URL}/api/v1/hse/site-documents`, { cache: "no-store" });
   },
   getHsePermits(query: URLSearchParams, signal?: AbortSignal) {
     return request<PermitPage>(`${BUSINESS_API_URL}/api/v1/hse/permits?${query}`, { cache: "no-store", signal });
@@ -2861,7 +2906,6 @@ export const api = {
       rack?: string;
       shelf?: string;
       position?: string;
-      qr_identifier?: string;
       storage_type?: string;
       capacity?: number;
       capacity_uom?: string;
@@ -3248,7 +3292,7 @@ export const api = {
       body: JSON.stringify(data),
     });
   },
-  async getMaterialRequests(params?: { status?: string }): Promise<any[]> {
+  async getAssemblyRequisitionsByStatus(params?: { status?: string }): Promise<any[]> {
     const q = new URLSearchParams();
     if (params?.status && params.status !== "ALL") q.append("status_filter", params.status);
     const qs = q.toString() ? `?${q.toString()}` : "";
@@ -3679,7 +3723,7 @@ export const api = {
   async getAdjustmentReasons(): Promise<string[]> {
     return request<string[]>(`${BUSINESS_API_URL}/api/v1/inventory/adjustment-reasons`);
   },
-  async performBinTransfer(payload: {
+  async performInventoryBinTransfer(payload: {
     material_code: string;
     batch_number?: string;
     source_bin_code: string;
