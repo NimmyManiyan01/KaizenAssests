@@ -4,11 +4,11 @@ import { CanvasTexture, NearestFilter, SRGBColorSpace } from "three";
 let sharedQrTexture: CanvasTexture | null = null;
 export function getSharedQrTexture(): CanvasTexture | null {
   if (typeof document === "undefined") return null;
-  if (!sharedQrTexture) {
+  try {
     const canvas = document.createElement("canvas");
-    canvas.width = 128;
-    canvas.height = 128;
+    if (!canvas || typeof canvas.getContext !== "function") return null;
     const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
     if (ctx) {
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, 128, 128);
@@ -36,6 +36,8 @@ export function getSharedQrTexture(): CanvasTexture | null {
       sharedQrTexture.colorSpace = SRGBColorSpace;
       sharedQrTexture.magFilter = NearestFilter;
     }
+  } catch {
+    return null;
   }
   return sharedQrTexture;
 }
