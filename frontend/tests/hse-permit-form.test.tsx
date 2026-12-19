@@ -12,7 +12,7 @@ beforeEach(() => {
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", dom.window.document);
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); dom.window.close(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 test("permits start from now and stay live for at most nine hours", () => {
   const now = Date.parse("2026-12-18T09:00:00+05:30");

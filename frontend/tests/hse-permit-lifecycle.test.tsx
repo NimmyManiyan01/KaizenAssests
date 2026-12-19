@@ -66,6 +66,5 @@ test("filters legacy statuses and submits only the action advertised for complet
   } finally {
     cleanup();
     vi.unstubAllGlobals();
-    dom.window.close();
   }
 });
