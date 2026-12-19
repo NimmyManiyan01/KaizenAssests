@@ -190,5 +190,4 @@ describe("Frontend Authentication Utils", () => {
       expect(() => requireRouteAccess(path)).toThrow();
     }
   });
-  });
 });
