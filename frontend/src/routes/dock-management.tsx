@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstDateTime } from "@/lib/ist-date-time";
 import { useSearch, createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
@@ -120,7 +122,7 @@ const formatApiDateTime = (value?: string | null) => {
   if (!value) return "—";
   const normalized = value.includes("T") ? value : value.replace(" ", "T");
   const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
-  return new Date(hasTimezone ? normalized : `${normalized}Z`).toLocaleString();
+  return formatIstDateTime(hasTimezone ? normalized : `${normalized}Z`);
 };
 
 type WarehouseManager = {
@@ -1091,9 +1093,7 @@ function DockManagement() {
                     <span className="text-muted-foreground block text-[11px]">Assignment Time</span>
                     <span className="font-mono text-foreground font-medium">
                       {selectedDetailsDock.current_allocation?.assigned_at
-                        ? new Date(
-                          selectedDetailsDock.current_allocation.assigned_at,
-                        ).toLocaleString()
+                        ? formatIstDateTime(selectedDetailsDock.current_allocation.assigned_at)
                         : "N/A"}
                     </span>
                   </div>
@@ -1181,9 +1181,9 @@ function DockManagement() {
                           Material Code / Name
                         </span>
                         <span className="font-semibold text-foreground">
-                          {selectedDetailsDock.current_allocation?.material_reference ||
+                          {displayMaterialCode(selectedDetailsDock.current_allocation?.material_reference ||
                             selectedDetailsDock.current_allocation?.material_description ||
-                            "—"}
+                            "—")}
                         </span>
                       </div>
                       <div>
@@ -1310,7 +1310,7 @@ function DockManagement() {
                         </div>
                         <p className="text-[11px] text-muted-foreground">
                           {req.vendor_reference || "Vendor"} ·{" "}
-                          {req.material_reference || req.material_description || "Material"}
+                          {displayMaterialCode(req.material_reference || req.material_description || "Material")}
                         </p>
                       </div>
                       <input
@@ -1426,7 +1426,7 @@ function DockManagement() {
                 const selectedDock = docks.find((dock) => dock.id === selectedDockIdToAllocate);
                 return selectedDock && !isDockCompatible(allocateModalPendingReq, selectedDock) ? (
                   <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs font-semibold text-amber-800">
-                    This dock is incompatible with {allocateModalPendingReq.material_reference || allocateModalPendingReq.material_description || "the selected material"}. Choose a General, Raw Material, or other suitable dock.
+                    This dock is incompatible with {displayMaterialCode(allocateModalPendingReq.material_reference || allocateModalPendingReq.material_description || "the selected material")}. Choose a General, Raw Material, or other suitable dock.
                   </div>
                 ) : null;
               })()}

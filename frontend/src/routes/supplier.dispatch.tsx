@@ -1,3 +1,5 @@
+import { displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { formatIstDate, formatIstDateTime } from "@/lib/ist-date-time";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { createFileRoute } from "@tanstack/react-router";
 import * as React from "react";
@@ -95,7 +97,7 @@ function SupplierDispatchPage() {
         ...(dispatch.items || []).flatMap((item: any) => [item.material_name, item.material_code]),
         ...(dispatch.transport_entries || []).flatMap((entry: any) => [entry.vehicle_number, entry.driver_name]),
       ].filter(Boolean).join(" ").toLowerCase();
-      return terms.every((term) => text.includes(term));
+      return terms.every((term) => matchesMaterialDisplay(text, term));
     });
   }, [newestFirstDispatchHistory, historySearch]);
   const historyPageCount = Math.max(1, Math.ceil(filteredDispatchHistory.length / 10));
@@ -417,7 +419,7 @@ function SupplierDispatchPage() {
                         {(dispatch.items || [])
                           .map(
                             (item: any) =>
-                              `${item.material_name || item.material_code || "Finished good"} (${item.quantity_ordered ?? "—"}${item.uom ? ` ${item.uom}` : ""})`,
+                              `${displayMaterialCode(item.material_name || item.material_code || "Finished good")} (${item.quantity_ordered ?? "—"}${item.uom ? ` ${item.uom}` : ""})`,
                           )
                           .join(", ") || "—"}
                       </td>
@@ -442,7 +444,7 @@ function SupplierDispatchPage() {
                       </td>
                       <td className="px-5 py-3">
                         {dispatch.created_at
-                          ? new Date(dispatch.created_at).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })
+                          ? formatIstDate(dispatch.created_at, { day: "2-digit", month: "short", year: "numeric" })
                           : "—"}
                       </td>
                       <td className="px-5 py-3">
@@ -951,7 +953,7 @@ function SupplierDispatchPage() {
                   <p className="text-xs text-muted-foreground">Created</p>
                   <p>
                     {selectedDispatch.created_at
-                      ? new Date(selectedDispatch.created_at).toLocaleString()
+                      ? formatIstDateTime(selectedDispatch.created_at)
                       : "—"}
                   </p>
                 </div>
@@ -959,7 +961,7 @@ function SupplierDispatchPage() {
                   <p className="text-xs text-muted-foreground">Expected pickup</p>
                   <p>
                     {selectedDispatch.expected_pickup_date
-                      ? new Date(selectedDispatch.expected_pickup_date).toLocaleDateString()
+                      ? formatIstDate(selectedDispatch.expected_pickup_date)
                       : "—"}
                   </p>
                 </div>
@@ -997,7 +999,7 @@ function SupplierDispatchPage() {
                       {(selectedDispatch.items || []).map((item: any, index: number) => (
                         <tr key={item.id || index}>
                           <td className="px-3 py-2">
-                            {item.material_name || item.material_code || "—"}
+                            {displayMaterialCode(item.material_name || item.material_code || "—")}
                           </td>
                           <td className="px-3 py-2 text-right tabular-nums">
                             {item.quantity_ordered ?? "—"}

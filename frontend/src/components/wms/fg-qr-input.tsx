@@ -8,12 +8,15 @@ import { toast } from "sonner";
 export function FgQrInput({
   value,
   onChange,
+  onScan,
   disabled = false,
   label = "Finished goods / package QR",
   inputId = "fg-dispatch-qr",
 }: {
   value: string;
   onChange: (value: string) => void;
+  /** Called after onChange when the value came from the camera or an image, not from typing. */
+  onScan?: (value: string) => void;
   disabled?: boolean;
   label?: string;
   inputId?: string;
@@ -21,6 +24,8 @@ export function FgQrInput({
   const file = useRef<HTMLInputElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const [camera, setCamera] = useState(false);
+  const scanned = useRef(onScan);
+  scanned.current = onScan;
   useEffect(() => {
     if (!camera || disabled) return;
     let cancelled = false;
@@ -52,6 +57,8 @@ export function FgQrInput({
           if (decoded) {
             onChange(decoded.data);
             setCamera(false);
+            window.clearInterval(timer);
+            scanned.current?.(decoded.data);
           }
         }, 400);
       } catch {
@@ -85,6 +92,7 @@ export function FgQrInput({
         const qr = jsQR(pixels.data, pixels.width, pixels.height);
         if (!qr) throw new Error("No QR code found in image");
         onChange(qr.data);
+        scanned.current?.(qr.data);
       } finally {
         bitmap.close();
       }

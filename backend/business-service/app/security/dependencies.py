@@ -9,12 +9,20 @@ from datetime import datetime, timezone
 import hashlib
 import logging
 from typing import Any
+from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config.settings import Settings, get_settings
+from app.security.account_sessions import require_eligible_supplier, resolve_persisted_session, supplier_directory_account
+from app.security.administrative_policy import SUPPLIER_ROLES, is_reserved_administrative_role
+from app.security.supplier_scope import MANAGED_SUPPLIER_TOKEN_PREFIX, permits_managed_supplier_request
 from app.security.jwt import TokenValidationError, decode_and_validate
+from app.security.system_admin_scope import (
+    SAFETY_ENGINEER_TOKEN_PREFIX, permits_safety_engineer_request,
+    HEAD_ADMIN_TOKEN_PREFIX, SYSTEM_ADMIN_TOKEN_PREFIX, permits_head_admin_request, permits_system_admin_request,
+)
 
 logger = logging.getLogger(__name__)
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -60,11 +68,14 @@ class CurrentUser:
     raw_claims: dict
     session_id: str | None = None
     token_hash: str | None = None
+    staff_account_id: str | None = None
 
 
 async def _resolve_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    *,
+    strict_session: bool = False,
 ) -> CurrentUser:
     settings = get_settings()
 
@@ -75,7 +86,10 @@ async def _resolve_current_user(
         or request.headers.get("X-User-Role")
         or request.headers.get("x-user-role")
     )
-    if roles_hdr and is_test_bypass_enabled(settings):
+    is_system_credential = credentials is not None and credentials.credentials.startswith(
+        (SYSTEM_ADMIN_TOKEN_PREFIX, HEAD_ADMIN_TOKEN_PREFIX, MANAGED_SUPPLIER_TOKEN_PREFIX, SAFETY_ENGINEER_TOKEN_PREFIX)
+    )
+    if not (strict_session or is_system_credential) and roles_hdr and is_test_bypass_enabled(settings):
         logger.warning("SECURITY: Test-header authentication bypass invoked for role(s): %s", roles_hdr)
         roles = [r.strip() for r in roles_hdr.split(",") if r.strip()]
         user_name = request.headers.get("X-User-Name") or request.headers.get("x-user-name") or request.headers.get("X-User-Username") or request.headers.get("x-user-username") or "test_user"
@@ -122,7 +136,6 @@ async def _resolve_current_user(
         from sqlalchemy import select
         from app.common.persistence.models import SupplierUserModel
         from app.database.session import AsyncSessionFactory
-        from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel, UserSessionModel
 
         session_token = token.removeprefix("supplier-db-token-")
         token_hash = hashlib.sha256(session_token.encode()).hexdigest()
@@ -130,20 +143,13 @@ async def _resolve_current_user(
         supplier_account = None
         session_row = None
         async with AsyncSessionFactory() as session:
-            session_row = (await session.execute(
-                select(UserSessionModel).where(
-                    UserSessionModel.token_hash == token_hash,
-                    UserSessionModel.is_active.is_(True),
-                    UserSessionModel.expires_at > now_utc,
-                    UserSessionModel.revoked_at.is_(None),
-                )
-            )).scalar_one_or_none()
+            session_row = await resolve_persisted_session(session, token_hash, "SUPPLIER", now_utc)
 
             if session_row is not None:
                 supplier_account = (await session.execute(
                     select(SupplierUserModel).where(SupplierUserModel.id == session_row.user_id)
                 )).scalar_one_or_none()
-            else:
+            elif not strict_session:
                 supplier_account = (
                     await session.execute(
                         select(SupplierUserModel).where(
@@ -157,13 +163,9 @@ async def _resolve_current_user(
 
             managed_account = None
             if supplier_account is not None:
-                managed_account = (await session.execute(
-                    select(UserAccountModel).where(
-                        UserAccountModel.username == supplier_account.username,
-                        UserAccountModel.role == "SUPPLIER",
-                        UserAccountModel.status == "ACTIVE",
-                    )
-                )).scalar_one_or_none()
+                managed_account = await supplier_directory_account(
+                    session, supplier_account.supplier_id, supplier_account.username,
+                )
         if supplier_account is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired or invalid")
         return CurrentUser(
@@ -178,7 +180,11 @@ async def _resolve_current_user(
 
     # Enterprise authentication alignment (R02): Staff database sessions are validated
     # against user_session in all environments (production, staging, dev, local).
-    if token.startswith("mock-jwt-db-user-") or token.startswith("db-session-") or token.startswith("staff-db-token-"):
+    system_token = token.startswith(SYSTEM_ADMIN_TOKEN_PREFIX)
+    head_token = token.startswith(HEAD_ADMIN_TOKEN_PREFIX)
+    supplier_team_token = token.startswith(MANAGED_SUPPLIER_TOKEN_PREFIX)
+    safety_token = token.startswith(SAFETY_ENGINEER_TOKEN_PREFIX)
+    if system_token or head_token or supplier_team_token or safety_token or token.startswith(("mock-jwt-db-user-", "db-session-", "staff-db-token-")):
         session_token = (
             token.removeprefix("mock-jwt-db-user-")
             .removeprefix("db-session-")
@@ -187,21 +193,14 @@ async def _resolve_current_user(
         from sqlalchemy import select
         from sqlalchemy.orm import selectinload
         from app.database.session import AsyncSessionFactory
-        from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel, UserSessionModel
+        from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel
 
         token_hash = hashlib.sha256(session_token.encode()).hexdigest()
         now_utc = datetime.now(timezone.utc)
         account = None
         session_row = None
         async with AsyncSessionFactory() as session:
-            session_row = (await session.execute(
-                select(UserSessionModel).where(
-                    UserSessionModel.token_hash == token_hash,
-                    UserSessionModel.is_active.is_(True),
-                    UserSessionModel.expires_at > now_utc,
-                    UserSessionModel.revoked_at.is_(None),
-                )
-            )).scalar_one_or_none()
+            session_row = await resolve_persisted_session(session, token_hash, "STAFF", now_utc)
 
             if session_row is not None:
                 result = await session.execute(
@@ -213,7 +212,7 @@ async def _resolve_current_user(
                     )
                 )
                 account = result.scalar_one_or_none()
-            else:
+            elif not strict_session and not (system_token or head_token or supplier_team_token or safety_token):
                 result = await session.execute(
                     select(UserAccountModel)
                     .options(selectinload(UserAccountModel.warehouse))
@@ -226,8 +225,62 @@ async def _resolve_current_user(
                 account = result.scalar_one_or_none()
                 if account and token_hash not in [h.strip() for h in (account.auth_token_hash or "").split(",") if h.strip()]:
                     account = None
+            if supplier_team_token and account:
+                if not session_row or account.role not in SUPPLIER_ROLES or not account.supplier_organization_id:
+                    raise HTTPException(status_code=401, detail="Supplier account is unavailable")
+                await require_eligible_supplier(session, account.supplier_organization_id)
         if account:
+            if safety_token or account.role == "SAFETY_ENGINEER":
+                if (not safety_token or not session_row or account.role != "SAFETY_ENGINEER"
+                        or not permits_safety_engineer_request(request.url.path, request.method)):
+                    raise HTTPException(403, "Safety Engineer access is restricted to HSE")
+                return CurrentUser(
+                    subject=account.employee_id, username=account.username, roles=["SAFETY_ENGINEER"],
+                    permissions=[], raw_claims={"employee_id": account.employee_id},
+                    session_id=str(session_row.id), token_hash=token_hash, staff_account_id=str(account.id),
+                )
+            if supplier_team_token:
+                permissions = account.page_permissions or {}
+                if not permits_managed_supplier_request(
+                    request.url.path, request.method, role=account.role, permissions=permissions,
+                ):
+                    raise HTTPException(status_code=403, detail="Supplier access is outside your assigned scope")
+                return CurrentUser(
+                    subject=account.employee_id, username=account.username, roles=["SUPPLIER"],
+                    permissions=_supplier_material_permissions(permissions),
+                    raw_claims={"supplier_id": str(account.supplier_organization_id), "supplier_role": account.role},
+                    session_id=str(session_row.id), token_hash=token_hash, staff_account_id=str(account.id),
+                )
+            if head_token or account.role == "HEAD_ADMIN":
+                if not head_token or account.role != "HEAD_ADMIN" or not permits_head_admin_request(request.url.path, request.method):
+                    raise HTTPException(status_code=403, detail="Business administration access is restricted")
+                return CurrentUser(
+                    subject=account.employee_id, username=account.username, roles=["HEAD_ADMIN"],
+                    permissions=[], raw_claims={"employee_id": account.employee_id},
+                    session_id=str(session_row.id), token_hash=token_hash, staff_account_id=str(account.id),
+                )
+            if system_token:
+                if (
+                    account.role != "SYSTEM_ADMIN" or account.system_admin_recovery_id is None
+                    or not permits_system_admin_request(request.url.path, request.method)
+                ):
+                    raise HTTPException(status_code=403, detail="System administration access is restricted")
+                return CurrentUser(
+                    subject=account.employee_id,
+                    username=account.username,
+                    roles=["SYSTEM_ADMIN"],
+                    permissions=[],
+                    raw_claims={"employee_id": account.employee_id},
+                    session_id=str(session_row.id),
+                    token_hash=token_hash,
+                    staff_account_id=str(account.id),
+                )
             role_key = account.role.strip().upper().replace(" ", "_")
+            if role_key in {"SITE_MANAGER", "SITE_ENGINEER"}:
+                from app.security.site_operations import permits_site_request
+
+                if not permits_site_request(role_key, request.url.path, request.method):
+                    raise HTTPException(403, "This action is outside your site role")
             role = {
                 "SUPER_ADMIN": "ADMIN",
                 "ADMIN_OFFICER": "ADMIN",
@@ -235,6 +288,8 @@ async def _resolve_current_user(
                 "PROCUREMENT_OFFICER": "PROCUREMENT",
                 "WAREHOUSE_MANAGER": "WAREHOUSE_MANAGER",
                 "WAREHOUSE_OPERATOR": "WAREHOUSE_OPERATOR",
+                "SITE_MANAGER": "ASSEMBLY_MANAGER",
+                "SITE_ENGINEER": "ASSEMBLY",
             }.get(role_key, role_key)
 
             perms = []
@@ -244,6 +299,8 @@ async def _resolve_current_user(
                 perms = _supplier_material_permissions(account.page_permissions or {})
             elif role == "WAREHOUSE_OPERATOR":
                 perms = ["warehouse:read", "warehouse:write", "storage:read", "putaway:execute", "pickup:execute"]
+            elif role_key == "SITE_MANAGER":
+                perms = ["material_request:read", "assembly:read"]
             elif role in ("ASSEMBLY", "ASSEMBLY_MANAGER"):
                 perms = ["material_request:create", "material_request:read", "assembly:read", "assembly:write"]
             elif role in ("DISPATCH", "DISPATCH_MANAGER"):
@@ -251,12 +308,42 @@ async def _resolve_current_user(
 
             claims = {
                 "employee_id": account.employee_id,
+                "account_role": account.role,
                 "assembly_unit_code": account.assembly_unit_code,
                 "applications": account.applications or [],
                 "warehouse_ref_id": str(account.warehouse_ref_id) if account.warehouse_ref_id else None,
                 "warehouse_code": account.warehouse.warehouse_code if account.warehouse else None,
                 "warehouse_name": account.warehouse.warehouse_name if account.warehouse else None,
             }
+            if role_key == "SITE_ENGINEER":
+                from app.modules.assembly.infrastructure.persistence.models import AssemblyUnitModel, SiteEngineerUnitAssignmentModel
+                async with AsyncSessionFactory() as scope_session:
+                    assignments = await scope_session.scalars(
+                        select(AssemblyUnitModel.unit_code)
+                        .join(SiteEngineerUnitAssignmentModel, SiteEngineerUnitAssignmentModel.assembly_unit_id == AssemblyUnitModel.id)
+                        .where(
+                            SiteEngineerUnitAssignmentModel.site_engineer_account_id == account.id,
+                            SiteEngineerUnitAssignmentModel.is_active.is_(True),
+                            AssemblyUnitModel.status == "ACTIVE",
+                            AssemblyUnitModel.project_id.is_not(None),
+                        )
+                    )
+                    codes = [code.strip().upper() for code in assignments]
+                    if request.url.path.startswith("/api/dispatches/"):
+                        from app.modules.dispatch.infrastructure.persistence.models import DispatchModel
+
+                        try:
+                            dispatch_id = UUID(request.url.path.split("/")[3])
+                        except ValueError:
+                            raise HTTPException(404, "Dispatch order not found") from None
+                        in_scope = await scope_session.scalar(select(DispatchModel.id).where(
+                            DispatchModel.id == dispatch_id,
+                            DispatchModel.dispatch_type == "SUPPLIER_FINISHED_GOODS",
+                            DispatchModel.assembly_unit_code.in_(codes),
+                        ))
+                        if in_scope is None:
+                            raise HTTPException(404, "Dispatch order not found")
+                claims["assigned_assembly_unit_codes"] = codes
             return CurrentUser(
                 subject=account.employee_id,
                 username=account.username,
@@ -265,10 +352,11 @@ async def _resolve_current_user(
                 raw_claims=claims,
                 session_id=str(session_row.id) if session_row else None,
                 token_hash=token_hash,
+                staff_account_id=str(account.id),
             )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired or invalid")
 
-    if settings.environment.lower() in ("local", "dev", "test", "development"):
+    if not strict_session and settings.environment.lower() in ("local", "dev", "test", "development"):
         if token == "mock-jwt-manager-token" and settings.environment.lower() == "test":
             return CurrentUser(
                 subject="manager",
@@ -495,6 +583,33 @@ async def _resolve_current_user(
 
     try:
         claims = await decode_and_validate(token)
+        # These account roles use persisted sessions for their request scope.
+        from sqlalchemy import func, or_, select
+        from app.database.session import AsyncSessionFactory
+        from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel
+
+        identities = {
+            value.strip().lower() for key in ("sub", "username", "employee_id")
+            if isinstance(value := claims.get(key), str) and value.strip()
+        }
+        account_ids = []
+        for identity in identities:
+            try:
+                account_ids.append(UUID(identity))
+            except ValueError:
+                continue
+        if identities:
+            async with AsyncSessionFactory() as session:
+                scoped_role = await session.scalar(select(UserAccountModel.role).where(
+                    UserAccountModel.role.in_(("SYSTEM_ADMIN", "SITE_MANAGER", "SITE_ENGINEER", "SAFETY_ENGINEER")),
+                    or_(
+                        UserAccountModel.id.in_(account_ids),
+                        func.lower(UserAccountModel.username).in_(identities),
+                        func.lower(UserAccountModel.employee_id).in_(identities),
+                    ),
+                ).limit(1))
+            if scoped_role is not None:
+                raise HTTPException(status_code=401, detail="Sign in again with your staff account")
         user = CurrentUser(
             subject=claims.get("sub", ""),
             username=claims.get("username", claims.get("sub", "")),
@@ -502,7 +617,7 @@ async def _resolve_current_user(
             permissions=claims.get("permissions", []),
             raw_claims=claims,
         )
-        if roles_hdr and is_test_bypass_enabled(settings):
+        if not strict_session and roles_hdr and is_test_bypass_enabled(settings):
             roles = [r.strip() for r in roles_hdr.split(",") if r.strip()]
             user_name = request.headers.get("X-User-Name") or request.headers.get("x-user-name") or request.headers.get("X-User-Username") or request.headers.get("x-user-username") or user.username
             user_id = request.headers.get("X-User-Id") or request.headers.get("x-user-id") or request.headers.get("X-User-Subject") or request.headers.get("x-user-subject") or user.subject
@@ -552,7 +667,24 @@ async def get_current_user(
     """Resolve the request user and expose it to request-scoped middleware."""
     user = await _resolve_current_user(request, credentials)
     request.state.audit_user = user
+    if user.staff_account_id is None or user.roles not in (["SYSTEM_ADMIN"], ["HEAD_ADMIN"], ["SAFETY_ENGINEER"]):
+        reject_reserved_roles(user.roles)
     return user
+
+
+async def get_verified_document_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+) -> CurrentUser:
+    user = await _resolve_current_user(request, credentials, strict_session=True)
+    request.state.audit_user = user
+    reject_reserved_roles(user.roles)
+    return user
+
+
+def reject_reserved_roles(roles: list[str]) -> None:
+    if any(is_reserved_administrative_role(role) or role.strip().upper().replace("-", "_").replace(" ", "_") == "SAFETY_ENGINEER" for role in roles):
+        raise HTTPException(status_code=403, detail="This account role is not enabled")
 
 
 def require_permission(*permissions: str):

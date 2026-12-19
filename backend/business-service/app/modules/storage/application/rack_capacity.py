@@ -13,6 +13,12 @@ from app.modules.warehouse.infrastructure.persistence.models import WarehouseBin
 from app.modules.storage.infrastructure.persistence.models import StorageLocationModel, InventoryLocationBalanceModel
 
 
+def _capacity_uom_compatible(capacity_uom: str, material_uom: str) -> bool:
+    capacity = str(capacity_uom or "PCS").strip().upper()
+    material = str(material_uom or capacity).strip().upper()
+    return capacity == material or (capacity, material) in {("PCS", "SET"), ("SET", "PCS")}
+
+
 def install_rack_capacity(connection):
     """Idempotent schema initialization, shared by Alembic and local startup."""
     from sqlalchemy import inspect, text
@@ -86,7 +92,9 @@ def _install_sqlite(c):
             parts.append(f"SELECT CASE WHEN NEW.quantity < 0 OR NEW.available_quantity < 0 OR NEW.available_quantity > NEW.quantity THEN RAISE(ABORT, 'Rack inventory quantity cannot be negative or over-available') END;")
             # Enforce the rack's configured UOM on new/increased stock.
             changed = "1" if operation == "INSERT" else "NEW.quantity > OLD.quantity OR NEW.storage_location_id <> OLD.storage_location_id"
-            parts.append(f"SELECT CASE WHEN ({changed}) AND {_rack('NEW')} IS NOT NULL AND upper(NEW.uom) <> (SELECT upper(capacity_uom) FROM warehouse_rack WHERE id={_rack('NEW')}) THEN RAISE(ABORT, 'Material UOM does not match the rack capacity UOM') END;")
+            rack_uom = f"(SELECT upper(capacity_uom) FROM warehouse_rack WHERE id={_rack('NEW')})"
+            mismatch = f"upper(NEW.uom) <> {rack_uom} AND NOT (upper(NEW.uom) IN ('PCS','SET') AND {rack_uom} IN ('PCS','SET'))"
+            parts.append(f"SELECT CASE WHEN ({changed}) AND {_rack('NEW')} IS NOT NULL AND ({mismatch}) THEN RAISE(ABORT, 'Material UOM does not match the rack capacity UOM') END;")
             parts.append(f"SELECT CASE WHEN ({changed}) AND {_rack('NEW')} IS NOT NULL AND (SELECT upper(capacity_uom) FROM warehouse_rack WHERE id={_rack('NEW')}) IN ('PCS','BOX','SET','BUNDLE','EA') AND NEW.quantity <> CAST(NEW.quantity AS INTEGER) THEN RAISE(ABORT, 'This rack UOM requires whole quantities') END;")
         if operation != "INSERT":
             parts += [f"UPDATE warehouse_rack SET occupied_quantity=occupied_quantity-OLD.quantity WHERE id={_rack('OLD')};",
@@ -118,7 +126,7 @@ def _install_postgres(c):
       IF TG_OP <> 'DELETE' THEN
         SELECT r.id, r.capacity_uom INTO new_rack, new_capacity_uom FROM warehouse_rack r JOIN warehouse_bin b ON b.zone_id=r.zone_id AND upper(b.rack)=upper(r.rack_code) JOIN storage_location l ON l.bin_id=b.id WHERE l.id=NEW.storage_location_id;
         IF NEW.quantity < 0 OR NEW.available_quantity < 0 OR NEW.available_quantity > NEW.quantity THEN RAISE EXCEPTION 'Rack inventory quantity cannot be negative or over-available'; END IF;
-        IF new_rack IS NOT NULL AND (TG_OP='INSERT' OR NEW.quantity>OLD.quantity OR NEW.storage_location_id<>OLD.storage_location_id) AND upper(NEW.uom)<>upper(new_capacity_uom) THEN RAISE EXCEPTION 'Material UOM % does not match rack capacity UOM %',NEW.uom,new_capacity_uom; END IF;
+        IF new_rack IS NOT NULL AND (TG_OP='INSERT' OR NEW.quantity>OLD.quantity OR NEW.storage_location_id<>OLD.storage_location_id) AND upper(NEW.uom)<>upper(new_capacity_uom) AND NOT (upper(NEW.uom) IN ('PCS','SET') AND upper(new_capacity_uom) IN ('PCS','SET')) THEN RAISE EXCEPTION 'Material UOM % does not match rack capacity UOM %',NEW.uom,new_capacity_uom; END IF;
         IF new_rack IS NOT NULL AND (TG_OP='INSERT' OR NEW.quantity>OLD.quantity OR NEW.storage_location_id<>OLD.storage_location_id) AND upper(new_capacity_uom) IN ('PCS','BOX','SET','BUNDLE','EA') AND NEW.quantity<>trunc(NEW.quantity) THEN RAISE EXCEPTION 'Rack UOM % requires whole quantities',new_capacity_uom; END IF;
       END IF;
       PERFORM id FROM warehouse_rack WHERE (old_rack IS NOT NULL AND id=old_rack) OR (new_rack IS NOT NULL AND id=new_rack) ORDER BY id FOR UPDATE;
@@ -171,12 +179,12 @@ async def validate_rack_capacity(session, bin_model, quantity, uom=None):
         raise HTTPException(422, "Invalid quantity")
     rack_uom = str(rack.capacity_uom or "PCS").strip().upper()
     incoming_uom = str(uom or rack_uom).strip().upper()
-    if incoming_uom != rack_uom:
+    if not _capacity_uom_compatible(rack_uom, incoming_uom):
         raise HTTPException(422, f"This rack accepts only {rack_uom}; the material uses {incoming_uom}")
     if qty_dec <= 0:
         raise HTTPException(422, "Rack quantity must be greater than zero")
-    if rack_uom in {"PCS", "BOX", "SET", "BUNDLE", "EA"} and qty_dec != qty_dec.to_integral_value():
-        raise HTTPException(422, f"Rack UOM {rack_uom} requires whole quantities")
+    if (rack_uom in {"PCS", "BOX", "SET", "BUNDLE", "EA"} or incoming_uom in {"PCS", "SET"}) and qty_dec != qty_dec.to_integral_value():
+        raise HTTPException(422, f"Rack UOM {rack_uom} and material UOM {incoming_uom} require whole quantities")
     remaining = Decimal(rack.maximum_capacity) - Decimal(rack.occupied_quantity or 0)
     if qty_dec > remaining:
         raise HTTPException(409, f"Rack capacity exceeded. Only {remaining.normalize():f} {rack_uom} can be stored.")

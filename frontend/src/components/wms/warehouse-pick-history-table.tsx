@@ -1,3 +1,5 @@
+import { displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { formatIstDateTime } from "@/lib/ist-date-time";
 import { useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -57,7 +59,7 @@ const formatDateTime = (value?: string | null) => {
   const normalized = value.includes("T") ? value : value.replace(" ", "T");
   const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
   const parsed = new Date(hasTimezone ? normalized : `${normalized}Z`);
-  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
+  return Number.isNaN(parsed.getTime()) ? value : formatIstDateTime(parsed);
 };
 
 const compactLocation = (value?: string | null) => {
@@ -135,8 +137,8 @@ export function WarehousePickHistoryTable({
           String(t.task_number || "").toLowerCase().includes(q) ||
           String(t.assembly_order_number || "").toLowerCase().includes(q) ||
           String(t.assembly_unit_code || "").toLowerCase().includes(q) ||
-          String(t.material_name || "").toLowerCase().includes(q) ||
-          String(t.material_code || "").toLowerCase().includes(q) ||
+          matchesMaterialDisplay(t.material_name, q) ||
+          matchesMaterialDisplay(t.material_code, q) ||
           taskLocations(t).some((location) => location.location_code.toLowerCase().includes(q)) ||
           String(t.confirmation?.confirmed_by || "").toLowerCase().includes(q) ||
           String(t.batch_number || "").toLowerCase().includes(q);
@@ -290,7 +292,7 @@ export function WarehousePickHistoryTable({
               <option value="ALL">All Materials ({materialOptions.length})</option>
               {materialOptions.map((m) => (
                 <option key={m.code} value={m.code}>
-                  {m.name} ({m.code})
+                  {m.name} ({displayMaterialCode(m.code)})
                 </option>
               ))}
             </select>
@@ -472,11 +474,11 @@ export function WarehousePickHistoryTable({
                   {/* Material */}
                   <td className="px-3.5 py-3.5">
                     <span className="block font-bold text-foreground">
-                      {task.material_name || task.material_code || "—"}
+                      {displayMaterialCode(task.material_name || task.material_code || "—")}
                     </span>
                     {task.material_name && task.material_code && (
                       <span className="block font-mono text-[11px] text-muted-foreground mt-0.5">
-                        {task.material_code}
+                        {displayMaterialCode(task.material_code)}
                       </span>
                     )}
                   </td>

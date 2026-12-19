@@ -1,4 +1,5 @@
 import QRCode from "qrcode";
+import { displayMaterialCode } from "@/lib/material-code-display";
 import type {
   AssemblyFinishedGoodsTraceability,
   AssemblyFinishedGoodsTraceabilityMaterial as Material,
@@ -15,7 +16,7 @@ export const ORIGINAL_QR_OPTIONS = {
 
 export function hasOriginalMaterialQr(material: Material): boolean {
   return Boolean(
-    material.grn_batch_id &&
+    (material.grn_batch_id || material.component_putaway_id) &&
     material.batch_number &&
     material.original_qr_identity &&
     typeof material.original_qr_payload === "string" &&
@@ -45,6 +46,7 @@ export function originalQrPrintSet(data: AssemblyFinishedGoodsTraceability) {
     if (
       previous &&
       (previous.grn_batch_id !== material.grn_batch_id ||
+        previous.grn_reference.grn_id !== material.grn_reference.grn_id ||
         previous.batch_number !== material.batch_number ||
         previous.material_code !== material.material_code ||
         previous.original_qr_payload !== material.original_qr_payload)
@@ -132,7 +134,9 @@ export async function printOriginalMaterialQrs(materials: Material[], warning = 
       card.appendChild(heading);
       for (const [label, value] of [
         ["Material Name", material.material_name],
-        ["Material Code", material.material_code],
+        ["Material Code", displayMaterialCode(material.material_code)],
+        ["Parent Material", displayMaterialCode(material.genealogy?.source_package_code)],
+        ["ASN", material.genealogy?.asn_number],
         ["GRN Batch", material.batch_number],
         [
           "GRN Reference",
@@ -140,6 +144,7 @@ export async function printOriginalMaterialQrs(materials: Material[], warning = 
         ],
         ["Original QR Identity", material.original_qr_identity],
       ]) {
+        if (value == null) continue;
         const line = doc.createElement("p");
         line.textContent = `${label}: ${value}`;
         card.appendChild(line);

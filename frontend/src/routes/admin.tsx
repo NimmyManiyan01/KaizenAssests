@@ -1,3 +1,4 @@
+import { formatIstDate, formatIstTime, istDateKey, shiftIstDay } from "@/lib/ist-date-time";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -39,12 +40,13 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import adminDashboardHero from "@/assets/admin-dashboard-hero.png";
 import { api } from "@/lib/api-client";
-import { requireRole } from "@/lib/auth-utils";
+import { isHeadAdmin, isSystemAdmin, requireRole } from "@/lib/auth-utils";
+import { SystemAdminWorkspace } from "@/components/admin/system-admin-workspace";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/admin")({
-  beforeLoad: () => requireRole(["ADMIN", "SUPERUSER", "SUPER_ADMIN"]),
-  component: AdminRoute,
+  beforeLoad: () => requireRole(["ADMIN", "HEAD_ADMIN", "SUPERUSER", "SUPER_ADMIN", "SYSTEM_ADMIN"]),
+  component: AdminWorkspaceRoute,
 });
 
 type OverviewUser = {
@@ -135,7 +137,16 @@ function initials(name?: string | null) {
   return (name || "U").trim().split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("");
 }
 
+function AdminWorkspaceRoute() {
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
+  if (!mounted) return null;
+  return isSystemAdmin() ? <SystemAdminWorkspace /> : <AdminRoute />;
+}
+
 function AdminRoute() {
+  const headAdmin = isHeadAdmin();
+  const activityLabel = headAdmin ? "Operational activity" : "Audit log";
   const [overview, setOverview] = useState<Overview | null>(null);
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [loading, setLoading] = useState(true);
@@ -178,14 +189,13 @@ function AdminRoute() {
   const activityByDay = useMemo(() => {
     const now = new Date();
     return Array.from({ length: 7 }, (_, index) => {
-      const date = new Date(now);
-      date.setDate(now.getDate() - (6 - index));
-      const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+      const date = shiftIstDay(now, index - 6);
+      const key = istDateKey(date);
       const count = events.filter((event) => {
         const stamp = timestampOf(event);
-        return stamp && `${stamp.getFullYear()}-${stamp.getMonth()}-${stamp.getDate()}` === key;
+        return stamp && istDateKey(stamp) === key;
       }).length;
-      return { key, day: date.toLocaleDateString(undefined, { weekday: "short" }), events: count };
+      return { key, day: formatIstDate(date, { weekday: "short" }), events: count };
     });
   }, [events]);
 
@@ -223,23 +233,13 @@ function AdminRoute() {
       actions: [{ label: "Manage user accounts", to: "/admin/users" }],
     },
     {
-      title: "Audit and security",
-      description: "Review sign-ins and changes made across the application.",
+      title: headAdmin ? "Operational activity" : "Audit and security",
+      description: headAdmin ? "Review recorded activity across warehouse operations." : "Review sign-ins and changes made across the application.",
       icon: ShieldCheck,
       tone: "bg-violet-50 text-violet-700",
       actions: [
-        { label: "Audit log", to: "/admin/audit" },
+        { label: activityLabel, to: "/admin/audit" },
         { label: "Activity monitoring", to: "/admin/operations" },
-      ],
-    },
-    {
-      title: "Supplier management",
-      description: "Review supplier profiles, accounts, and operational activity.",
-      icon: Building2,
-      tone: "bg-emerald-50 text-emerald-700",
-      actions: [
-        { label: "Supplier directory", to: "/admin/suppliers" },
-        { label: "Supplier access", to: "/admin/users" },
       ],
     },
     {
@@ -249,9 +249,11 @@ function AdminRoute() {
       tone: "bg-amber-50 text-amber-700",
       actions: [
         { label: "Monitoring overview", to: "/admin/operations" },
-        { label: "Gate dashboard", to: "/gate-dashboard" },
-        { label: "GRN dashboard", to: "/grn?tab=dashboard" },
-        { label: "Warehouse dashboard", to: "/inventory?tab=dashboard" },
+        ...(!headAdmin ? [
+          { label: "Gate dashboard", to: "/gate-dashboard" },
+          { label: "GRN dashboard", to: "/grn?tab=dashboard" },
+          { label: "Warehouse dashboard", to: "/inventory?tab=dashboard" },
+        ] : []),
       ],
     },
   ];
@@ -267,15 +269,15 @@ function AdminRoute() {
           <div className="relative flex min-h-[270px] flex-col gap-5 p-6 sm:min-h-[300px] sm:p-8 lg:flex-row lg:items-center lg:justify-between">
             <div className="dashboard-title-card max-w-2xl">
               <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/50 bg-blue-700/65 px-3 py-1 text-xs font-semibold uppercase tracking-[0.12em] text-white">
-                <ShieldCheck className="h-4 w-4 text-white" /> System administration
+                <ShieldCheck className="h-4 w-4 text-white" /> {headAdmin ? "Business administration" : "System administration"}
               </div>
               <h1 className="text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">Administration overview</h1>
               <p className="mt-2 max-w-xl text-sm leading-6 text-[#111111] sm:text-base">A live view of people, operational workspaces, and activity across your organization.</p>
-              <p className="mt-4 flex items-center gap-2 text-xs text-[#111111]"><Clock3 className="h-3.5 w-3.5 text-[#111111]" />{refreshedAt ? `Updated ${refreshedAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Loading current data"}</p>
+              <p className="mt-4 flex items-center gap-2 text-xs text-[#111111]"><Clock3 className="h-3.5 w-3.5 text-[#111111]" />{refreshedAt ? `Updated ${formatIstTime(refreshedAt, { hour: "numeric", minute: "2-digit" })}` : "Loading current data"}</p>
             </div>
             <div className="admin-dashboard-actions flex flex-wrap items-center gap-2">
               <Button variant="outline" className="h-10 w-10 border-white/50 bg-slate-900/35 px-0 text-white hover:bg-slate-900/55 hover:text-white" aria-label="Reload administration data" title="Reload administration data" onClick={() => void load(true)} disabled={loading}><RefreshCw className={`h-4 w-4 text-white ${loading ? "animate-spin" : ""}`} /></Button>
-              <Button asChild variant="outline" className="border-white/50 bg-slate-900/35 text-white hover:bg-slate-900/55 hover:text-white"><Link to="/admin/audit"><FileText className="mr-2 h-4 w-4 text-white" />Audit log</Link></Button>
+              <Button asChild variant="outline" className="border-white/50 bg-slate-900/35 text-white hover:bg-slate-900/55 hover:text-white"><Link to="/admin/audit"><FileText className="mr-2 h-4 w-4 text-white" />{activityLabel}</Link></Button>
               <Button asChild><Link to="/admin/users"><Users className="mr-2 h-4 w-4" />Manage users<ArrowRight className="ml-2 h-4 w-4" /></Link></Button>
             </div>
           </div>
@@ -293,11 +295,11 @@ function AdminRoute() {
                     const category = label === "Total users" || label === "Active users" ? /user|auth|access/i : label === "Gate entries" ? /gate/i : label === "Goods receipts" ? /grn|receiv/i : label === "Assembly orders" ? /assembly/i : /warehouse|inventory/i;
                     const count = events.filter((event) => {
                       const stamp = timestampOf(event);
-                      return stamp && `${stamp.getFullYear()}-${stamp.getMonth()}-${stamp.getDate()}` === day.key && (!category || category.test(`${event.module || ""} ${event.action || ""} ${event.target || ""}`));
+                      return stamp && istDateKey(stamp) === day.key && (!category || category.test(`${event.module || ""} ${event.action || ""} ${event.target || ""}`));
                     }).length;
                     const series = activityByDay.map((item) => events.filter((event) => {
                       const stamp = timestampOf(event);
-                      return stamp && `${stamp.getFullYear()}-${stamp.getMonth()}-${stamp.getDate()}` === item.key && (!category || category.test(`${event.module || ""} ${event.action || ""} ${event.target || ""}`));
+                      return stamp && istDateKey(stamp) === item.key && (!category || category.test(`${event.module || ""} ${event.action || ""} ${event.target || ""}`));
                     }).length);
                     const maxEvents = Math.max(1, ...series);
                     return <span key={day.key} title={`${day.day}: ${count} events`} className="w-1.5 rounded-t-sm bg-current transition-opacity" style={{ height: `${count ? Math.max(5, count / maxEvents * 40) : 3}px`, opacity: count ? 0.45 + index * 0.07 : 0.16 }} />;
@@ -386,7 +388,7 @@ function AdminRoute() {
                 const stamp = timestampOf(event);
                 const failed = (event.result || "").toLowerCase() === "failed" || (event.result || "").toLowerCase() === "failure";
                 const target = event.target || event.target_reference || event.request_path;
-                return <div key={event.id || `${event.action}-${index}`} className="relative flex gap-3 pb-5 last:pb-0"><div className="relative flex w-9 shrink-0 justify-center"><span className={`z-10 flex h-8 w-8 items-center justify-center rounded-full ${failed ? "bg-red-50 text-red-600" : "bg-blue-50 text-blue-700"}`}>{failed ? <XCircle className="h-4 w-4" /> : <Activity className="h-4 w-4" />}</span>{index < Math.min(events.length, 6) - 1 && <span className="absolute top-8 h-full w-px bg-slate-200" />}</div><div className="min-w-0 flex-1 pt-0.5"><div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1"><p className="truncate text-sm font-semibold text-slate-800">{eventLabel(event)}</p><span className="shrink-0 text-[11px] text-slate-400">{stamp ? stamp.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : ""}</span></div><p className="mt-1 truncate text-xs text-slate-500">{event.actor_username || "System"}<span className="mx-1.5 text-slate-300">·</span>{event.module || "Application"}{target ? <><span className="mx-1.5 text-slate-300">·</span>{target}</> : null}</p></div></div>;
+                return <div key={event.id || `${event.action}-${index}`} className="relative flex gap-3 pb-5 last:pb-0"><div className="relative flex w-9 shrink-0 justify-center"><span className={`z-10 flex h-8 w-8 items-center justify-center rounded-full ${failed ? "bg-red-50 text-red-600" : "bg-blue-50 text-blue-700"}`}>{failed ? <XCircle className="h-4 w-4" /> : <Activity className="h-4 w-4" />}</span>{index < Math.min(events.length, 6) - 1 && <span className="absolute top-8 h-full w-px bg-slate-200" />}</div><div className="min-w-0 flex-1 pt-0.5"><div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1"><p className="truncate text-sm font-semibold text-slate-800">{eventLabel(event)}</p><span className="shrink-0 text-[11px] text-slate-400">{stamp ? formatIstTime(stamp, { hour: "numeric", minute: "2-digit" }) : ""}</span></div><p className="mt-1 truncate text-xs text-slate-500">{event.actor_username || "System"}<span className="mx-1.5 text-slate-300">·</span>{event.module || "Application"}{target ? <><span className="mx-1.5 text-slate-300">·</span>{target}</> : null}</p></div></div>;
               })}
               {!events.length && !loading && <div className="flex min-h-48 flex-col items-center justify-center text-center"><div className="rounded-full bg-slate-100 p-3 text-slate-400"><ClipboardList className="h-5 w-5" /></div><p className="mt-3 text-sm font-medium text-slate-700">No audit events available</p><p className="mt-1 max-w-xs text-xs text-slate-500">User sign-ins and actions will appear here when recorded.</p></div>}
               {loading && !events.length && <div className="space-y-4 py-2">{Array.from({ length: 4 }, (_, index) => <div key={index} className="flex animate-pulse gap-3"><span className="h-8 w-8 rounded-full bg-slate-100" /><span className="flex-1"><span className="block h-3 w-3/4 rounded bg-slate-100" /><span className="mt-2 block h-2.5 w-1/2 rounded bg-slate-100" /></span></div>)}</div>}

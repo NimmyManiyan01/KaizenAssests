@@ -1,3 +1,4 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { hasRole } from "@/lib/auth-utils";
 import { createFileRoute, redirect } from "@tanstack/react-router";
@@ -537,7 +538,7 @@ function DispatchLoadingPage() {
                     >
                       <div className="font-mono font-bold text-primary text-xs flex items-center gap-1.5">
                         <Box className="size-3.5" />{" "}
-                        {item.material_code || item.material_name || `Package ${idx + 1}`} (
+                        {displayMaterialCode(item.material_code || item.material_name || `Package ${idx + 1}`)} (
                         {item.quantity_packed || 0} {item.uom || "Units"})
                       </div>
                       <span

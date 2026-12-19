@@ -1,3 +1,4 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -26,6 +27,20 @@ import { cn } from "@/lib/utils";
 
 export type QrScanResultData = {
   qr_id: string;
+  qr_payload?: string | null;
+  identity_kind?: "PARENT" | "CHILD" | null;
+  component_name?: string | null;
+  component_quantity?: number | null;
+  component_uom?: string | null;
+  received_quantity_uom?: string | null;
+  accepted_quantity_uom?: string | null;
+  damaged_quantity_uom?: string | null;
+  rejected_quantity_uom?: string | null;
+  damaged_component_quantity?: number;
+  damaged_component_uom?: string;
+  damaged_components?: { name: string; qr_payload: string; quantity: number; uom: string }[];
+  parent_qr?: string | null;
+  child_qrs?: string[] | null;
   grn_number: string;
   po_number: string;
   material_code: string;
@@ -77,7 +92,11 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const isDamaged = data.stock_status === "QUARANTINED" || data.damaged_quantity > 0;
+  const isQuarantined = data.stock_status === "QUARANTINED";
+  const damagedComponentQuantity = data.damaged_component_quantity || 0;
+  const isDamaged = isQuarantined || data.damaged_quantity > 0 || damagedComponentQuantity > 0;
+  const isAvailable = data.stock_status.startsWith("AVAILABLE") ||
+    (data.stock_status === "RECEIPT_POSTED" && data.accepted_quantity > 0);
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
@@ -99,21 +118,23 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
                   <span className="font-mono text-sm font-black text-primary px-2.5 py-0.5 rounded-lg bg-primary-soft border border-primary/20">
                     {data.qr_id}
                   </span>
-                  <h2 className="text-lg font-bold text-foreground">{data.material_name}</h2>
+                  <h2 className="text-lg font-bold text-foreground">{displayMaterialCode(data.material_name)}</h2>
                   <span
                     className={cn(
                       "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-bold border",
-                      data.stock_status === "AVAILABLE"
+                      isAvailable
                         ? "bg-success-soft text-success border-success/30"
                         : "bg-danger-soft text-destructive border-destructive/30",
                     )}
                   >
-                    {data.stock_status === "AVAILABLE" ? (
+                    {isAvailable ? (
                       <CheckCircle2 className="size-3" />
                     ) : (
                       <AlertTriangle className="size-3" />
                     )}
-                    {data.stock_status}
+                    {damagedComponentQuantity > 0 && isAvailable
+                      ? "AVAILABLE · COMPONENT DAMAGE"
+                      : data.stock_status}
                   </span>
                   <span className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-bold bg-primary-soft text-primary border border-primary/20">
                     <ShieldCheck className="size-3" />
@@ -171,12 +192,24 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
               <FileText className="size-3.5 text-primary" />
               Reference & Supplier Details
             </h3>
+            {data.parent_qr != null && <div className="mb-3 space-y-2 text-xs">
+              <p className="break-all"><strong>Original Parent QR:</strong> {data.parent_qr}</p>
+              {!!data.child_qrs?.length && <details>
+                <summary className="cursor-pointer font-semibold">Registered Child QRs ({data.child_qrs.length})</summary>
+                <ul className="mt-1 max-h-40 space-y-1 overflow-auto break-all font-mono">
+                  {data.child_qrs.map((qr) => <li key={qr}>{qr}</li>)}
+                </ul>
+              </details>}
+            </div>}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
               <div className="space-y-0.5">
                 <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">
                   QR / Stock ID
                 </span>
                 <div className="font-mono font-bold text-foreground break-all">{data.qr_id}</div>
+                {data.identity_kind && <div className="mt-1 text-[10px] font-semibold text-primary">
+                  {displayMaterialCode(data.identity_kind === "PARENT" ? "Parent QR · Main package" : `Child QR · ${data.component_name || data.material_name}`)}
+                </div>}
               </div>
               <div className="space-y-0.5">
                 <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">
@@ -213,7 +246,7 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
                   Warehouse
                 </span>
                 <div className="font-medium text-foreground">
-                  {data.warehouse_name || "Main Warehouse"}
+                  {data.warehouse_name || (data.parent_qr ? "—" : "Main Warehouse")}
                 </div>
               </div>
               <div className="space-y-0.5">
@@ -244,7 +277,7 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
                 <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">
                   Material Code
                 </span>
-                <div className="font-mono font-bold text-foreground">{data.material_code}</div>
+                <div className="font-mono font-bold text-foreground">{displayMaterialCode(data.material_code)}</div>
               </div>
               <div className="space-y-0.5">
                 <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">
@@ -323,14 +356,14 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
               <Layers className="size-3.5 text-primary" />
               Received & Quality Quantities
             </h3>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
               <div className="p-3 rounded-xl bg-muted/20 border border-border/50">
                 <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider block">
                   Received Qty
                 </span>
                 <div className="font-mono text-base font-extrabold text-foreground mt-0.5">
                   {data.received_quantity}{" "}
-                  <span className="text-xs font-medium text-muted-foreground">{data.uom}</span>
+                  <span className="text-xs font-medium text-muted-foreground">{data.received_quantity_uom || data.uom}</span>
                 </div>
               </div>
 
@@ -339,7 +372,7 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
                   Accepted Qty
                 </span>
                 <div className="font-mono text-base font-extrabold text-success mt-0.5">
-                  {data.accepted_quantity} <span className="text-xs font-medium">{data.uom}</span>
+                  {data.accepted_quantity} <span className="text-xs font-medium">{data.accepted_quantity_uom || data.uom}</span>
                 </div>
               </div>
 
@@ -352,10 +385,22 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
                 )}
               >
                 <span className="text-[10px] font-bold uppercase tracking-wider block">
-                  Damaged Qty
+                  Damaged Package Qty
                 </span>
                 <div className="font-mono text-base font-extrabold mt-0.5">
-                  {data.damaged_quantity} <span className="text-xs font-medium">{data.uom}</span>
+                  {data.damaged_quantity} <span className="text-xs font-medium">{data.damaged_quantity_uom || data.uom}</span>
+                </div>
+              </div>
+
+              <div className={cn(
+                "p-3 rounded-xl border",
+                damagedComponentQuantity > 0
+                  ? "bg-danger-soft border-destructive/30 text-destructive"
+                  : "bg-muted/20 border-border/50 text-muted-foreground",
+              )}>
+                <span className="text-[10px] font-bold uppercase tracking-wider block">Damaged Component Qty</span>
+                <div className="font-mono text-base font-extrabold mt-0.5">
+                  {damagedComponentQuantity} <span className="text-xs font-medium">{data.damaged_component_uom || "PCS"}</span>
                 </div>
               </div>
 
@@ -365,10 +410,24 @@ export function QRScanResultModal({ isOpen, onClose, data, onPrint }: QRScanResu
                 </span>
                 <div className="font-mono text-base font-extrabold text-foreground mt-0.5">
                   {data.rejected_quantity || 0}{" "}
-                  <span className="text-xs font-medium text-muted-foreground">{data.uom}</span>
+                  <span className="text-xs font-medium text-muted-foreground">{data.rejected_quantity_uom || data.uom}</span>
                 </div>
               </div>
             </div>
+            {!!data.damaged_components?.length && (
+              <div className="rounded-xl border border-destructive/20 bg-danger-soft/30 p-3 text-xs">
+                <p className="mb-2 font-bold text-destructive">Damaged Material Master Child QR</p>
+                <ul className="space-y-1.5">
+                  {data.damaged_components.map((component) => (
+                    <li key={component.qr_payload} className="flex flex-wrap justify-between gap-x-3 gap-y-1">
+                      <span className="font-semibold">{component.name}</span>
+                      <span className="font-mono break-all">{component.qr_payload}</span>
+                      <span>{component.quantity} {component.uom}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
 
           {/* Section 4: Dynamic Summary Callout Box */}

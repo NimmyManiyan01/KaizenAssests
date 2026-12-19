@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import List
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sqlalchemy import CheckConstraint, Integer, func, text
@@ -157,6 +157,20 @@ class WarehouseBinModel(Base):
 
 class UserAccountModel(Base):
     __tablename__ = "user_account"
+    __table_args__ = (
+        CheckConstraint(
+            "(role IN ('SUPPLIER_ADMIN', 'SUPPLIER_USER')) = (supplier_organization_id IS NOT NULL)",
+            name="managed_supplier_binding",
+        ),
+        Index(
+            "uq_user_account_primary_supplier_admin", "supplier_organization_id", unique=True,
+            postgresql_where=text("role = 'SUPPLIER_ADMIN'"), sqlite_where=text("role = 'SUPPLIER_ADMIN'"),
+        ),
+        Index(
+            "uq_user_account_primary_site_manager", "role", unique=True,
+            postgresql_where=text("role = 'SITE_MANAGER'"), sqlite_where=text("role = 'SITE_MANAGER'"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
     warehouse_ref_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -171,6 +185,15 @@ class UserAccountModel(Base):
     email: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     role: Mapped[str] = mapped_column(String(64), nullable=False, default="Warehouse Operator")
+    created_by_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID, ForeignKey("user_account.id", name="fk_user_account_creator", ondelete="RESTRICT"),
+    )
+    system_admin_recovery_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID, ForeignKey("user_account.id", name="fk_user_account_sys_recovery", ondelete="RESTRICT"),
+    )
+    supplier_organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID, ForeignKey("supplier.id", name="fk_user_account_supplier_org", ondelete="RESTRICT"), index=True,
+    )
     shift_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     assembly_unit_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     applications: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=lambda: ["WMS"])
@@ -247,4 +270,15 @@ class UserSessionModel(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False, index=True)
+
+
+class StaffRefreshTokenModel(Base):
+    __tablename__ = "staff_refresh_token"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        GUID, ForeignKey("user_session.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

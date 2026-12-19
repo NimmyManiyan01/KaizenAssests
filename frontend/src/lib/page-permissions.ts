@@ -78,6 +78,8 @@ export const ROLE_PAGES: Record<string, PermissionPage[]> = {
   ],
 };
 
+ROLE_PAGES.SITE_MANAGER = [...(ROLE_PAGES.ASSEMBLY_MANAGER ?? [])];
+
 for (const pages of Object.values(ROLE_PAGES)) {
   pages.push({ key: "/reports", label: "Reports & Analytics" });
 }

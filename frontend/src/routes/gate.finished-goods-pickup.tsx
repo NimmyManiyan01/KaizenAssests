@@ -1,3 +1,4 @@
+import { formatIstDateTime } from "@/lib/ist-date-time";
 import { useSearch, createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { AppShell, StatusBadge } from "@/components/wms/app-shell";
@@ -69,7 +70,7 @@ function FinishedGoodsPickupGatePage() {
         documents_verified: true,
       });
       toast.success(`${result.request_number} exited successfully`, {
-        description: `Exit recorded at ${new Date(result.exited_at).toLocaleString()}.`,
+        description: `Exit recorded at ${formatIstDateTime(result.exited_at)}.`,
       });
       setExitOpen(false);
       setExitPass("");
@@ -278,7 +279,7 @@ function FinishedGoodsPickupGatePage() {
                   <p><span className="text-muted-foreground">Status:</span> {exitDetails.status}</p>
                   <p><span className="text-muted-foreground">Vehicle:</span> {exitDetails.vehicle_number}</p>
                   <p><span className="text-muted-foreground">Driver:</span> {exitDetails.driver_name}</p>
-                  <p className="sm:col-span-2"><span className="text-muted-foreground">Entry:</span> {exitDetails.entered_at ? new Date(exitDetails.entered_at).toLocaleString() : "—"}</p>
+                  <p className="sm:col-span-2"><span className="text-muted-foreground">Entry:</span> {exitDetails.entered_at ? formatIstDateTime(exitDetails.entered_at) : "—"}</p>
                 </Card>
               )}
               {exitDetails && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={exitDocs} onChange={(e) => setExitDocs(e.target.checked)} /> Packing list and dispatch documents verified</label>}

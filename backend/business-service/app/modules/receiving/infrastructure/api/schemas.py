@@ -380,6 +380,7 @@ class DamageEvidenceResponse(ApiModel):
 class RejectedSubMaterial(ApiModel):
     package_number: int = Field(ge=1)
     code: str = Field(min_length=1, max_length=256)
+    qr_payload: str | None = Field(default=None, min_length=1, max_length=8192)
     name: str = Field(min_length=1, max_length=256)
     remark: str = Field(min_length=1, max_length=2000)
     evidence_id: str = Field(min_length=1, max_length=36)
@@ -796,6 +797,20 @@ class GrnListResponse(ApiModel):
 
 class QrScanLookupResponse(ApiModel):
     qr_id: str
+    qr_payload: str | None = None
+    identity_kind: str | None = None
+    component_name: str | None = None
+    component_quantity: float | None = None
+    component_uom: str | None = None
+    received_quantity_uom: str | None = None
+    accepted_quantity_uom: str | None = None
+    damaged_quantity_uom: str | None = None
+    rejected_quantity_uom: str | None = None
+    damaged_component_quantity: float = 0.0
+    damaged_component_uom: str = "PCS"
+    damaged_components: list[dict[str, str | float]] = Field(default_factory=list)
+    parent_qr: str | None = None
+    child_qrs: list[str] | None = None
     grn_number: str
     po_number: str
     material_code: str

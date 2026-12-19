@@ -24,6 +24,13 @@ import {
 } from "@/lib/auth-utils";
 import hero from "@/assets/login-warehouse.png";
 import logoUrl from "@/assets/Logo.png";
+import googleLogo from "@/assets/google-sign-in.png";
+import microsoftLogo from "@/assets/microsoft-sign-in.png";
+
+const ssoProviders = [
+  { name: "Google", logo: googleLogo },
+  { name: "Microsoft", logo: microsoftLogo },
+];
 
 export const Route = createFileRoute("/login")({
   head: () => ({
@@ -284,6 +291,24 @@ function LoginPage() {
               )}
             </button>
           </form>
+          <fieldset className="mt-5 border-t border-[#cbd9ed] pt-3">
+            <legend className="mx-auto px-2 text-xs font-semibold text-[#435675]">
+              Company single sign-on
+            </legend>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {ssoProviders.map(({ name, logo }) => (
+                <button
+                  key={name}
+                  type="button"
+                  onClick={() => toast.info(`${name} single sign-on is pending setup.`)}
+                  className="flex min-h-11 items-center justify-center gap-2 rounded-lg border border-[#cbd9ed] bg-white px-2 py-1.5 text-sm font-semibold text-[#435675] hover:bg-[#eef5fd] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1168ed]"
+                >
+                  <img src={logo} alt="" width={18} height={18} className="size-[18px] shrink-0 object-contain" />
+                  Sign in with {name}
+                </button>
+              ))}
+            </div>
+          </fieldset>
           <p className="mt-7 text-center text-[10px] text-[#5d6f8d] min-[1000px]:mt-[1.85vw] min-[1000px]:text-[.72vw] min-[1000px]:whitespace-nowrap">
             <ShieldCheck className="mr-1 inline" size={15} />
             Use your assigned credentials to access your workspace.

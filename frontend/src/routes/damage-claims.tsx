@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstDate, formatIstDateTime, istDateKey } from "@/lib/ist-date-time";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowRight, Eye, History, Loader2, RefreshCw, ShieldAlert, Truck } from "lucide-react";
@@ -31,10 +33,7 @@ const damagePhotoUrl = (photo: any): string => {
   return "";
 };
 
-const todayDate = () => {
-  const today = new Date();
-  return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-};
+const todayDate = () => istDateKey();
 
 function Page() {
   const navigate = useNavigate();
@@ -111,7 +110,7 @@ function Page() {
 
   const openReplacementModal = useCallback((c: any) => {
     setReplacementClaim(c);
-    const initialQty = String(c.damaged_quantity || 1);
+    const initialQty = String(Number(c.damaged_quantity || 0) + Number(c.rejected_quantity || 0) || "");
     setRepForm({
       vehicleNumber: "",
       driverName: "",
@@ -134,9 +133,13 @@ function Page() {
   const isRepVehicleValid = isValidAsnVehicleNumber(repForm.vehicleNumber);
   const isRepDriverNameValid = isValidAsnDriverName(repForm.driverName);
   const isRepDriverMobileValid = isValidAsnDriverMobileNumber(repForm.driverMobile);
-  const repMaxEligible = replacementClaim ? Number(replacementClaim.damaged_quantity || 0) : 0;
+  const replacementComponents: { name: string; qr_payload: string; quantity: number; uom: string }[] =
+    replacementClaim?.damaged_components ?? [];
+  const repMaxEligible = Number(replacementClaim?.damaged_quantity || 0) + Number(replacementClaim?.rejected_quantity || 0);
   const repQtyNum = Number(repForm.replacementQuantity);
-  const isRepQtyValid = repQtyNum > 0 && (repMaxEligible <= 0 || repQtyNum <= repMaxEligible);
+  const isRepQtyValid = replacementComponents.length > 0
+    ? replacementComponents.every((component) => component.qr_payload && component.quantity > 0)
+    : repQtyNum > 0 && repQtyNum <= repMaxEligible;
 
   const submitReplacementShipment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -158,7 +161,7 @@ function Page() {
         driver_name: repForm.driverName.trim().replace(/ +/g, " "),
         driver_contact: repForm.driverMobile.trim(),
         expected_arrival: repForm.deliveryDate ? `${repForm.deliveryDate}T10:00:00Z` : undefined,
-        replacement_quantity: repQtyNum,
+        replacement_quantity: replacementComponents.length ? undefined : repQtyNum,
         transporter: repForm.transporter.trim() || undefined,
         challan_number: repForm.challanNumber.trim() || undefined,
         invoice_number: repForm.invoiceNumber.trim() || undefined,
@@ -347,12 +350,23 @@ function Page() {
                       <h3 className="font-mono text-base font-semibold text-foreground">
                         {c.claim_number || "Claim —"}
                       </h3>
-                      <p className="mt-1 text-sm text-muted-foreground">{c.material || "Material not specified"}</p>
+                      <p className="mt-1 text-sm text-muted-foreground">
+                        {[displayMaterialCode(c.item_code), c.material && c.material !== c.item_code ? c.material : null].filter(Boolean).join(" · ") || "Material not specified"}
+                      </p>
                     </div>
                     <StatusBadge status={completed ? "REPLACEMENT_COMPLETED" : (inProgress ? (s?.status || c.status || "REPLACEMENT_IN_TRANSIT") : c.status)} />
                   </div>
                   <dl className="claim-quantity-summary">
-                    <div><dt>Damaged quantity</dt><dd className="text-destructive font-semibold">{c.damaged_quantity ?? "Not recorded"} {c.uom || ""}</dd></div>
+                    {Number(c.damaged_component_quantity || 0) > 0 && (
+                      <div><dt>Received package quantity</dt><dd>{c.received_quantity ?? "Not recorded"} {c.uom || ""}</dd></div>
+                    )}
+                    {Number(c.accepted_component_quantity || 0) > 0 && (
+                      <div><dt>Accepted component quantity</dt><dd className="text-success font-semibold">{c.accepted_component_quantity} {c.accepted_component_uom || "PCS"}</dd></div>
+                    )}
+                    <div><dt>{Number(c.damaged_component_quantity || 0) > 0 ? "Damaged package quantity" : "Damaged quantity"}</dt><dd className="text-destructive font-semibold">{c.damaged_quantity ?? "Not recorded"} {c.uom || ""}</dd></div>
+                    {Number(c.damaged_component_quantity || 0) > 0 && (
+                      <div><dt>Damaged component quantity</dt><dd className="text-destructive font-semibold">{c.damaged_component_quantity} {c.damaged_component_uom}</dd></div>
+                    )}
                     <div><dt>Rejected quantity</dt><dd>{c.rejected_quantity ?? "Not recorded"} {c.uom || ""}</dd></div>
                   </dl>
                   <div className="claim-information-layout">
@@ -366,12 +380,12 @@ function Page() {
                         <div>
                           <span className="text-muted-foreground">Original ASN</span>
                           <p className="font-mono font-semibold text-foreground">{c.asn_number || c.original_asn_number || "Not recorded"}</p>
-                          {c.asn_status && <p className="text-xs text-muted-foreground">{c.asn_status.replaceAll("_", " ")}{c.asn_shipment_date ? ` | Shipped ${new Date(c.asn_shipment_date).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}` : ""}</p>}
+                          {c.asn_status && <p className="text-xs text-muted-foreground">{c.asn_status.replaceAll("_", " ")}{c.asn_shipment_date ? ` | Shipped ${formatIstDate(c.asn_shipment_date, { day: "2-digit", month: "short", year: "numeric" })}` : ""}</p>}
                         </div>
                         <div>
                           <span className="text-muted-foreground">Inbound vehicle</span>
                           <p className="font-mono font-medium">{c.vehicle_number || "Not recorded"}</p>
-                          {c.inbound_exited_at && <p className="text-xs text-muted-foreground">Gate exit recorded {new Date(c.inbound_exited_at).toLocaleString()}</p>}
+                          {c.inbound_exited_at && <p className="text-xs text-muted-foreground">Gate exit recorded {formatIstDateTime(c.inbound_exited_at)}</p>}
                         </div>
                         <div>
                           <span className="text-muted-foreground">Inbound gate pass</span>
@@ -401,12 +415,24 @@ function Page() {
                         )}
                       </div>
                     </section>
-                    {(c.damage_reason || c.remarks || c.photos?.length) && (
+                    {(c.damage_reason || c.remarks || c.photos?.length || c.damaged_components?.length) && (
                       <div className="claim-evidence rounded-lg border border-border bg-muted/30 p-3">
                         <p className="text-sm font-semibold text-foreground">Damage evidence</p>
+                        {!!c.damaged_components?.length && (
+                          <div className="mt-2 space-y-2">
+                            <p className="text-xs font-bold text-destructive">Material Master child QR damage</p>
+                            {c.damaged_components.map((component: any) => (
+                              <div key={component.qr_payload} className="rounded-lg border bg-background p-2 text-sm">
+                                <p className="font-semibold">{component.name} · {component.quantity} {component.uom}</p>
+                                <p className="break-all font-mono text-xs">Child QR: {component.qr_payload}</p>
+                                {component.remark && <p className="mt-1 text-xs text-muted-foreground">{component.remark}</p>}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         {c.damage_reason && (
                           <p className="mt-2 text-sm">
-                            <span className="font-semibold">Reason:</span> {c.damage_reason}
+                            <span className="font-semibold">Reason:</span> {displayMaterialCode(c.damage_reason)}
                           </p>
                         )}
                         {c.remarks && (
@@ -439,7 +465,7 @@ function Page() {
 
                   {!roles.includes("SUPPLIER") && showHistory && c.response && (
                     <div className="mt-3 rounded-lg bg-muted/30 p-3 text-sm">
-                      {c.responded_at && <p><span className="text-muted-foreground">Responded: </span>{new Date(c.responded_at).toLocaleString()}</p>}
+                      {c.responded_at && <p><span className="text-muted-foreground">Responded: </span>{formatIstDateTime(c.responded_at)}</p>}
                       <p><span className="text-muted-foreground">Supplier remarks: </span>{c.supplier_remarks || "No remarks"}</p>
                       <p className="mt-1"><span className="text-muted-foreground">Return required: </span>{c.return_required ? "Yes" : "No"}</p>
                     </div>
@@ -485,7 +511,7 @@ function Page() {
                         </div>
                         <div>
                           <span className="text-muted-foreground">Replacement Qty:</span>
-                          <p className="font-semibold text-primary">{s.expected_quantity ?? c.damaged_quantity} {c.uom || "PCS"}</p>
+                          <p className="font-semibold text-primary">{s.expected_quantity ?? c.damaged_quantity} {c.damaged_components?.length ? c.damaged_component_uom : c.uom || "PCS"}</p>
                         </div>
                         <div>
                           <span className="text-muted-foreground">Vehicle:</span>
@@ -499,7 +525,7 @@ function Page() {
 
                       {completed ? (
                         <div className="mt-3 rounded-md bg-emerald-50 p-2.5 text-xs text-emerald-800 border border-emerald-200 font-medium">
-                          ✓ Replacement completed. {s.accepted_quantity ?? s.expected_quantity ?? c.damaged_quantity} {c.uom || "PCS"} verified, accepted, and posted into warehouse inventory.
+                          ✓ Replacement completed. {s.accepted_quantity ?? s.expected_quantity ?? c.damaged_quantity} {c.damaged_components?.length ? c.damaged_component_uom : c.uom || "PCS"} verified, accepted, and posted into warehouse inventory.
                         </div>
                       ) : (
                         <p className="mt-2 text-xs text-muted-foreground">
@@ -606,6 +632,19 @@ function Page() {
                     </div>
                   )}
 
+                  {(c.return_required || c.return) && !!c.damaged_components?.length && (
+                    <div className="rounded-lg border bg-background p-3 text-sm">
+                      <p className="font-semibold">Damaged sub-materials for return</p>
+                      <ul className="mt-2 space-y-2">
+                        {c.damaged_components.map((component: any) => (
+                          <li key={component.qr_payload} className="flex flex-wrap justify-between gap-x-4">
+                            <span>{component.name} <span className="break-all font-mono text-xs text-muted-foreground">{component.qr_payload}</span></span>
+                            <span className="font-semibold">{component.quantity} {component.uom}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   {c.return_required && has("WAREHOUSE") && !c.return && (
                     <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
                       {c.vehicle_number && (
@@ -690,7 +729,7 @@ function Page() {
                   <Card className="flex flex-wrap items-center justify-between gap-4 p-4">
                     <div className="min-w-0">
                       <h3 className="font-mono font-semibold">{c.claim_number}</h3>
-                      <p className="mt-1 text-sm text-muted-foreground">{c.material || "Material"} · {c.grn_number || ""}</p>
+                      <p className="mt-1 text-sm text-muted-foreground">{displayMaterialCode(c.item_code || c.material || "Material")} · {c.grn_number || ""}</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
                       <StatusBadge status={completed ? "REPLACEMENT_COMPLETED" : (s?.status || c.status)} />
@@ -763,38 +802,50 @@ function Page() {
                   <h4 className="font-semibold text-xs text-muted-foreground uppercase tracking-wider">
                     Replacement Material (Damaged Items Only)
                   </h4>
-                  <span className="text-xs text-muted-foreground">
-                    Eligible Damaged Qty: <strong className="text-destructive font-semibold">{replacementClaim.damaged_quantity} {replacementClaim.uom || "PCS"}</strong>
-                  </span>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <div>
-                    <p className="font-semibold text-foreground">{replacementClaim.material}</p>
-                    <p className="font-mono text-xs text-muted-foreground">{replacementClaim.item_code}</p>
+                {replacementComponents.length > 0 ? (
+                  <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-background">
+                    {replacementComponents.map((component) => (
+                      <li key={component.qr_payload} className="flex flex-wrap items-center justify-between gap-2 px-3 py-3">
+                        <div className="min-w-0">
+                          <p className="font-semibold">{component.name}</p>
+                          <p className="break-all text-xs text-muted-foreground">
+                            Original Child QR <span className="font-mono">{component.qr_payload}</span>
+                          </p>
+                        </div>
+                        <span className="rounded-full bg-muted px-3 py-1 text-xs font-semibold">
+                          {component.quantity} {component.uom}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div>
+                      <p className="font-semibold text-foreground">{replacementClaim.material}</p>
+                      <p className="font-mono text-xs text-muted-foreground">{displayMaterialCode(replacementClaim.item_code)}</p>
+                    </div>
+                    <div className="w-full sm:w-44">
+                      <Label htmlFor="rep-quantity" className="text-xs">Replacement Qty ({replacementClaim.uom || "PCS"}) *</Label>
+                      <Input
+                        id="rep-quantity"
+                        type="number"
+                        min="0.001"
+                        max={repMaxEligible}
+                        step="any"
+                        value={repForm.replacementQuantity}
+                        onChange={(e) => setRepForm((f) => ({ ...f, replacementQuantity: e.target.value }))}
+                        onBlur={() => setRepTouched((t) => ({ ...t, replacementQuantity: true }))}
+                        className="mt-1 h-9 rounded-lg"
+                      />
+                      {repTouched.replacementQuantity && !isRepQtyValid && (
+                        <p className="mt-1 text-[11px] text-destructive">
+                          Enter a quantity greater than zero and no more than {repMaxEligible}.
+                        </p>
+                      )}
+                    </div>
                   </div>
-                  <div className="w-full sm:w-44">
-                    <Label htmlFor="rep-quantity" className="text-xs">Replacement Qty ({replacementClaim.uom || "PCS"}) *</Label>
-                    <Input
-                      id="rep-quantity"
-                      type="number"
-                      min="0.001"
-                      max={replacementClaim.damaged_quantity}
-                      step="any"
-                      value={repForm.replacementQuantity}
-                      onChange={(e) => setRepForm((f) => ({ ...f, replacementQuantity: e.target.value }))}
-                      onBlur={() => setRepTouched((t) => ({ ...t, replacementQuantity: true }))}
-                      className="mt-1 h-9 rounded-lg"
-                    />
-                    {repTouched.replacementQuantity && !isRepQtyValid && (
-                      <p className="mt-1 text-[11px] text-destructive">
-                        Quantity must be &gt; 0 and &le; {replacementClaim.damaged_quantity}.
-                      </p>
-                    )}
-                  </div>
-                </div>
-                <p className="text-[11px] text-muted-foreground italic">
-                  * Note: Only materials identified as damaged and approved for replacement are included. Accepted goods from the original shipment are excluded.
-                </p>
+                )}
               </div>
 
               {/* Step 1 & 4: Transport & Driver Details Form with standard validations */}

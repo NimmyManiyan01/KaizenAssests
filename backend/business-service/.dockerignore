@@ -14,6 +14,7 @@ tests/
 scripts/
 logs/
 media_uploads/
+private_grn_documents/
 *.log
 *.db
 *.sqlite

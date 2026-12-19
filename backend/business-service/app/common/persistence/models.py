@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import Index, BigInteger, Boolean, Column, Date, DateTime, ForeignKey, Integer, JSON, Numeric, String, Table, Text, UniqueConstraint
+from sqlalchemy import Index, BigInteger, Boolean, Column, Date, DateTime, ForeignKey, Integer, JSON, LargeBinary, Numeric, String, Table, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
 
 from app.database.base import Base, GUID
@@ -369,6 +369,7 @@ class AsnDocumentModel(Base):
     file_url: Mapped[str] = mapped_column(String(512), nullable=False)
     uploaded_by: Mapped[str] = mapped_column(String(128), nullable=False)
     uploaded_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    content: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
 
     asn: Mapped[AsnModel] = relationship(back_populates="documents")
 

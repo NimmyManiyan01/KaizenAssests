@@ -9,7 +9,7 @@ Purchase Order
     -> Quality Inspection
     -> Batch Creation
     -> Document Upload
-    -> Batch-wise QR Generation
+    -> Batch accounting and receipt posting
     -> Inventory Receipt Posting
 
 Important business rules:
@@ -338,6 +338,11 @@ class GrnLineModel(Base):
     """
 
     __tablename__ = "grn_line"
+
+    material_package_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        GUID, ForeignKey("material_package.material_id", name="fk_grn_line_material_package", ondelete="RESTRICT"),
+        unique=True, nullable=True,
+    )
 
     # --------------------------------------------------------
     # Primary Key
@@ -871,6 +876,7 @@ class GrnDamageLotModel(Base):
     """Warehouses damage lots created for damaged or rejected material lines."""
 
     __tablename__ = "grn_damage_lot"
+    grn_id: Mapped[uuid.UUID] = mapped_column(GUID, nullable=False)
 
     id: Mapped[uuid.UUID] = mapped_column(
         GUID,

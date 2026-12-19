@@ -1,3 +1,7 @@
+import { displayAssemblyMaterial, displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { formatIstDateTime } from "@/lib/ist-date-time";
+import { SiteOperationFilters } from "@/components/wms/site-operation-filters";
+import { useSiteOperationFilters } from "@/lib/site-operation-filters";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { useSearch, createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
@@ -43,19 +47,9 @@ export const Route = createFileRoute("/assembly/production")({
   component: AssemblyProductionPage,
 });
 
-const productionDateFormatter = new Intl.DateTimeFormat("en-IN", {
-  day: "2-digit",
-  month: "short",
-  year: "numeric",
-  timeZone: "UTC",
-});
-
 function ProductionDate({ value }: { value?: string | null }) {
-  if (!value) return <span className="text-muted-foreground">—</span>;
-  const date = value.slice(0, 10);
-  const parsed = new Date(`${date}T00:00:00Z`);
-  if (!Number.isFinite(parsed.getTime())) return <span className="text-muted-foreground">—</span>;
-  return <time dateTime={date}>{productionDateFormatter.format(parsed)}</time>;
+  if (!value) return <span className="text-muted-foreground">?</span>;
+  return <time dateTime={value}>{formatIstDateTime(value, { dateStyle: "medium", timeStyle: "short" })}</time>;
 }
 
 function getStatusBadge(status: string) {
@@ -111,6 +105,9 @@ function getStatusBadge(status: string) {
 }
 
 function AssemblyProductionPage() {
+  const siteFilters = useSiteOperationFilters();
+  const { matches: matchesSiteScope } = siteFilters;
+  const readOnly = siteFilters.role === "SITE_MANAGER";
   const navigate = useNavigate();
   const [orders, setOrders] = useState<AssemblyProductionOrder[]>([]);
   const [loading, setLoading] = useState(true);
@@ -168,7 +165,7 @@ function AssemblyProductionPage() {
     if (quantity > verifiedMaterial.remaining_quantity) {
       setConsumptionError(`Quantity exceeds the verified remaining ${verifiedMaterial.remaining_quantity} ${verifiedMaterial.uom}.`); return;
     }
-    const fingerprint = `${consumptionOrder.id}:${verifiedMaterial.material_qr}:${quantity}`;
+    const fingerprint = `${consumptionOrder.id}:${verifiedMaterial.component_putaway_id ?? verifiedMaterial.grn_batch_id}:${verifiedMaterial.material_qr}:${quantity}`;
     const idempotencyKey = pendingConsumptionKey?.fingerprint === fingerprint
       ? pendingConsumptionKey.key : crypto.randomUUID();
     setPendingConsumptionKey({ fingerprint, key: idempotencyKey });
@@ -176,6 +173,7 @@ function AssemblyProductionPage() {
     try {
       const result = await api.recordAssemblyMaterialConsumption(consumptionOrder.id, {
         material_code: verifiedMaterial.material_code, grn_batch_id: verifiedMaterial.grn_batch_id,
+        component_putaway_id: verifiedMaterial.component_putaway_id,
         material_qr: verifiedMaterial.material_qr, actual_consumed: quantity, uom: verifiedMaterial.uom,
         idempotency_key: idempotencyKey,
       });
@@ -280,6 +278,7 @@ function AssemblyProductionPage() {
     const q = search.toLowerCase().trim();
     return orders.filter(
       (o) =>
+        matchesSiteScope(o, o.assigned_operator) &&
         (statusFilter === "ALL" ||
           (statusFilter === "READY"
             ? o.can_start
@@ -287,11 +286,10 @@ function AssemblyProductionPage() {
               ? o.can_complete
               : ["QC_PENDING", "COMPLETED", "CLOSED"].includes(o.status))) &&
         (!q ||
-          [o.order_number, o.product_name, o.product_code, o.material_request_number].some(
-            (value) => value?.toLowerCase().includes(q),
-          )),
+          [o.order_number, o.product_name, o.product_code, o.material_request_number, ...(o.source_package_codes ?? [])]
+            .some((value) => matchesMaterialDisplay(value, q))),
     );
-  }, [orders, search, statusFilter]);
+  }, [orders, search, statusFilter, matchesSiteScope]);
   const [productionPage, setProductionPage] = useState(1);
   const pageCount = Math.max(1, Math.ceil(filteredOrders.length / 10));
   const currentPage = Math.min(productionPage, pageCount);
@@ -337,6 +335,7 @@ function AssemblyProductionPage() {
       }
     >
       <div className="space-y-6">
+        <SiteOperationFilters filters={siteFilters} actors={orders.map((row) => row.assigned_operator)} actorLabel="Production operator" />
         {/* Main Work Center Table Card */}
         <div className="rounded-2xl border border-border/70 bg-card p-5 shadow-soft space-y-4">
           {/* Header & Controls */}
@@ -521,7 +520,8 @@ function AssemblyProductionPage() {
                             {order.product_name}
                           </div>
                           <div className="text-[11px] text-muted-foreground font-mono mt-0.5">
-                            {order.product_code}
+                              {displayAssemblyMaterial(order.product_code, order.source_package_codes)}
+                            {order.assigned_operator && <div>Operator: {order.assigned_operator}</div>}
                           </div>
                         </td>
 
@@ -574,6 +574,14 @@ function AssemblyProductionPage() {
                         {/* Status */}
                         <td className="py-3.5 px-3">
                           {getStatusBadge(order.status)}
+                          {order.preassembly_qc_status === "PASSED" && <p className="mt-1 text-xs text-success">Pre-assembly QC passed</p>}
+                          {["MATERIAL_ISSUED", "MATERIAL_READY", "MATERIAL_SHORTAGE"].includes(order.status) && order.preassembly_qc_status !== "PASSED" && (
+                            <p className="mt-1 max-w-48 text-xs text-muted-foreground">
+                              {order.preassembly_qc_status === "EXCEPTIONS"
+                                ? "Production blocked by receipt inspection exceptions."
+                                : "Complete pre-assembly QC in Material Requests."}
+                            </p>
+                          )}
                         </td>
 
                         <td className="py-3.5 px-3 text-xs">
@@ -588,14 +596,19 @@ function AssemblyProductionPage() {
                         {/* Production Actions */}
                         <td className="py-3.5 px-3 text-center align-middle">
                           <div className="flex flex-col items-center justify-center gap-2 [&_button]:h-auto [&_button]:min-h-7 [&_button]:max-w-full [&_button]:whitespace-normal [&_button]:py-1">
-                            {order.can_complete && order.traceability_required && (
+                            {(readOnly || (order.traceability_required && order.can_complete)) && (
                               <Button size="sm" variant="outline" onClick={() => void handleOpenConsumption(order)}
+<<<<<<< HEAD
                                 className="h-8 whitespace-nowrap px-3 text-xs font-semibold gap-1.5 rounded-lg">
                                 <Package className="size-3.5 shrink-0" /> Record Material Consumption
+=======
+                                className="h-7 px-3 text-xs font-semibold gap-1.5 rounded-lg">
+                                <Package className="size-3.5 shrink-0" /> {readOnly ? "View Consumption History" : "Record Material Consumption"}
+>>>>>>> origin/Version-1
                               </Button>
                             )}
                             {/* Action: Start Production */}
-                            {order.can_start && (
+                            {!readOnly && order.can_start && (
                               <Button
                                 size="sm"
                                 onClick={() => handleStartProduction(order)}
@@ -608,7 +621,7 @@ function AssemblyProductionPage() {
                             )}
 
                             {/* Action: Complete Production */}
-                            {order.can_complete && (
+                            {!readOnly && order.can_complete && (
                               <Button
                                 size="sm"
                                 onClick={() => handleOpenCompleteModal(order)}
@@ -680,23 +693,25 @@ function AssemblyProductionPage() {
         <Dialog open={!!consumptionOrder} onOpenChange={(open) => !open && !savingConsumption && setConsumptionOrder(null)}>
           <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto p-6 rounded-2xl">
             <DialogHeader className="border-b border-border/60 pb-3">
-              <DialogTitle className="flex items-center gap-2 text-lg font-bold"><Package className="size-5 text-primary" />Record Material Consumption</DialogTitle>
+              <DialogTitle className="flex items-center gap-2 text-lg font-bold"><Package className="size-5 text-primary" />{readOnly ? "Material Consumption History" : "Record Material Consumption"}</DialogTitle>
               <DialogDescription>
                 {consumptionOrder?.order_number} · {consumptionOrder?.product_name} · {consumptionOrder?.status?.replaceAll("_", " ")}
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-4 pt-3">
+              {!readOnly && <>
               <FgQrInput value={scannedQr} onChange={(value) => { setScannedQr(value); setVerifiedMaterial(null); }}
                 disabled={verifyingQr || savingConsumption} label="Scan Material QR" inputId="assembly-material-qr" />
               <Button size="sm" onClick={() => void handleVerifyMaterialQr()} disabled={!scannedQr.trim() || verifyingQr || savingConsumption}>
                 {verifyingQr ? "Verifying…" : "Verify Material"}
               </Button>
+              </>}
               {consumptionError && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{consumptionError}</div>}
               {verifiedMaterial && (
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-3">
                   <div className="flex items-center gap-2 text-sm font-semibold text-emerald-800"><CheckCircle2 className="size-4" />Original material QR verified</div>
                   <div className="grid grid-cols-2 gap-x-5 gap-y-2 text-xs sm:grid-cols-3">
-                    <div><span className="text-muted-foreground">Material</span><div className="font-semibold">{verifiedMaterial.material_name} ({verifiedMaterial.material_code})</div></div>
+                    <div><span className="text-muted-foreground">Material</span><div className="font-semibold">{displayMaterialCode(verifiedMaterial.material_name)} ({displayMaterialCode(verifiedMaterial.material_code)})</div></div>
                     <div><span className="text-muted-foreground">GRN Batch</span><div className="font-semibold">{verifiedMaterial.batch_number}</div></div>
                     <div><span className="text-muted-foreground">Original QR identity</span><div className="font-mono font-semibold break-all">{verifiedMaterial.material_qr}</div></div>
                     <div><span className="text-muted-foreground">Quantity issued</span><div className="font-semibold">{verifiedMaterial.quantity_issued} {verifiedMaterial.uom}</div></div>
@@ -721,8 +736,8 @@ function AssemblyProductionPage() {
                   <div className="overflow-x-auto rounded-lg border"><table className="w-full text-left text-xs">
                     <thead className="bg-muted/50 text-muted-foreground"><tr>{["Material", "Original QR / Batch", "Quantity", "UOM", "Consumption Time", "Recorded By", "Status"].map((heading) => <th key={heading} className="px-2 py-2 font-semibold">{heading}</th>)}</tr></thead>
                     <tbody className="divide-y">{consumptionSummary.events.map((event) => <tr key={event.consumption_event_id}>
-                      <td className="px-2 py-2">{event.material_code}</td><td className="px-2 py-2"><span className="font-mono">{event.material_qr}</span><div>{event.batch_number || event.grn_batch_id}</div></td>
-                      <td className="px-2 py-2">{event.consumed_quantity}</td><td className="px-2 py-2">{event.uom}</td><td className="px-2 py-2">{new Date(event.consumed_at).toLocaleString()}</td><td className="px-2 py-2">{event.recorded_by}</td><td className="px-2 py-2 text-emerald-700">{event.status}</td>
+                      <td className="px-2 py-2">{displayMaterialCode(event.material_code)}</td><td className="px-2 py-2"><span className="font-mono">{event.material_qr}</span><div>{event.batch_number || event.grn_batch_id}</div></td>
+                      <td className="px-2 py-2">{event.consumed_quantity}</td><td className="px-2 py-2">{event.uom}</td><td className="px-2 py-2">{formatIstDateTime(event.consumed_at)}</td><td className="px-2 py-2">{event.recorded_by}</td><td className="px-2 py-2 text-emerald-700">{event.status}</td>
                     </tr>)}</tbody>
                   </table></div>
                 ) : <p className="text-xs text-muted-foreground">No verified consumption events recorded for this order.</p>}

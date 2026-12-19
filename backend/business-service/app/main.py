@@ -14,6 +14,9 @@ from fastapi.middleware.httpsredirect import HTTPSRedirectMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config.settings import get_settings
+from app.common.material_package_api import router as material_package_router
+from app.modules.hse.router import router as hse_router
+from app.modules.hse.phase2 import router as hse_phase2_router
 from app.kafka.producer import start_producer, stop_producer
 from app.logging.logger import configure_logging, get_logger
 from app.logging.telemetry import setup_telemetry
@@ -47,6 +50,8 @@ from app.modules.warehouse.infrastructure.api.location_router import (
 )
 from app.middleware.audit_log import AuditLogMiddleware
 from app.modules.admin.infrastructure.api.router import router as admin_router
+from app.modules.admin.infrastructure.api.system_admin import router as system_admin_router
+from app.modules.admin.infrastructure.api.supplier_team import head_router as supplier_primary_router, router as supplier_team_router
 from app.workers.notification_consumer import start_notification_consumer
 from app.workers.outbox_relay import relay_once
 
@@ -326,6 +331,9 @@ async def lifespan(app: FastAPI):
         max_instances=1,
         coalesce=True,
     )
+    from app.modules.hse.reminders import schedule_inspection_reminders
+
+    schedule_inspection_reminders(scheduler)
     scheduler.start()
 
     try:
@@ -398,8 +406,8 @@ def create_app() -> FastAPI:
     if settings.force_https:
         app.add_middleware(HTTPSRedirectMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(AuditLogMiddleware)
     app.add_middleware(AuthenticationEnforcementMiddleware)
+    app.add_middleware(AuditLogMiddleware)
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(
         CORSMiddleware,
@@ -423,6 +431,9 @@ def create_app() -> FastAPI:
     app.include_router(notification_router)
     app.include_router(gate_router)
     app.include_router(gate_preview_router)
+    app.include_router(material_package_router)
+    app.include_router(hse_router)
+    app.include_router(hse_phase2_router)
     app.include_router(dashboard_router)
     app.include_router(quality_router)
     app.include_router(damage_claims_router)
@@ -431,6 +442,9 @@ def create_app() -> FastAPI:
     app.include_router(search_router)
     app.include_router(auth_router, prefix="/api/v1/auth", tags=["auth"])
     app.include_router(admin_router)
+    app.include_router(system_admin_router)
+    app.include_router(supplier_primary_router)
+    app.include_router(supplier_team_router)
     from app.modules.reporting.router import router as reporting_router
     app.include_router(reporting_router)
     app.include_router(assistant_router)
@@ -446,10 +460,10 @@ def create_app() -> FastAPI:
     app.include_router(storage_req_router)
     app.include_router(v1_inventory_router)
 
-    from fastapi.staticfiles import StaticFiles
+    from app.services.grn_documents import PublicMediaFiles
     import os
     os.makedirs("media_uploads", exist_ok=True)
-    app.mount("/media", StaticFiles(directory="media_uploads"), name="media")
+    app.mount("/media", PublicMediaFiles(directory="media_uploads"), name="media")
 
     @app.get("/q/{code}")
     async def redirect_short_link_root(code: str):

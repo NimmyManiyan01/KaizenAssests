@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import base64
 import datetime
-import hashlib
 import logging
 import uuid
 from fastapi import APIRouter, Depends, HTTPException
@@ -26,6 +25,7 @@ from app.common.persistence.models import (
     NotificationModel,
 )
 from app.security.dependencies import get_current_user, CurrentUser
+from app.security.passwords import hash_password
 from sqlalchemy import func, select
 from app.common.email_utils import render_premium_email, send_email
 
@@ -213,11 +213,11 @@ async def forward_quality_issue_to_supplier(
         # Only provide/reset password if they haven't changed it yet
         if sup_user.must_change_password:
             temp_password = f"Sup{uuid.uuid4().hex[:6].upper()}!"
-            sup_user.password_hash = hashlib.sha256(temp_password.encode()).hexdigest()
+            sup_user.password_hash = hash_password(temp_password)
     else:
         portal_username = f"sup_{supplier.supplier_code or str(supplier.id)[:8]}".lower()
         temp_password = f"Sup{uuid.uuid4().hex[:6].upper()}!"
-        password_hash = hashlib.sha256(temp_password.encode()).hexdigest()
+        password_hash = hash_password(temp_password)
         sup_user = SupplierUserModel(
             id=uuid.uuid4(),
             supplier_id=supplier.id,

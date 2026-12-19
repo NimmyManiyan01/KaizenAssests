@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import Sequence
+from app.common.business_time import ist_today
 from app.modules.dispatch.application.commands import (
     CreateDispatchCommand,
     PickItemsCommand,
@@ -358,16 +359,14 @@ class DispatchUseCases:
 
     @staticmethod
     def _validate_vehicle_compliance(cmd: CreateVehicleCommand) -> None:
-        from datetime import date
         for label, value in (("Insurance", cmd.insurance_expiry), ("Fitness", cmd.fitness_expiry), ("Permit", cmd.permit_expiry)):
-            if not value or value < date.today().isoformat():
+            if not value or value < ist_today().isoformat():
                 raise ValueError(f"{label} expiry date must be present and not expired")
         if not (cmd.insurance_valid and cmd.fitness_valid and cmd.permit_valid):
             raise ValueError("Insurance, fitness and permit must be verified before vehicle registration")
 
     @staticmethod
     def _vehicle_documents_valid(vehicle: Vehicle) -> bool:
-        from datetime import date
         return bool(
             vehicle.insurance_valid
             and vehicle.fitness_valid
@@ -375,9 +374,9 @@ class DispatchUseCases:
             and vehicle.insurance_expiry
             and vehicle.fitness_expiry
             and vehicle.permit_expiry
-            and vehicle.insurance_expiry >= date.today().isoformat()
-            and vehicle.fitness_expiry >= date.today().isoformat()
-            and vehicle.permit_expiry >= date.today().isoformat()
+            and vehicle.insurance_expiry >= ist_today().isoformat()
+            and vehicle.fitness_expiry >= ist_today().isoformat()
+            and vehicle.permit_expiry >= ist_today().isoformat()
         )
 
     async def delete_vehicle(self, vehicle_id: str) -> bool:

@@ -1,3 +1,4 @@
+import base64
 import hashlib
 from app.security.dependencies import CurrentUser
 from app.security.passwords import hash_password, verify_with_legacy
@@ -34,9 +35,39 @@ def test_current_user_dataclass():
 def test_password_hashing():
     raw_password = "SecurePassword123!"
     pw_hash = hash_password(raw_password)
-    assert pw_hash != raw_password
+    assert pw_hash.startswith("$argon2id$")
     valid, needs_rehash = verify_with_legacy(raw_password, pw_hash)
-    assert valid is True
+    assert (valid, needs_rehash) == (True, False)
+    assert verify_with_legacy("wrong-password", pw_hash) == (False, False)
+    assert verify_with_legacy(raw_password, "$argon2id$invalid") == (False, False)
+
+def test_local_demo_bootstrap_is_explicit_and_system_admin_only(monkeypatch):
+    from app.config.settings import Settings
+    local = Settings(environment="local", local_demo_mode=True, auto_bootstrap_admin=True)
+    assert local.local_demo_mode is True
+    assert local.auto_bootstrap_admin is True
+
+    import pytest
+    with pytest.raises(ValueError, match="LOCAL_DEMO_MODE"):
+        Settings(environment="production", local_demo_mode=True, auto_bootstrap_admin=True,
+                 force_https=True, enable_api_docs=False,
+                 cors_allow_origins=["https://wms.example"], trusted_hosts=["wms.example"],
+                 database_url="postgresql+asyncpg://u:p@db:5432/app?ssl=verify-full")
+
+
+def test_legacy_password_hashes_upgrade_only_after_successful_verification():
+    password = "legacy-password"
+    salt = b"synthetic-test-salt"
+    iterations = 100_000
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    salt_text = base64.urlsafe_b64encode(salt).decode().rstrip("=")
+    digest_text = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    pbkdf2_hash = f"pbkdf2_sha256${iterations}${salt_text}${digest_text}"
+    sha256_hash = hashlib.sha256(password.encode()).hexdigest()
+
+    for encoded in (pbkdf2_hash, sha256_hash):
+        assert verify_with_legacy(password, encoded) == (True, True)
+        assert verify_with_legacy("wrong-password", encoded) == (False, False)
 
 
 def test_audit_log_method_filtering():

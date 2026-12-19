@@ -1,3 +1,6 @@
+import { displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { AsnDocuments } from "@/components/wms/asn-documents";
+import { formatIstDate, istDateKey } from "@/lib/ist-date-time";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { createFileRoute, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from "react";
@@ -51,7 +54,6 @@ import { api } from "@/lib/api-client";
 import { getUserInfo } from "@/lib/auth-utils";
 import type { DateRange } from "react-day-picker";
 import {
-  isIntegerQuantityUom,
   isValidAsnQuantity,
   isValidAsnVehicleNumber,
   isValidDateInput,
@@ -60,7 +62,6 @@ import {
   normalizeAsnVehicleNumber,
   sanitizeAsnDriverName,
   sanitizeMobileNumber,
-  sanitizeNumericQuantity,
 } from "@/lib/input-validation";
 
 export const Route = createFileRoute("/supplier/asns/new")({
@@ -75,25 +76,38 @@ export const Route = createFileRoute("/supplier/asns/new")({
 
 const inputClass = "mt-1.5 h-10 rounded-xl border-border/80 bg-background text-xs font-semibold";
 const formInputClass = "mt-1.5 h-10 w-full rounded-lg border-border bg-background text-sm";
+const MAX_ASN_DOCUMENTS = 3;
+const MAX_ASN_DOCUMENT_BYTES = 2 * 1024 * 1024;
+
+function readAsnAttachment(file: File): Promise<{ file_name: string; base64: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const base64 = String(reader.result).split(",")[1];
+      if (base64) resolve({ file_name: file.name, base64 });
+      else reject(new Error(`Unable to read ${file.name}.`));
+    };
+    reader.onerror = () => reject(new Error(`Unable to read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
+
 const createAsnRequestId = () => {
   try {
-    return window.crypto?.randomUUID?.() || `asn-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return window.crypto?.randomUUID?.() || `asn-${Date.now()}-${Math.random().toString().slice(2)}`;
   } catch {
-    return `asn-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return `asn-${Date.now()}-${Math.random().toString().slice(2)}`;
   }
 };
-const todayDate = () => {
-  const today = new Date();
-  return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-};
+const todayDate = () => istDateKey();
 const dateToFilterValue = (date: Date) =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 const displayFilterDate = (value: string) => {
   if (!value) return "";
   const dateValue = value.split("T")[0];
-  const date = new Date(`${dateValue}T00:00:00`);
+  const date = new Date(dateValue);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleDateString(undefined, {
+  return formatIstDate(date, {
     day: "2-digit",
     month: "short",
     year: "numeric",
@@ -281,6 +295,7 @@ function NewAsnPage() {
   const [materialLoadError, setMaterialLoadError] = useState("");
   const [selectedAsn, setSelectedAsn] = useState<AsnRecord | null>(null);
   const [asnPendingDelete, setAsnPendingDelete] = useState<AsnRecord | null>(null);
+  const [asnAttachments, setAsnAttachments] = useState<File[]>([]);
   const [editingAsnReference, setEditingAsnReference] = useState<string | null>(null);
   const [revisionTarget, setRevisionTarget] = useState<AsnRecord | null>(null);
   const [revisionReason, setRevisionReason] = useState("");
@@ -310,7 +325,7 @@ function NewAsnPage() {
   const [driverMobile, setDriverMobile] = useState("");
   const [registeredDrivers, setRegisteredDrivers] = useState<any[]>([]);
   const [lines, setLines] = useState<any[]>([
-    { material_id: "", item_code: "", material_name: "", shipped_quantity: "", uom: "" },
+    { material_id: "", item_code: "", material_name: "", shipped_quantity: "1", uom: "" },
   ]);
 
   const [materialCatalog, setMaterialCatalog] = useState<any[]>([]);
@@ -319,28 +334,41 @@ function NewAsnPage() {
     setMaterialLoading(true);
     setMaterialLoadError("");
     try {
-      const materials = await api.getMaterials({ status: "ACTIVE" });
-      setMaterialCatalog(
-        (Array.isArray(materials) ? materials : [])
-          .filter((material: any) => String(material.status || "ACTIVE").toUpperCase() === "ACTIVE")
-          .map((material: any) => ({
-            ...material,
-            id: material.id || material.material_id,
-            code: material.code || material.material_code,
-            name: material.name || material.material_name,
-            uom: material.uom || material.base_uom || material.unit_of_measure,
-          }))
-          .filter((material: any) => material.id && material.code && material.name && material.uom),
-      );
+      const materials: any[] = [];
+      const pageSize = 200;
+      for (let offset = 0; ; offset += pageSize) {
+        const page = await api.getMaterials({
+          status: "ACTIVE", asnAvailable: true, editingAsn: editingAsnReference,
+          limit: pageSize, offset,
+        });
+        if (page.some((material) => typeof material.is_registered_package !== "boolean")) {
+          throw new Error("The backend needs to reload before checking which materials are available for shipment.");
+        }
+        materials.push(...page);
+        if (page.length < pageSize) break;
+      }
+      const available = materials
+        .filter((material) => String(material.status || "ACTIVE").toUpperCase() === "ACTIVE")
+        .map((material) => ({
+          ...material,
+          id: material.id || material.material_id,
+          code: material.code || material.material_code,
+          name: material.name || material.material_name,
+          uom: material.uom || material.base_uom || material.unit_of_measure,
+        }))
+        .filter((material) => material.id && material.code && material.name && material.uom);
+      setMaterialCatalog(available);
+      return available;
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Unable to load active Material Master records.";
       setMaterialCatalog([]);
       setMaterialLoadError(message);
+      return [];
     } finally {
       setMaterialLoading(false);
     }
-  }, []);
+  }, [editingAsnReference]);
 
   useEffect(() => {
     loadAsnData();
@@ -374,7 +402,6 @@ function NewAsnPage() {
           description: error instanceof Error ? error.message : undefined,
         });
       });
-    void loadActiveMaterials();
     void api
       .getDrivers()
       .catch(() => [])
@@ -386,7 +413,7 @@ function NewAsnPage() {
           ),
         );
       });
-  }, [loadActiveMaterials, supplierId, supplierUsername]);
+  }, [supplierId, supplierUsername]);
 
   useEffect(() => {
     if (supplierUsername && (!supplierName || supplierName === "MTU")) {
@@ -468,6 +495,7 @@ function NewAsnPage() {
     // Open immediately so a failed optional ASN preview cannot make the button appear inert.
     setIsAssignmentOpen(true);
     setEditingAsnReference(null);
+    setAsnAttachments([]);
     requestIdRef.current = createAsnRequestId();
     setAsnNumber(getAsnPreviewFromRecords(asnListRef.current));
     setAsnFormErrors({});
@@ -491,7 +519,7 @@ function NewAsnPage() {
     setManualVehicle(false);
     setManualDriver(false);
     setLines([
-      { material_id: "", item_code: "", material_name: "", shipped_quantity: "", uom: "", carrying_vehicle_id: initialEntryId },
+      { material_id: "", item_code: "", material_name: "", shipped_quantity: "1", uom: "", carrying_vehicle_id: initialEntryId },
     ]);
     try {
       const next = await api.getNextAsnNumber();
@@ -595,6 +623,7 @@ function NewAsnPage() {
     }
 
     setAssignmentSubmitting(true);
+    void loadActiveMaterials();
     window.setTimeout(() => {
       setIsAssignmentOpen(false);
       setIsModalOpen(true);
@@ -608,14 +637,7 @@ function NewAsnPage() {
     setCreatingMaterial(true);
     try {
       const created = await api.createMaterialComponent(compName.trim(), "PCS");
-      const refreshedMaterials = await api.getMaterials({ status: "ACTIVE" });
-      const normalizedMaterials = (refreshedMaterials || []).map((material: any) => ({
-        ...material,
-        id: material.id || material.material_id,
-        code: material.code || material.material_code,
-        name: material.name || material.material_name,
-        uom: material.uom || material.base_uom || material.unit_of_measure,
-      }));
+      const normalizedMaterials = await loadActiveMaterials();
       const createdId = String(created.id || created.material_id || "");
       const selectedMaterial =
         normalizedMaterials.find((material: any) => String(material.id) === createdId) ||
@@ -700,11 +722,15 @@ function NewAsnPage() {
       if (!transportEntries.some((entry) => entry.id === line.carrying_vehicle_id)) {
         errors[`vehicle-${index}`] = "Select the vehicle carrying this material.";
       }
-      const assignmentKey = `${material?.id || line.material_id}:${line.carrying_vehicle_id || ""}`;
+      const assignmentKey = material?.is_registered_package
+        ? String(material.id)
+        : `${material?.id || line.material_id}:${line.carrying_vehicle_id || ""}`;
       if (!material || (material.status && String(material.status).toUpperCase() !== "ACTIVE")) {
         errors[`material-${index}`] = "Select an active material from Material Master.";
       } else if (selectedVehicleMaterials.has(assignmentKey)) {
-        errors[`material-${index}`] = "This material is already assigned to this vehicle.";
+        errors[`material-${index}`] = material.is_registered_package
+          ? "This package is already assigned to the shipment."
+          : "This material is already assigned to this vehicle.";
       } else {
         selectedVehicleMaterials.add(assignmentKey);
       }
@@ -751,6 +777,7 @@ function NewAsnPage() {
         .join(", ");
 
       const payload = {
+        attachments: await Promise.all(asnAttachments.map(readAsnAttachment)),
         client_request_id:
           requestIdRef.current || (requestIdRef.current = createAsnRequestId()),
         supplier_name: (supplierUsername || supplierName.trim() || "Supplier"),
@@ -951,6 +978,7 @@ function NewAsnPage() {
       return;
     }
     setSelectedAsn(null);
+    setAsnAttachments([]);
     setEditingAsnReference(asn.asn_number);
     requestIdRef.current = "";
     setAsnNumber(asn.asn_number);
@@ -958,7 +986,7 @@ function NewAsnPage() {
     setExpectedArrivalDate(
       asn.delivery_date ||
       asn.expected_arrival_date ||
-      asn.expected_arrival_at?.split("T")[0] ||
+      istDateKey(asn.expected_arrival_at ?? null) ||
       "",
     );
     const vList = (asn.vehicle_number || "")
@@ -996,14 +1024,14 @@ function NewAsnPage() {
           ...line,
           carrying_vehicle_id: line.carrying_vehicle_id || parsedEntries[0]?.id || "",
         }))
-        : [{ material_id: "", item_code: "", material_name: "", shipped_quantity: "", uom: "", carrying_vehicle_id: parsedEntries[0]?.id || "" }],
+        : [{ material_id: "", item_code: "", material_name: "", shipped_quantity: "1", uom: "", carrying_vehicle_id: parsedEntries[0]?.id || "" }],
     );
     setIsAssignmentOpen(true);
   };
 
   const filteredList = asnList.filter((a) => {
     const arrival =
-      a.delivery_date || a.expected_arrival_date || a.expected_arrival_at?.split("T")[0] || "";
+      a.delivery_date || a.expected_arrival_date || istDateKey(a.expected_arrival_at ?? null) || "";
     if (statusFilter !== "ALL" && String(a.status || "").toUpperCase() !== statusFilter)
       return false;
     if (arrivalFrom && arrival < arrivalFrom) return false;
@@ -1015,7 +1043,8 @@ function NewAsnPage() {
       a.supplier_name.toLowerCase().includes(q) ||
       a.vehicle_number.toLowerCase().includes(q) ||
       a.driver_name.toLowerCase().includes(q) ||
-      (a.po_number || "").toLowerCase().includes(q)
+      (a.po_number || "").toLowerCase().includes(q) ||
+      a.lines?.some((line) => matchesMaterialDisplay(line.item_code, q) || matchesMaterialDisplay(line.material_name, q))
     );
   });
   const deliveryPageCount = Math.max(1, Math.ceil(filteredList.length / 10));
@@ -1248,7 +1277,7 @@ function NewAsnPage() {
                             {displayFilterDate(
                               asn.delivery_date ||
                               asn.expected_arrival_date ||
-                              asn.expected_arrival_at?.split("T")[0] ||
+                              istDateKey(asn.expected_arrival_at ?? null) ||
                               "",
                             ) || "â€”"}
                           </td>
@@ -1341,6 +1370,7 @@ function NewAsnPage() {
               <DialogHeader>
                 <DialogTitle className="text-lg font-black text-primary">ASN Details</DialogTitle>
               </DialogHeader>
+              {selectedAsn && <AsnDocuments reference={selectedAsn.asn_number} />}
               {selectedAsn && (
                 <div className="grid grid-cols-2 gap-3 rounded-xl border p-4 text-sm">
                   <div>
@@ -1374,7 +1404,7 @@ function NewAsnPage() {
                     <p className="font-semibold">
                       {selectedAsn.delivery_date ||
                         selectedAsn.expected_arrival_date ||
-                        selectedAsn.expected_arrival_at?.split("T")[0] ||
+                        istDateKey(selectedAsn.expected_arrival_at ?? null) ||
                         "â€”"}
                     </p>
                   </div>
@@ -1388,9 +1418,9 @@ function NewAsnPage() {
                             className="flex items-center justify-between gap-3 py-2"
                           >
                             <span className="font-semibold">
-                              {line.material_name || line.item_code || "â€”"}{" "}
+                              {displayMaterialCode(line.material_name || line.item_code || "â€”")}{" "}
                               <span className="font-mono text-muted-foreground">
-                                ({line.item_code || "â€”"})
+                                ({displayMaterialCode(line.item_code || "â€”")})
                               </span>
                             </span>
                             <span className="font-bold">
@@ -1907,7 +1937,7 @@ function NewAsnPage() {
                                 .filter((line) => line.carrying_vehicle_id === entry.id && line.material_id)
                                 .map((line, lineIndex) => (
                                   <li key={`${entry.id}-${line.material_id}-${lineIndex}`} className="flex items-center justify-between gap-3 text-sm">
-                                    <span className="min-w-0 truncate"><span className="font-mono font-semibold text-primary">{line.item_code}</span> · {line.material_name}</span>
+                                    <span className="min-w-0 truncate"><span className="font-mono font-semibold text-primary">{displayMaterialCode(line.item_code)}</span> · {displayMaterialCode(line.material_name)}</span>
                                     <span className="shrink-0 font-semibold tabular-nums">{line.shipped_quantity || "0"} {line.uom}</span>
                                   </li>
                                 ))}
@@ -1951,7 +1981,7 @@ function NewAsnPage() {
                             material_id: "",
                             item_code: "",
                             material_name: "",
-                            shipped_quantity: "",
+                            shipped_quantity: "1",
                             uom: "",
                             carrying_vehicle_id:
                               transportEntries.find(
@@ -1983,7 +2013,7 @@ function NewAsnPage() {
                   )}
                   {!materialLoading && !materialLoadError && materialCatalog.length === 0 && (
                     <p className="rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
-                      No active materials are available. Contact your warehouse administrator.
+                      No unassigned materials are available for this ASN.
                     </p>
                   )}
 
@@ -1993,7 +2023,7 @@ function NewAsnPage() {
                         key={
                           line.material_id ? `${line.material_id}-${idx}` : `material-row-${idx}`
                         }
-                        className="grid min-w-0 grid-cols-1 gap-3 rounded-lg border border-border bg-muted/10 p-3 sm:grid-cols-[minmax(0,1.8fr)_minmax(0,1.4fr)_minmax(140px,1.2fr)_4.75rem_2.5rem] sm:items-start"
+                        className="grid min-w-0 grid-cols-1 gap-3 rounded-lg border border-border bg-muted/10 p-3 sm:grid-cols-[minmax(0,1.8fr)_minmax(0,1.4fr)_2.5rem] sm:items-start"
                       >
                         <div className="min-w-0 space-y-1.5">
                           <Label htmlFor={`material-${idx}`}>Material *</Label>
@@ -2011,10 +2041,11 @@ function NewAsnPage() {
                                   (item, index) =>
                                     index !== idx &&
                                     String(item.material_id) === String(material.id) &&
-                                    item.carrying_vehicle_id === line.carrying_vehicle_id,
+                                    (material.is_registered_package ||
+                                      item.carrying_vehicle_id === line.carrying_vehicle_id),
                                 )
                               ) {
-                                toast.error("This material is already assigned to this vehicle.");
+                                toast.error("This material is already assigned.");
                                 return;
                               }
                               setLines((current) =>
@@ -2025,7 +2056,7 @@ function NewAsnPage() {
                                       material_id: material?.id || "",
                                       item_code: material?.code || "",
                                       material_name: material?.name || "",
-                                      shipped_quantity: item.shipped_quantity,
+                                      shipped_quantity: "1",
                                       uom: material?.uom || "",
                                     }
                                     : item,
@@ -2060,9 +2091,13 @@ function NewAsnPage() {
                             </SelectTrigger>
                             <SelectContent className="supplier-asn-material-menu">
                               <SelectItem value="__clear_selection__">Select material</SelectItem>
-                              {materialCatalog.map((material) => (
+                              {materialCatalog.filter((material) => !lines.some(
+                                (item, index) =>
+                                  index !== idx && String(item.material_id) === String(material.id) &&
+                                  (material.is_registered_package || item.carrying_vehicle_id === line.carrying_vehicle_id),
+                              )).map((material) => (
                                 <SelectItem key={material.id} value={String(material.id)}>
-                                  {material.name} ({material.code})
+                                  {material.name} ({displayMaterialCode(material.code)})
                                 </SelectItem>
                               ))}
                             </SelectContent>
@@ -2126,98 +2161,6 @@ function NewAsnPage() {
                           </Select>
                           {asnFormErrors[`vehicle-${idx}`] && <p className="text-xs text-destructive" role="alert">{asnFormErrors[`vehicle-${idx}`]}</p>}
                         </div>
-                        <div className="min-w-0 space-y-1.5">
-                          <Label htmlFor={`quantity-${idx}`}>Quantity *</Label>
-                          <Input
-                            id={`quantity-${idx}`}
-                            required
-                            type="text"
-                            inputMode="decimal"
-                            maxLength={19}
-                            placeholder="Enter quantity"
-                            value={line.shipped_quantity}
-                            onKeyDown={(event) => {
-                              if (
-                                event.key === "Backspace" ||
-                                event.key === "Delete" ||
-                                event.key === "Tab" ||
-                                event.key === "ArrowLeft" ||
-                                event.key === "ArrowRight" ||
-                                event.key === "Home" ||
-                                event.key === "End" ||
-                                event.key === "Enter" ||
-                                event.ctrlKey ||
-                                event.metaKey
-                              ) {
-                                return;
-                              }
-                              const isInteger = isIntegerQuantityUom(line.uom || "");
-                              if (event.key === ".") {
-                                if (isInteger || line.shipped_quantity.includes(".")) {
-                                  event.preventDefault();
-                                }
-                                return;
-                              }
-                              if (!/^\d$/.test(event.key)) {
-                                event.preventDefault();
-                              }
-                            }}
-                            onBlur={() => {
-                              if (!isValidAsnQuantity(line.shipped_quantity, line.uom || "")) {
-                                setAsnFormErrors((errors) => ({
-                                  ...errors,
-                                  [`quantity-${idx}`]: line.uom
-                                    ? `Enter a positive quantity allowed for ${line.uom}.`
-                                    : "Select a material and enter a valid quantity.",
-                                }));
-                              }
-                            }}
-                            onChange={(event) => {
-                              const shippedQuantity = sanitizeNumericQuantity(
-                                event.target.value,
-                                line.uom || "",
-                              );
-                              setLines((current) =>
-                                current.map((item, index) =>
-                                  index === idx
-                                    ? { ...item, shipped_quantity: shippedQuantity }
-                                    : item,
-                                ),
-                              );
-                              if (isValidAsnQuantity(shippedQuantity, line.uom || "")) {
-                                setAsnFormErrors((errors) => ({
-                                  ...errors,
-                                  [`quantity-${idx}`]: "",
-                                }));
-                              }
-                              setSubmissionError("");
-                            }}
-                            aria-invalid={Boolean(asnFormErrors[`quantity-${idx}`])}
-                            aria-describedby={
-                              asnFormErrors[`quantity-${idx}`] ? `quantity-${idx}-error` : undefined
-                            }
-                            className="h-11 w-full min-w-0 rounded-[10px] border border-[#DFE7F0] bg-white px-3 text-left text-sm text-[#172B4D] shadow-none focus-visible:ring-1 focus-visible:ring-primary focus-visible:border-primary"
-                          />
-                          {asnFormErrors[`quantity-${idx}`] && (
-                            <p
-                              id={`quantity-${idx}-error`}
-                              className="text-xs text-destructive"
-                              role="alert"
-                            >
-                              {asnFormErrors[`quantity-${idx}`]}
-                            </p>
-                          )}
-                        </div>
-                        <div className="min-w-0 space-y-1.5">
-                          <Label htmlFor={`uom-${idx}`}>UOM</Label>
-                          <Input
-                            id={`uom-${idx}`}
-                            readOnly
-                            value={line.uom || "—"}
-                            aria-label={`Unit of measure for material ${idx + 1}`}
-                            className="h-11 w-full min-w-0 rounded-[10px] border border-[#DFE7F0] bg-muted/40 text-center font-medium text-muted-foreground text-sm shadow-none"
-                          />
-                        </div>
                         <div className="flex h-11 items-center justify-center sm:mt-5">
                           <Button
                             type="button"
@@ -2245,6 +2188,48 @@ function NewAsnPage() {
                       </div>
                     ))}
                   </div>
+                </section>
+
+                <section className="space-y-3 rounded-xl border border-border bg-muted/20 p-4">
+                  <div>
+                    <Label htmlFor="asn-attachments" className="text-sm font-semibold">Attach documents (optional)</Label>
+                    <p className="mt-1 text-xs text-muted-foreground">The GRN team can download these files. PDF, JPEG or PNG, up to 3 files of 2 MB each.</p>
+                  </div>
+                  {editingAsnReference && <AsnDocuments reference={editingAsnReference} />}
+                  <Input
+                    id="asn-attachments"
+                    type="file"
+                    accept=".pdf,.png,.jpg,.jpeg"
+                    multiple
+                    disabled={submitting || asnAttachments.length >= MAX_ASN_DOCUMENTS}
+                    onChange={(event) => {
+                      const selected = Array.from(event.currentTarget.files ?? []);
+                      event.currentTarget.value = "";
+                      const next = [...asnAttachments, ...selected];
+                      if (next.length > MAX_ASN_DOCUMENTS) {
+                        toast.error("Attach up to 3 documents.");
+                      } else if (selected.some((file) => !/\.(pdf|png|jpe?g)$/i.test(file.name) || file.size === 0 || file.size > MAX_ASN_DOCUMENT_BYTES)) {
+                        toast.error("Choose a PDF, JPEG or PNG file up to 2 MB.");
+                      } else {
+                        setSubmissionError("");
+                        setAsnAttachments(next);
+                      }
+                    }}
+                  />
+                  {asnAttachments.length > 0 && (
+                    <ul className="divide-y rounded-lg border bg-background px-3">
+                      {asnAttachments.map((file, index) => (
+                        <li key={`${file.name}-${index}`} className="flex min-w-0 items-center justify-between gap-2 py-2 text-sm">
+                          <span className="min-w-0 break-all">{file.name}</span>
+                          <Button type="button" size="icon" variant="ghost" disabled={submitting}
+                            aria-label={`Remove ${file.name}`}
+                            onClick={() => setAsnAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index))}>
+                            <Trash2 className="size-4" />
+                          </Button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </section>
 
                 {submissionError && (

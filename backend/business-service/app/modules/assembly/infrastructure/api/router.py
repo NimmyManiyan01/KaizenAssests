@@ -3,26 +3,28 @@ from __future__ import annotations
 import base64
 import binascii
 from datetime import date, datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 import uuid
-import unicodedata
 from types import SimpleNamespace
 from sqlalchemy.exc import IntegrityError
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import defer
 
+from app.common.business_time import ist_today
 from app.database.session import UnitOfWork, get_uow
 from app.modules.assembly.infrastructure.finished_goods import allocate_fifo, stock_quantities, dispatch_priorities, enforce_dispatch_priority
 from app.modules.assembly.infrastructure.persistence.models import (
     AssemblyFinishedGoodsModel,
     AssemblyFinishedGoodsAllocationModel,
     AssemblyOrderModel,
+    AssemblyUnitModel,
+    AssemblyProjectModel,
     AssemblyMaterialReceiptModel,
     AssemblyMaterialConsumptionModel,
     AssemblyMaterialConsumptionEventModel,
@@ -36,6 +38,8 @@ from app.modules.warehouse.infrastructure.persistence.models import WarehouseBin
 from app.modules.storage.infrastructure.persistence.models import (
     InventoryLocationBalanceModel,
     InventoryMovementHistoryModel,
+    PutawayMovementModel,
+    PutawayTaskModel,
     StorageLocationModel,
 )
 from app.modules.receiving.infrastructure.persistence.models import (
@@ -45,6 +49,7 @@ from app.modules.receiving.infrastructure.persistence.models import (
     GrnLineModel,
 )
 from app.common.persistence.models import (
+    AsnModel,
     MaterialModel,
     MaterialIssueModel,
     MaterialRequestItemModel,
@@ -55,19 +60,30 @@ from app.common.persistence.models import (
     FinishedGoodsRequestModel,
 )
 from app.security.dependencies import CurrentUser, get_current_user
+from app.modules.assembly.infrastructure.api.preassembly_qc import (
+    ReceiptInspection, inspection_values, inspections, issued_components, latest_status, validate_results,
+)
+from app.modules.assembly.infrastructure.api.package_requisition import request_components
+from app.common.material_identity import display_material_code, find_registered_material_qr, registered_package_for_code
+from app.common.persistence.material_packages import identities
 from app.modules.dispatch.infrastructure.persistence.models import DispatchModel, DispatchItemModel
 from app.modules.gate.infrastructure.persistence.models import FinishedGoodsPickupGateVisitModel
-from app.modules.gate.application.transport_validation import validate_transport
+from app.modules.gate.application.transport_validation import normalize_vehicle, validate_transport
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/assembly", tags=["assembly"])
 
 
-def _assembly_unit_scope(user: Optional[CurrentUser]) -> Optional[str]:
-    """Return the unit boundary for a unit manager; None means unrestricted role."""
+def _assembly_unit_scope(user: Optional[CurrentUser]):
+    """Return an engineer's assigned unit set, a legacy manager's unit, or None for facility scope."""
     if not user or not {role.upper() for role in user.roles}.intersection({"ASSEMBLY", "ASSEMBLY_MANAGER"}):
         return None
+    account_role = str(user.raw_claims.get("account_role") or "").upper()
+    if account_role == "SITE_MANAGER":
+        return None
+    if account_role == "SITE_ENGINEER":
+        return set(str(code).strip().upper() for code in user.raw_claims.get("assigned_assembly_unit_codes", []) if str(code).strip())
     return str(user.raw_claims.get("assembly_unit_code") or "").strip().upper()
 
 
@@ -75,6 +91,8 @@ def _scope_assembly_orders(query, user: Optional[CurrentUser]):
     unit_code = _assembly_unit_scope(user)
     if unit_code is None:
         return query
+    if isinstance(unit_code, set):
+        return query.where(AssemblyOrderModel.assembly_unit_code.in_(unit_code)) if unit_code else query.where(AssemblyOrderModel.id.is_(None))
     if not unit_code:
         return query.where(AssemblyOrderModel.id.is_(None))
     return query.where(AssemblyOrderModel.assembly_unit_code == unit_code)
@@ -82,7 +100,9 @@ def _scope_assembly_orders(query, user: Optional[CurrentUser]):
 
 def _require_assembly_unit(order: Optional[AssemblyOrderModel], user: Optional[CurrentUser]) -> None:
     unit_code = _assembly_unit_scope(user)
-    if unit_code is not None and (not unit_code or not order or (order.assembly_unit_code or "").upper() != unit_code):
+    if isinstance(unit_code, set) and (not order or (order.assembly_unit_code or "").upper() not in unit_code):
+        raise HTTPException(status_code=404, detail="Assembly order not found")
+    if unit_code is not None and not isinstance(unit_code, set) and (not unit_code or not order or (order.assembly_unit_code or "").upper() != unit_code):
         # Use 404 so another unit's order cannot be enumerated by ID.
         raise HTTPException(status_code=404, detail="Assembly order not found")
 
@@ -288,8 +308,14 @@ async def list_supplier_finished_goods_dispatch_requests(
 ):
     async with uow:
         query = select(FinishedGoodsRequestModel)
+        unit_scope = _assembly_unit_scope(current_user)
         if not any(role.upper() in {"ASSEMBLY", "ASSEMBLY_MANAGER", "ADMIN", "SUPERUSER", "GATE", "SECURITY", "GATE_SECURITY"} for role in current_user.roles):
             query = query.where(FinishedGoodsRequestModel.supplier_id == str(current_user.raw_claims.get("supplier_id") or current_user.subject))
+        else:
+            if isinstance(unit_scope, set):
+                query = query.where(FinishedGoodsRequestModel.assembly_unit_code.in_(unit_scope)) if unit_scope else query.where(FinishedGoodsRequestModel.id.is_(None))
+            elif isinstance(unit_scope, str):
+                query = query.where(FinishedGoodsRequestModel.assembly_unit_code == unit_scope) if unit_scope else query.where(FinishedGoodsRequestModel.id.is_(None))
         rows = (await uow.session.execute(query.order_by(FinishedGoodsRequestModel.created_at, FinishedGoodsRequestModel.id))).scalars().all()
         if not rows:
             return []
@@ -300,19 +326,35 @@ async def list_supplier_finished_goods_dispatch_requests(
         dispatches = (await uow.session.execute(select(DispatchModel).where(DispatchModel.order_number.in_([r.request_number for r in rows])))).scalars().all()
         dispatch_by_number = {d.order_number: d for d in dispatches}
         allocated_rows = (await uow.session.execute(
-            select(AssemblyFinishedGoodsAllocationModel, AssemblyFinishedGoodsModel, AssemblyOrderModel.assembly_unit_code)
+            select(AssemblyFinishedGoodsAllocationModel, AssemblyFinishedGoodsModel, AssemblyOrderModel)
             .join(AssemblyFinishedGoodsModel, AssemblyFinishedGoodsModel.id == AssemblyFinishedGoodsAllocationModel.finished_goods_id)
             .join(AssemblyOrderModel, AssemblyOrderModel.id == AssemblyFinishedGoodsModel.assembly_order_id)
             .where(AssemblyFinishedGoodsAllocationModel.finished_goods_request_id.in_([r.id for r in rows]))
             .order_by(AssemblyFinishedGoodsModel.posted_at, AssemblyFinishedGoodsModel.id)
         )).all()
+        scoped_allocations = [
+            (allocation, fg, order) for allocation, fg, order in allocated_rows
+            if not isinstance(unit_scope, set) or (order.assembly_unit_code or "").upper() in unit_scope
+        ]
+        section_fg_ids = {request.section_fg_id for request in rows if request.section_fg_id}
+        section_orders = {}
+        if section_fg_ids:
+            section_query = select(AssemblyFinishedGoodsModel.id, AssemblyOrderModel).join(
+                AssemblyOrderModel, AssemblyOrderModel.id == AssemblyFinishedGoodsModel.assembly_order_id
+            ).where(AssemblyFinishedGoodsModel.id.in_(section_fg_ids))
+            section_orders = dict((await uow.session.execute(_scope_assembly_orders(section_query, current_user))).all())
+        linked_orders = {order.id: order for _, _, order in scoped_allocations}
+        linked_orders.update({order.id: order for order in section_orders.values()})
+        source_codes = await _order_source_material_codes(uow.session, linked_orders.values())
         allocations_by_request = {}
-        for allocation, fg, assembly_unit_code in allocated_rows:
+        for allocation, fg, order in scoped_allocations:
             allocations_by_request.setdefault(allocation.finished_goods_request_id, []).append({
                 "finished_goods_id": str(fg.id), "batch_number": fg.batch_number,
+                "dispatch_item_id": str(allocation.dispatch_item_id),
                 "quantity": float(allocation.quantity), "qr_code": fg.qr_code,
                 "status": allocation.status, "location_code": fg.location_code,
-                "assembly_unit_code": assembly_unit_code,
+                "assembly_unit_code": order.assembly_unit_code,
+                "source_package_codes": source_codes.get(order.id, []),
             })
         priorities = await dispatch_priorities(uow.session)
         # Rank the complete submission history, never just pending requests.
@@ -325,12 +367,19 @@ async def list_supplier_finished_goods_dispatch_requests(
         results = []
         for r in rows:
             dispatch = dispatch_by_number.get(r.request_number)
+            if isinstance(unit_scope, set) and dispatch and dispatch.assembly_unit_code != r.assembly_unit_code:
+                dispatch = None
             request_visits = visits_by_request.get(str(r.id), [])
             active_visits = [visit for visit in request_visits if visit.status == "INSIDE_FACILITY"]
             active_visit = max(active_visits, key=lambda visit: visit.created_at) if active_visits else None
             latest_visit = max(request_visits, key=lambda visit: visit.created_at) if request_visits else None
             displayed_visit = active_visit or latest_visit
             workflow = _supplier_dispatch_state(r, dispatch, request_visits)
+            section_order = section_orders.get(r.section_fg_id)
+            allocated_batches = allocations_by_request.get(r.id, [])
+            package_codes = source_codes.get(section_order.id, []) if section_order else sorted({
+                code for batch in allocated_batches for code in batch["source_package_codes"]
+            })
             results.append({"id": str(r.id), "request_number": r.request_number,
                 "fg_id": str(r.section_fg_id) if r.section_fg_id else None,
                 **(await section_summary(uow.session, r.section_fg_id) if r.section_fg_id else {}),
@@ -347,7 +396,7 @@ async def list_supplier_finished_goods_dispatch_requests(
                 }] if r.vehicle_number and r.driver_name and r.driver_contact else []),
                 "expected_pickup_date": (r.expected_pickup_date or r.required_date).isoformat(), "status": r.status,
                 "dispatch_id": str(dispatch.id) if dispatch else None, "dispatch_status": dispatch.status if dispatch else None,
-                "allocated_batches": allocations_by_request.get(r.id, []),
+                "allocated_batches": allocated_batches, "source_package_codes": package_codes,
                 "gate_pass_number": displayed_visit.gate_pass_number if displayed_visit else None,
                 "gate_pass_status": displayed_visit.status if displayed_visit else None,
                 "gate_passes": [{
@@ -377,16 +426,30 @@ async def allocate_supplier_finished_goods_fifo(
     async with uow:
         try: request_uuid = uuid.UUID(request_id)
         except ValueError: raise HTTPException(400, "Invalid dispatch request identifier")
-        await enforce_dispatch_priority(uow.session, request_uuid)
-        request = (await uow.session.execute(select(FinishedGoodsRequestModel).where(FinishedGoodsRequestModel.id == request_uuid).with_for_update())).scalar_one_or_none()
-        if request and request.section_fg_id:
-            raise HTTPException(409, "Use Assembly FG Loading for transport sections; FIFO stock allocation is not applicable")
-        if not request: raise HTTPException(404, "Finished-goods dispatch request not found")
         actor_unit = _assembly_unit_scope(current_user)
-        if actor_unit == "":
+        request_query = select(FinishedGoodsRequestModel).where(FinishedGoodsRequestModel.id == request_uuid)
+        if isinstance(actor_unit, set):
+            request_query = request_query.where(
+                FinishedGoodsRequestModel.assembly_unit_code.in_(actor_unit),
+                FinishedGoodsRequestModel.department == "SUPPLIER",
+                FinishedGoodsRequestModel.warehouse == "ASSEMBLY",
+            )
+            if await uow.session.scalar(request_query) is None:
+                raise HTTPException(404, "Finished-goods dispatch request not found")
+        # Keep the shared lock order: priority queue, then the selected request.
+        await enforce_dispatch_priority(uow.session, request_uuid, reveal_other_request=not isinstance(actor_unit, set))
+        request = await uow.session.scalar(request_query.with_for_update().execution_options(populate_existing=True))
+        if not request: raise HTTPException(404, "Finished-goods dispatch request not found")
+        if actor_unit == "" or isinstance(actor_unit, set) and not actor_unit:
             raise HTTPException(403, "This Assembly Manager is not assigned to an assembly unit")
+        if isinstance(actor_unit, set):
+            if not request.assembly_unit_code or request.assembly_unit_code.upper() not in actor_unit:
+                raise HTTPException(404, "Finished-goods dispatch request not found")
+            actor_unit = request.assembly_unit_code.upper()
         if actor_unit and request.assembly_unit_code and request.assembly_unit_code != actor_unit:
             raise HTTPException(404, "Finished-goods dispatch request not found")
+        if request.section_fg_id:
+            raise HTTPException(409, "Use Assembly FG Loading for transport sections; FIFO stock allocation is not applicable")
         if actor_unit:
             request.assembly_unit_code = actor_unit
         if request.status not in ("PENDING_ASSEMBLY", "APPROVED", "ALLOCATED"):
@@ -446,8 +509,15 @@ async def scan_allocated_finished_goods(
     async with uow:
         try: dispatch_uuid = uuid.UUID(dispatch_id)
         except ValueError: raise HTTPException(400, "Invalid dispatch identifier")
+        dispatch_unit = await uow.session.scalar(select(DispatchModel.assembly_unit_code).where(DispatchModel.id == dispatch_uuid))
+        scope = _assembly_unit_scope(current_user)
+        if isinstance(scope, set) and (dispatch_unit or "").upper() not in scope or isinstance(scope, str) and (not scope or (dispatch_unit or "").upper() != scope):
+            raise HTTPException(404, "Dispatch order not found")
         fg = (await uow.session.execute(select(AssemblyFinishedGoodsModel).where(AssemblyFinishedGoodsModel.qr_code == payload.qr_code.strip()))).scalar_one_or_none()
         if not fg or fg.status not in ("QC_APPROVED", "AVAILABLE"): raise HTTPException(422, "QR is not a QC-approved finished-good batch")
+        fg_unit = await uow.session.scalar(select(AssemblyOrderModel.assembly_unit_code).where(AssemblyOrderModel.id == fg.assembly_order_id))
+        if isinstance(scope, set) and (fg_unit or "").upper() != (dispatch_unit or "").upper() or isinstance(scope, str) and scope and (fg_unit or "").upper() != scope:
+            raise HTTPException(404, "Finished-good batch not found")
         allocation = (await uow.session.execute(select(AssemblyFinishedGoodsAllocationModel).where(AssemblyFinishedGoodsAllocationModel.dispatch_order_id == dispatch_uuid, AssemblyFinishedGoodsAllocationModel.finished_goods_id == fg.id, AssemblyFinishedGoodsAllocationModel.status.in_(["ALLOCATED", "LOADED"])))).scalar_one_or_none()
         if not allocation: raise HTTPException(422, "Finished-good batch is not allocated to this dispatch")
         if payload.quantity > allocation.quantity: raise HTTPException(422, "Scanned quantity exceeds the FIFO allocation")
@@ -604,6 +674,7 @@ async def get_assembly_dashboard(
             select(AssemblyOrderModel).order_by(AssemblyOrderModel.created_at.desc()), current_user
         ))
         orders = list(res.scalars().all())
+        source_codes = await _order_source_material_codes(uow.session, orders)
         rejected_order_ids = await _rejected_order_ids(uow.session, orders)
 
         # Load current stock once; order.items availability is a creation-time snapshot.
@@ -626,7 +697,7 @@ async def get_assembly_dashboard(
             )
             stock_by_material = {code: float(quantity) for code, quantity in stock_rows.all()}
 
-        today = date.today()
+        today = ist_today()
 
         open_orders = 0
         material_pending = 0
@@ -664,7 +735,7 @@ async def get_assembly_dashboard(
 
             # Active orders table (exclude DISPATCHED and CLOSED)
             if st not in ("DISPATCHED", "CLOSED"):
-                active_orders.append({**_serialize_order(o), "status": st})
+                active_orders.append({**_serialize_order(o), "status": st, "source_package_codes": source_codes.get(o.id, [])})
 
             # Needs Attention analysis
             # 1. Check material shortage in items
@@ -748,7 +819,7 @@ async def get_assembly_dashboard(
         recent_activity.sort(key=lambda x: x["timestamp"], reverse=True)
 
         return {
-            "assembly_unit": _assembly_unit_scope(current_user),
+            "assembly_unit": sorted(_assembly_unit_scope(current_user)) if isinstance(_assembly_unit_scope(current_user), set) else _assembly_unit_scope(current_user),
             "kpis": {
                 "open_orders": open_orders,
                 "material_pending": material_pending,
@@ -889,6 +960,8 @@ async def create_assembly_product(
     """
     Register a new manufacturable product and its Bill of Materials (BOM) in PostgreSQL.
     """
+    if current_user and current_user.raw_claims.get("account_role") == "SITE_ENGINEER":
+        raise HTTPException(403, "Product and BOM administration is outside Site Engineer scope")
     async with uow:
         clean_name = " ".join(payload.product_name.split())
         if not clean_name:
@@ -1036,6 +1109,8 @@ async def add_product_bom_material(product_code: str, payload: AddProductBomMate
     uow: UnitOfWork = Depends(get_uow), current_user: CurrentUser = Depends(get_current_user)):
     if not {role.upper() for role in (current_user.roles or [])}.intersection({"ASSEMBLY", "ASSEMBLY_MANAGER", "ADMIN", "SUPERUSER"}):
         raise HTTPException(403, "Only Assembly managers can update product BOM components")
+    if current_user.raw_claims.get("account_role") == "SITE_ENGINEER":
+        raise HTTPException(403, "Product BOM administration is outside Site Engineer scope")
     bom = await uow.session.scalar(select(BillOfMaterialsModel).where(
         func.upper(BillOfMaterialsModel.product_code) == product_code.strip().upper(),
         func.upper(BillOfMaterialsModel.status) == "ACTIVE").with_for_update())
@@ -1085,6 +1160,8 @@ async def update_product_bom_material(product_code: str, payload: AddProductBomM
     uow: UnitOfWork = Depends(get_uow), current_user: CurrentUser = Depends(get_current_user)):
     if not {role.upper() for role in (current_user.roles or [])}.intersection({"ASSEMBLY", "ASSEMBLY_MANAGER", "ADMIN", "SUPERUSER"}):
         raise HTTPException(403, "Only Assembly managers can update product BOM components")
+    if current_user.raw_claims.get("account_role") == "SITE_ENGINEER":
+        raise HTTPException(403, "Product BOM administration is outside Site Engineer scope")
     bom = await uow.session.scalar(select(BillOfMaterialsModel).where(
         func.upper(BillOfMaterialsModel.product_code) == product_code.strip().upper(),
         func.upper(BillOfMaterialsModel.status) == "ACTIVE").with_for_update())
@@ -1203,13 +1280,25 @@ class CreateAssemblyMaterialRequestPayload(BaseModel):
     priority: str = Field(default="NORMAL")
     assembly_line: Optional[str] = "LINE-01"
     order_id: Optional[str] = None
+    assembly_unit_code: Optional[str] = Field(default=None, max_length=64)
+    component_qrs: list[str] | None = Field(default=None, min_length=1, max_length=1000)
 
     @field_validator("required_date")
     @classmethod
     def validate_required_date(cls, value: date) -> date:
-        if value < date.today():
+        if value < ist_today():
             raise ValueError("Required completion date must be today or later.")
         return value
+
+
+@router.get("/package-components")
+async def list_package_components(
+    type: Literal["DG", "AE"], uow: UnitOfWork = Depends(get_uow),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    if not set(current_user.roles).intersection({"ASSEMBLY", "ASSEMBLY_MANAGER", "ADMIN", "SUPERUSER", "SUPER_ADMIN"}):
+        raise HTTPException(403, "Assembly material access is required.")
+    return await request_components(uow.session, type)
 
 
 @router.post("/material-requests", status_code=status.HTTP_201_CREATED)
@@ -1230,47 +1319,70 @@ async def create_assembly_material_request(
     """
     async with uow:
         unit_code = _assembly_unit_scope(current_user)
-        if unit_code == "":
-            raise HTTPException(status_code=403, detail="This Assembly Manager is not assigned to an assembly unit")
-        # 1. Lookup Product & active BOM
-        bom_res = await uow.session.execute(
-            select(BillOfMaterialsModel).where(
-                or_(
-                    BillOfMaterialsModel.product_code == payload.product_code,
-                    BillOfMaterialsModel.product_name == payload.product_code,
-                )
-            )
-        )
-        bom = bom_res.scalars().first()
-        if not bom:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"No active Bill of Materials found for product code: '{payload.product_code}'.",
-            )
+        if unit_code == "" or isinstance(unit_code, set) and not unit_code:
+            raise HTTPException(status_code=403, detail="No active assembly units are assigned to your account")
+        requested_unit = (payload.assembly_unit_code or "").strip().upper()
+        if isinstance(unit_code, set) and requested_unit not in unit_code:
+            raise HTTPException(status_code=404, detail="Assembly unit is outside your assignments")
+        if isinstance(unit_code, str) and unit_code and requested_unit and requested_unit != unit_code:
+            raise HTTPException(status_code=404, detail="Assembly unit is outside your assignment")
+        if requested_unit:
+            selected_unit = await uow.session.scalar(select(AssemblyUnitModel.id).where(
+                func.upper(AssemblyUnitModel.unit_code) == requested_unit,
+                AssemblyUnitModel.status == "ACTIVE", AssemblyUnitModel.project_id.is_not(None)))
+            if selected_unit is None:
+                raise HTTPException(status_code=422, detail="Select an active unit linked to a project")
+        if isinstance(unit_code, set):
+            unit_code = requested_unit
+        elif isinstance(unit_code, str) and unit_code:
+            unit_code = unit_code
+        else:
+            unit_code = requested_unit or None
+        selected_qrs = payload.component_qrs
+        warehouse_id = "WH-01"
+        template_request = selected_qrs is not None
+        if template_request:
+            if not current_user or current_user.raw_claims.get("account_role") == "SITE_MANAGER" or not set(
+                current_user.roles
+            ).intersection({"ASSEMBLY", "ASSEMBLY_MANAGER", "ADMIN", "SUPERUSER", "SUPER_ADMIN"}):
+                raise HTTPException(403, "Assembly material request access is required.")
+            if payload.product_code not in {"DG", "AE"} or payload.target_quantity != 1 or payload.order_id:
+                raise HTTPException(422, "Select DG or AE components for one new assembly order.")
+            if len(set(selected_qrs)) != len(selected_qrs) or any(not qr or len(qr) > 64 for qr in selected_qrs):
+                raise HTTPException(422, "Select distinct registered Child QRs.")
+            template, components = await request_components(uow.session, payload.product_code, selected_qrs)
+            if len(components) != len(selected_qrs):
+                raise HTTPException(422, "Selected Child QRs must belong to active packages of the chosen type.")
+            common_warehouses = set.intersection(*(component["warehouse_ids"] for component in components))
+            if not common_warehouses:
+                raise HTTPException(409, "The selected sub-materials are no longer available together in warehouse stock.")
+            warehouse_id = sorted(common_warehouses)[0]
+            bom_id, bom_number, product_code, product_name = None, None, payload.product_code, template.name
+            bom_items = [SimpleNamespace(material_code=item["code"], material_name=item["name"],
+                                         quantity_per_unit=item["quantity"], uom=item["uom"],
+                                         available_quantity=item["available_quantity"]) for item in components]
+        else:
+            bom = await uow.session.scalar(select(BillOfMaterialsModel).where(or_(
+                BillOfMaterialsModel.product_code == payload.product_code,
+                BillOfMaterialsModel.product_name == payload.product_code,
+            )))
+            if not bom:
+                raise HTTPException(404, f"No active Bill of Materials found for product code: '{payload.product_code}'.")
+            bom_id, bom_number, product_code, product_name = bom.id, bom.bom_number, bom.product_code, bom.product_name
+            bom_items = (await uow.session.scalars(select(BillOfMaterialsItemModel)
+                .where(BillOfMaterialsItemModel.bom_id == bom_id)
+                .order_by(BillOfMaterialsItemModel.created_at))).all()
+            if not bom_items:
+                raise HTTPException(400, f"The active BOM '{bom_number}' has no components configured.")
 
-        # 2. Get BOM items
-        bom_items_res = await uow.session.execute(
-            select(BillOfMaterialsItemModel)
-            .where(BillOfMaterialsItemModel.bom_id == bom.id)
-            .order_by(BillOfMaterialsItemModel.created_at)
-        )
-        bom_items = bom_items_res.scalars().all()
-        if not bom_items:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"The active BOM '{bom.bom_number}' has no components configured.",
-            )
-
-        # 3. Calculate materials
         calculated_materials = []
         insufficient_materials = []
         for bi in bom_items:
             req_qty = payload.target_quantity * Decimal(str(bi.quantity_per_unit))
-            stock_res = await uow.session.execute(
+            avail_stock = bi.available_quantity if template_request else await uow.session.scalar(
                 select(func.coalesce(func.sum(MaterialStockModel.available_quantity), Decimal("0")))
                 .where(MaterialStockModel.material_code == bi.material_code)
-            )
-            avail_stock = stock_res.scalar() or Decimal("0")
+            ) or Decimal("0")
             shortage = max(Decimal("0"), req_qty - avail_stock)
             if shortage > 0:
                 insufficient_materials.append(
@@ -1329,6 +1441,10 @@ async def create_assembly_material_request(
                 ))
                 order = ord_res.scalars().first()
             _require_assembly_unit(order, current_user)
+            if requested_unit and order.assembly_unit_code and order.assembly_unit_code.upper() != requested_unit:
+                raise HTTPException(404, "Assembly order is outside the selected unit")
+            if not unit_code and order.assembly_unit_code:
+                unit_code = order.assembly_unit_code.upper()
 
         order_number_to_use = order.order_number if order else None
         if not order_number_to_use:
@@ -1348,7 +1464,7 @@ async def create_assembly_material_request(
         new_mr = MaterialRequestModel(
             id=uuid.uuid4(),
             request_number=request_number,
-            warehouse_id="WH-01",
+            warehouse_id=warehouse_id,
             department="Assembly",
             assembly_unit_code=unit_code,
             requested_by=user_name,
@@ -1360,7 +1476,7 @@ async def create_assembly_material_request(
                 {
                     "status": "PENDING_WAREHOUSE_APPROVAL",
                     "actor": user_name,
-                    "comments": f"Requisition created from Assembly for order {order_number_to_use} ({float(payload.target_quantity):g} PCS of {bom.product_name})",
+                    "comments": f"Requisition created from Assembly for order {order_number_to_use} ({float(payload.target_quantity):g} {'SET' if template_request else 'PCS'} of {product_name})",
                     "timestamp": datetime.now().isoformat(),
                 }
             ],
@@ -1400,7 +1516,7 @@ async def create_assembly_material_request(
             # Load routing operations
             routing_res = await uow.session.execute(
                 select(AssemblyRoutingRevisionModel).where(
-                    AssemblyRoutingRevisionModel.product_code == bom.product_code,
+                    AssemblyRoutingRevisionModel.product_code == product_code,
                     AssemblyRoutingRevisionModel.status == "ACTIVE",
                 ).limit(1)
             )
@@ -1425,12 +1541,13 @@ async def create_assembly_material_request(
                 order_number=order_number_to_use,
                 material_request_id=new_mr.id,
                 request_number=new_mr.request_number,
-                product_code=bom.product_code,
-                product_name=bom.product_name,
-                product_id=str(bom.id),
-                bom_id=bom.id,
-                bom_number=bom.bom_number,
-                uom="PCS",
+                product_code=product_code,
+                product_name=product_name,
+                product_id=str(bom_id) if bom_id else None,
+                bom_id=bom_id,
+                bom_number=bom_number,
+                uom="SET" if template_request else "PCS",
+                traceability_required=template_request,
                 planned_quantity=payload.target_quantity,
                 completed_quantity=Decimal("0"),
                 rejected_quantity=Decimal("0"),
@@ -1510,7 +1627,15 @@ async def list_assembly_material_requests(
         )
         unit_code = _assembly_unit_scope(current_user)
         if unit_code is not None:
-            if not unit_code:
+            if isinstance(unit_code, set):
+                unit_codes = unit_code
+                query = query.where(MaterialRequestModel.id.in_(
+                    select(AssemblyOrderModel.material_request_id).where(
+                        AssemblyOrderModel.assembly_unit_code.in_(unit_codes) if unit_codes else AssemblyOrderModel.id.is_(None),
+                        AssemblyOrderModel.material_request_id.is_not(None),
+                    )
+                ))
+            elif not unit_code:
                 query = query.where(MaterialRequestModel.id.is_(None))
             else:
                 query = query.where(MaterialRequestModel.id.in_(
@@ -1584,10 +1709,12 @@ async def list_assembly_material_requests(
             results.append({
                 "id": str(req.id),
                 "request_number": req.request_number,
+                "requested_by": req.requested_by,
                 "assembly_unit_code": order.assembly_unit_code if order else None,
                 "order_id": str(order.id) if order else None,
                 "order_number": order.order_number if order else (req.remarks or "—"),
                 "order_status": effective_order_status,
+                "preassembly_qc_status": (await latest_status(uow.session, order.id) or ("LEGACY" if order.started_at else "PENDING")) if order else "PENDING",
                 "issue_transaction_exists": bool(order and order.material_issue_id) or bool(completed_pick),
                 "material_issue_id": str(order.material_issue_id) if order and order.material_issue_id else None,
                 "issue_transaction": {
@@ -1648,6 +1775,11 @@ async def list_assembly_picking_tasks(
                     .where(AssemblyOrderModel.assembly_unit_code.is_not(None))
                     .limit(1)
                 )
+            task_scope = _assembly_unit_scope(current_user)
+            if isinstance(task_scope, set) and (assembly_unit_code or "").upper() not in task_scope:
+                continue
+            if isinstance(task_scope, str) and (not task_scope or (assembly_unit_code or "").upper() != task_scope):
+                continue
             task_items = task.items or []
             first_item = task_items[0] if task_items else {}
             enriched_items = []
@@ -1785,7 +1917,7 @@ async def complete_assembly_picking_task(
         items = list(task.items or [])
         if not items:
             raise HTTPException(status_code=422, detail="Assembly picking task has no materials to pick.")
-        material_scan = payload.material_scan.strip()
+        material_scan = payload.material_scan
         # Completed-GRN QR labels contain a human-readable multi-line payload
         # ("Material Code: ..."), while older labels use QR-/JSON formats.
         # Normalize that payload before matching the task item.
@@ -1812,16 +1944,57 @@ async def complete_assembly_picking_task(
             batch_match = re.search(r"(?:QR-)?BATCH[-:]([A-Z0-9._/-]+)", material_scan, re.IGNORECASE)
             if batch_match:
                 scanned_batch_number = batch_match.group(1).strip()
+        registered_scan = await find_registered_material_qr(uow.session, material_scan)
+        child_locations = []
+        if registered_scan and registered_scan.kind == "PARENT":
+            material_scan_upper = registered_scan.master_code.upper()
+        elif registered_scan and registered_scan.kind == "CHILD":
+            child_locations = (await uow.session.execute(select(
+                PutawayMovementModel.material_code, PutawayMovementModel.batch_lot,
+                PutawayMovementModel.destination_location,
+            ).where(PutawayMovementModel.material_package_qr_id == registered_scan.id))).all()
         matched_items = [
             item for item in items
             if str(item.get("material_code") or "").upper() in material_scan_upper
         ]
+        if child_locations:
+            child_codes = {row.material_code.upper() for row in child_locations if row.batch_lot}
+            matched_items = [item for item in items if str(item.get("material_code") or "").upper() in child_codes]
+            if len(matched_items) != 1:
+                raise HTTPException(422, "The Child QR does not identify a single material on this pick.")
         if not matched_items and scanned_batch_number and len(items) == 1:
             matched_items = items
         if not matched_items:
             raise HTTPException(status_code=422, detail="Material QR does not match this Assembly picking task.")
+        if registered_scan and registered_scan.kind == "PARENT":
+            matched_items = [item for item in matched_items if
+                             str(item.get("material_code") or "").upper() == registered_scan.master_code.upper()]
+            if not matched_items:
+                raise HTTPException(422, "The scanned package is not required by this pick.")
         matched_item = matched_items[0]
         material_code = str(matched_item.get("material_code") or "").strip()
+        material_identity = await find_registered_material_qr(uow.session, material_code)
+        if material_identity and material_identity.kind == "CHILD" and (
+            not registered_scan or registered_scan.id != material_identity.id
+        ):
+            raise HTTPException(422, "Scan the original Child QR for this sub-material.")
+        package_id = await registered_package_for_code(uow.session, material_code)
+        if package_id and (not registered_scan or registered_scan.kind != "PARENT"
+                           or registered_scan.material_id != package_id or payload.quantity != 1):
+            raise HTTPException(422, "Scan the original Parent QR and pick one physical package at a time.")
+        if registered_scan and registered_scan.kind == "CHILD" and not child_locations:
+            # Component stock must be linked to the exact GRN batch, not just a display code.
+            child_batch = await uow.session.scalar(
+                select(GrnBatchModel.batch_number).join(GrnBatchQrModel, GrnBatchQrModel.batch_id == GrnBatchModel.id)
+                .join(GrnLineModel, GrnLineModel.id == GrnBatchModel.grn_line_id)
+                .where(GrnBatchQrModel.qr_code == material_scan,
+                       func.upper(GrnBatchQrModel.item_code) == material_code.upper(),
+                       GrnLineModel.material_package_id == registered_scan.material_id,
+                       GrnBatchModel.superseded.is_(False)).limit(1)
+            )
+            if not child_batch:
+                raise HTTPException(422, "This Child QR is not linked to an issued stock batch.")
+            scanned_batch_number = child_batch
         requested = Decimal(str(matched_item.get("requested_quantity") or matched_item.get("quantity") or 0))
         already_picked = Decimal(str(matched_item.get("picked_quantity") or matched_item.get("issued_quantity") or 0))
         remaining_to_pick = max(Decimal("0"), requested - already_picked)
@@ -1844,6 +2017,17 @@ async def complete_assembly_picking_task(
         location_filters = [
             func.lower(InventoryLocationBalanceModel.material_code) == material_code.lower(),
         ]
+        if child_locations:
+            issued_lots = [row for row in child_locations if row.batch_lot and row.material_code.upper() == material_code.upper()]
+            if material_identity and material_identity.kind == "CHILD":
+                # A rack transfer preserves the lot and changes the physical bin.
+                location_filters.append(InventoryLocationBalanceModel.batch_number.in_([row.batch_lot for row in issued_lots]))
+            else:
+                location_filters.append(or_(*[
+                    and_(InventoryLocationBalanceModel.batch_number == row.batch_lot,
+                         StorageLocationModel.location_code == row.destination_location)
+                    for row in issued_lots
+                ]))
         if zone_scan:
             # BIN QR values are normally the persisted location code. Accept
             # common prefixed forms as well, but never treat a material QR as
@@ -1883,6 +2067,19 @@ async def complete_assembly_picking_task(
         if not location_pair:
             raise HTTPException(status_code=422, detail=f"Scanned BIN does not contain available inventory for {material_code}.")
         location_balance, picked_location = location_pair
+        if child_locations:
+            scanned_batch_number = location_balance.batch_number
+        if package_id:
+            package_lot = location_balance.batch_number
+            matching_batch = await uow.session.scalar(
+                select(GrnBatchModel.id).join(GrnLineModel, GrnLineModel.id == GrnBatchModel.grn_line_id)
+                .where(GrnBatchModel.batch_number == package_lot,
+                       GrnLineModel.material_package_id == package_id,
+                       GrnBatchModel.superseded.is_(False)).limit(1)
+            ) if package_lot else None
+            if not matching_batch:
+                raise HTTPException(409, "The bin stock is not traceable to this registered package's receipt.")
+            scanned_batch_number = package_lot
         if location_balance.available_quantity < payload.quantity:
             raise HTTPException(
                 status_code=409,
@@ -2006,7 +2203,12 @@ async def complete_assembly_picking_task(
             item_copy = dict(item)
             if str(item_copy.get("material_code") or "").strip().casefold() == material_code.casefold():
                 new_picked_quantity = already_picked + payload.quantity
+                previous_scans = list(item_copy.get("qc_pick_scans") or [])
+                if already_picked and not previous_scans:
+                    previous_scans.append({"quantity": str(already_picked), "qr": item_copy.get("material_scan")})
+                previous_scans.append({"quantity": str(payload.quantity), "qr": material_scan})
                 item_copy.update(
+                    qc_pick_scans=previous_scans,
                     picked_quantity=float(new_picked_quantity),
                     material_scan=material_scan,
                     zone_scan=payload.zone_scan.strip(),
@@ -2551,55 +2753,153 @@ async def warehouse_issue_materials(
         }
 
 
-class ConfirmReceiptItemPayload(BaseModel):
-    material_code: str
-    received_quantity: Decimal = Field(..., ge=0)
-    material_scan: Optional[str] = None
+def _require_receipt_inspector(user: CurrentUser) -> None:
+    if user.raw_claims.get("account_role") != "SITE_ENGINEER" or not user.staff_account_id:
+        raise HTTPException(403, "An assigned Site Engineer must perform the receipt inspection.")
 
 
-class ConfirmMaterialReceiptPayload(BaseModel):
-    received_items: Optional[List[ConfirmReceiptItemPayload]] = None
-    remarks: Optional[str] = None
+async def _receipt_scope(session, request_id, user, *, lock=False):
+    roles = set(user.roles)
+    if not user.staff_account_id or not roles.intersection(
+        {"ASSEMBLY", "ASSEMBLY_MANAGER", "HEAD_ADMIN", "WAREHOUSE", "WAREHOUSE_MANAGER"}
+    ):
+        raise HTTPException(403, "Assembly receipt inspection access is required.")
+    request_query = select(MaterialRequestModel).where(MaterialRequestModel.id == request_id)
+    request = await session.scalar(request_query.with_for_update() if lock else request_query)
+    if not request:
+        raise HTTPException(404, "Material request not found.")
+    if roles.intersection({"WAREHOUSE", "WAREHOUSE_MANAGER"}):
+        warehouse = user.raw_claims.get("warehouse_code")
+        if warehouse and warehouse != request.warehouse_id:
+            raise HTTPException(404, "Material request not found.")
+    order_query = _scope_assembly_orders(
+        select(AssemblyOrderModel).where(AssemblyOrderModel.material_request_id == request.id), user,
+    )
+    order = await session.scalar(order_query.with_for_update() if lock else order_query)
+    if not order:
+        raise HTTPException(404, "No linked assembly order found for this request.")
+    return request, order
+
+
+async def _inspection_project_unit(session, order):
+    row = (await session.execute(select(AssemblyUnitModel, AssemblyProjectModel)
+        .outerjoin(AssemblyProjectModel, AssemblyProjectModel.id == AssemblyUnitModel.project_id)
+        .where(AssemblyUnitModel.unit_code == order.assembly_unit_code))).first()
+    unit, project = row if row else (None, None)
+    return {
+        "unit_code": order.assembly_unit_code, "unit_name": unit.unit_name if unit else None,
+        "project_id": str(project.id) if project else None,
+        "project_code": project.project_code if project else None,
+        "project_name": project.name if project else None,
+    }
+
+
+@router.get("/receipt-inspections/exceptions")
+async def list_receipt_inspection_exceptions(
+    response: Response, uow: UnitOfWork = Depends(get_uow),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    roles = set(current_user.roles)
+    if not current_user.staff_account_id or not roles.intersection(
+        {"ASSEMBLY_MANAGER", "HEAD_ADMIN", "WAREHOUSE", "WAREHOUSE_MANAGER"}
+    ):
+        raise HTTPException(403, "Inspection monitoring access is required.")
+    response.headers["Cache-Control"] = "no-store"
+    ordered = select(inspections, func.row_number().over(
+        partition_by=inspections.c.order_id,
+        order_by=(inspections.c.created_at.desc(), inspections.c.id.desc()),
+    ).label("rank")).subquery()
+    query = _scope_assembly_orders(select(
+        ordered.c.request_id, ordered.c.inspector, ordered.c.created_at, ordered.c.project_unit,
+        MaterialRequestModel.request_number,
+    ).join(MaterialRequestModel, MaterialRequestModel.id == ordered.c.request_id)
+     .join(AssemblyOrderModel, AssemblyOrderModel.id == ordered.c.order_id)
+     .where(ordered.c.rank == 1, ordered.c.status == "EXCEPTIONS"), current_user)
+    if roles.intersection({"WAREHOUSE", "WAREHOUSE_MANAGER"}) and (warehouse := current_user.raw_claims.get("warehouse_code")):
+        query = query.where(MaterialRequestModel.warehouse_id == warehouse)
+    async with uow:
+        rows = (await uow.session.execute(query.order_by(ordered.c.created_at.desc()).limit(100))).mappings()
+        return [{**row, "request_id": str(row["request_id"])} for row in rows]
+
+
+@router.get("/material-requests/{request_id}/receipt-inspection")
+async def get_receipt_inspection(
+    request_id: uuid.UUID, response: Response, uow: UnitOfWork = Depends(get_uow),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    async with uow:
+        req, order = await _receipt_scope(uow.session, request_id, current_user)
+        issue = await uow.session.get(MaterialIssueModel, order.material_issue_id) if order.material_issue_id else None
+        pick = await uow.session.get(PickTaskModel, order.pick_task_id) if order.pick_task_id else None
+        if not issue and not pick:
+            pick = await uow.session.scalar(select(PickTaskModel).where(
+                PickTaskModel.request_id == req.id, PickTaskModel.department == "Assembly",
+                PickTaskModel.completed_at.is_not(None),
+            ).order_by(PickTaskModel.completed_at.desc()).limit(1))
+        rows = (await uow.session.execute(select(inspections).where(inspections.c.order_id == order.id)
+            .order_by(inspections.c.created_at.desc(), inspections.c.id.desc()))).mappings().all()
+        return {
+            "request_number": req.request_number, "order_number": order.order_number,
+            "project_unit": await _inspection_project_unit(uow.session, order),
+            "components": await issued_components(uow.session, issue.items if issue else pick.items if pick and pick.completed_at else []),
+            "status": rows[0]["status"] if rows else "PENDING",
+            "can_inspect": current_user.raw_claims.get("account_role") == "SITE_ENGINEER"
+                and not order.started_at and (bool(issue or (pick and pick.completed_at)))
+                and (not rows or rows[0]["status"] != "PASSED"),
+            "history": [{
+                "id": str(row["id"]), "inspector": row["inspector"], "created_at": row["created_at"].isoformat(),
+                "status": row["status"], "project_unit": row["project_unit"],
+                "results": [{**{k: v for k, v in line.items() if k != "photo"},
+                            "has_photo": bool(line.get("photo"))} for line in row["results"]],
+            } for row in rows],
+        }
+
+
+@router.get("/material-requests/{request_id}/receipt-inspection/{inspection_id}/evidence/{index}")
+async def get_receipt_evidence(
+    request_id: uuid.UUID, inspection_id: uuid.UUID, index: int,
+    uow: UnitOfWork = Depends(get_uow), current_user: CurrentUser = Depends(get_current_user),
+):
+    async with uow:
+        _, order = await _receipt_scope(uow.session, request_id, current_user)
+        rows = await uow.session.scalar(select(inspections.c.results).where(
+            inspections.c.id == inspection_id, inspections.c.order_id == order.id,
+        ))
+        if not rows or not 0 <= index < len(rows) or not rows[index].get("photo"):
+            raise HTTPException(404, "Inspection photo not found.")
+        header, data = rows[index]["photo"].split(",", 1)
+        return Response(base64.b64decode(data), media_type=header.removeprefix("data:").split(";")[0],
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.post("/material-requests/{request_id}/confirm-receipt")
 async def confirm_assembly_material_receipt(
-    request_id: str,
-    payload: Optional[ConfirmMaterialReceiptPayload] = None,
+    request_id: uuid.UUID,
+    payload: ReceiptInspection,
+    request: Request,
     uow: UnitOfWork = Depends(get_uow),
-    current_user: Optional[CurrentUser] = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
 ):
-    """
-    Step 2.2: Assembly receives the issued materials and confirms receipt.
-    1. Shows materials issued by Warehouse.
-    2. Validates that Warehouse has actually issued the materials (order status is MATERIAL_ISSUED).
-    3. Prevents duplicate receipt if already received (rejects with 409 Conflict).
-    4. Records actual received quantities, user and timestamp.
-    5. Updates AssemblyOrder status to 'MATERIAL_READY' to unlock Step 3: Production.
-    6. Updates MaterialRequest status to 'RECEIVED'.
-    """
+    _require_receipt_inspector(current_user)
     async with uow:
-        try:
-            req_uuid = uuid.UUID(request_id)
-            q = select(MaterialRequestModel).where(
-                or_(MaterialRequestModel.id == req_uuid, MaterialRequestModel.request_number == request_id)
-            )
-        except ValueError:
-            q = select(MaterialRequestModel).where(MaterialRequestModel.request_number == request_id)
-
-        res = await uow.session.execute(q.with_for_update())
-        req = res.scalars().first()
-        if not req:
-            raise HTTPException(status_code=404, detail=f"Material request '{request_id}' not found.")
-
-        ord_res = await uow.session.execute(
-            _scope_assembly_orders(select(AssemblyOrderModel).where(
-                or_(AssemblyOrderModel.material_request_id == req.id, AssemblyOrderModel.request_number == req.request_number)
-            ).limit(1), current_user)
-        )
-        order = ord_res.scalars().first()
-        if not order:
-            raise HTTPException(status_code=404, detail=f"No linked Assembly Order found for request '{req.request_number}'.")
+        req, order = await _receipt_scope(uow.session, request_id, current_user, lock=True)
+        saved = (await uow.session.execute(select(inspections.c.order_id, inspections.c.status,
+            inspections.c.inspector_id, inspections.c.results).where(inspections.c.id == payload.submission_id))).first()
+        if saved:
+            if saved.order_id != order.id or str(saved.inspector_id) != current_user.staff_account_id:
+                raise HTTPException(409, "Inspection submission ID is already in use.")
+            sent = [item.model_dump(mode="json") for item in payload.components]
+            stored = {item["key"]: item for item in saved.results}
+            if (payload.exceptions != (saved.status == "EXCEPTIONS") or len(sent) != len(stored)
+                or len({item["key"] for item in sent}) != len(stored)
+                or any(any(stored.get(item["key"], {}).get(field) != value for field, value in item.items()) for item in sent)):
+                raise HTTPException(409, "This inspection submission ID was already used with different results.")
+            return {"status": saved.status, "message": "This inspection was already recorded."}
+        if await latest_status(uow.session, order.id) == "PASSED":
+            raise HTTPException(409, "This receipt inspection is already complete.")
+        if order.started_at or order.status not in {"MATERIAL_ISSUED", "MATERIAL_READY", "APPROVED", "MATERIAL_SHORTAGE"}:
+            raise HTTPException(409, "This assembly order is not awaiting a receipt inspection.")
 
         completed_pick = await uow.session.get(PickTaskModel, order.pick_task_id) if order.pick_task_id else None
         if not completed_pick:
@@ -2622,23 +2922,8 @@ async def confirm_assembly_material_receipt(
 
         existing_receipt = await uow.session.scalar(select(AssemblyMaterialReceiptModel.id).where(
             AssemblyMaterialReceiptModel.assembly_order_id == order.id).limit(1))
-        if existing_receipt:
-            raise HTTPException(409, "Material receipt is already recorded. Refresh the request to see its current status.")
-
-        # Validation: Duplicate receipt prevention
-        if order.status in ("MATERIAL_READY", "IN_PROGRESS", "COMPLETED") or req.status == "RECEIVED":
-            rec_date_str = order.material_received_at.isoformat() if order.material_received_at else "previously"
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Duplicate receipt prevented: Materials for Order {order.order_number} were already confirmed received on {rec_date_str} by {order.material_received_by or 'Assembly Operator'}.",
-            )
-
-        # Validation: Require prior Warehouse issue
-        if req.status != "ISSUED" and order.status != "MATERIAL_ISSUED":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot confirm receipt: Materials have not been issued by Warehouse yet. Current status is '{req.status}'.",
-            )
+        if req.status not in {"ISSUED", "RECEIVED"} and order.status != "MATERIAL_ISSUED":
+            raise HTTPException(409, "Warehouse must issue the materials before inspection.")
 
         user_name = current_user.username if current_user and current_user.username else "Assembly Operator"
         now = datetime.now()
@@ -2654,7 +2939,8 @@ async def confirm_assembly_material_receipt(
                 pick_task_id=completed_pick.id,
                 request_id=req.id,
                 department="Assembly",
-                items=completed_pick.items or [],
+                items=[{**item, "issued_quantity": item.get("issued_quantity") or item.get("picked_quantity")}
+                       for item in completed_pick.items or []],
                 issued_by=completed_pick.completed_by or "Warehouse Operator",
                 received_by="PENDING RECEIPT",
                 issued_at=issue_now,
@@ -2665,19 +2951,42 @@ async def confirm_assembly_material_receipt(
         if not order.material_issue_id:
             raise HTTPException(status_code=400, detail="No persisted warehouse Material Issue is linked to this production order")
         issue_rec = await uow.session.get(MaterialIssueModel, order.material_issue_id)
-        if not issue_rec:
+        if not issue_rec or issue_rec.request_id != req.id:
             raise HTTPException(status_code=404, detail="Linked Material Issue record was not found")
 
-        # Build map of received quantities
-        custom_qty_map: Dict[str, float] = {}
-        if payload and payload.received_items:
-            for item_in in payload.received_items:
-                code_key = item_in.material_code.strip().casefold()
-                if code_key in custom_qty_map:
-                    raise HTTPException(422, detail="Duplicate material lines submitted. Refresh the request and enter one received quantity per material.")
-                custom_qty_map[code_key] = float(item_in.received_quantity)
-                if item_in.material_scan and item_in.material_code.upper() not in item_in.material_scan.upper():
-                    raise HTTPException(status_code=422, detail=f"Scanned material QR does not match {item_in.material_code}")
+        components = await issued_components(uow.session, issue_rec.items)
+        results = validate_results(components, payload)
+        required_lines = _group_material_lines(order.items)
+        if not payload.exceptions and (not required_lines or any(
+            Decimal(str(_material_fulfillment(item["material_code"], item.get("required_quantity", 0), [], issue_rec.items)["issued_quantity"] or 0))
+            < Decimal(str(item.get("required_quantity", 0))) for item in required_lines
+        )):
+            raise HTTPException(409, "Warehouse has not issued every quantity required by this order.")
+        values = inspection_values(payload, order, req, issue_rec, current_user,
+                                   await _inspection_project_unit(uow.session, order), results)
+        await uow.session.execute(inspections.insert().values(**values))
+        request.state.audit_action = "PREASSEMBLY_QC_EXCEPTIONS" if payload.exceptions else "PREASSEMBLY_QC_PASSED"
+        if payload.exceptions:
+            order.status = "MATERIAL_ISSUED"
+            req.approval_history = [*(req.approval_history or []), {
+                "status": "QC_EXCEPTIONS", "actor": user_name,
+                "comments": "Pre-assembly exceptions recorded. Materials are held for Warehouse review.",
+                "timestamp": now.isoformat(),
+            }]
+            uow.session.add(NotificationModel(
+                user_role="WAREHOUSE", title=f"Pre-assembly QC exceptions: {req.request_number}",
+                message="Review the failed components before arranging repair, return or replacement.",
+                link="/inventory?tab=picking",
+            ))
+            await uow.commit()
+            return {"status": "EXCEPTIONS", "message": "Inspection exceptions recorded. Production remains blocked."}
+        if existing_receipt:
+            if any(Decimal(str(item.get("received_quantity") or 0)) < Decimal(str(item.get("required_quantity") or 0))
+                   for item in required_lines):
+                raise HTTPException(409, "An earlier short receipt must be reconciled by Warehouse before reinspection.")
+            order.status = "MATERIAL_READY"
+            await uow.commit()
+            return {"status": "PASSED", "message": "Pre-assembly QC passed for the existing receipt."}
 
         # Update order item lines with actual received quantities
         updated_items = []
@@ -2686,7 +2995,9 @@ async def confirm_assembly_material_receipt(
             issued_qty = _material_fulfillment(code, itm.get("required_quantity", 0), [], issue_rec.items)["issued_quantity"]
             if issued_qty is None:
                 raise HTTPException(status_code=422, detail=f"Warehouse issued quantity for {code} is missing. Receipt cannot use requested quantity.")
-            received_qty = custom_qty_map.get(code.casefold(), issued_qty)
+            received_qty = issued_qty
+            scans = {line["issued_qr"] for line in results if line["material_code"] == code and not line["parent_qr"] and line["issued_qr"]}
+            receipt_scan = next(iter(scans)) if len(scans) == 1 else None
             itm_copy = dict(itm)
             itm_copy["issued_quantity"] = issued_qty
             itm_copy["received_quantity"] = received_qty
@@ -2697,10 +3008,10 @@ async def confirm_assembly_material_receipt(
                 raise HTTPException(status_code=422, detail=f"Received quantity for {code} exceeds issued quantity")
             uow.session.add(AssemblyMaterialReceiptModel(
                 id=uuid.uuid4(), assembly_order_id=order.id, material_issue_id=order.material_issue_id,
-                material_code=code, material_qr=next((x.material_scan for x in (payload.received_items if payload else []) if x.material_code == code), None),
+                material_code=code, material_qr=receipt_scan if receipt_scan and len(receipt_scan) <= 128 else None,
                 issued_quantity=Decimal(str(issued_qty)), received_quantity=received_decimal,
                 uom=itm.get("uom", "PCS"), received_by=user_name, received_at=now,
-                remarks=payload.remarks if payload else None,
+                remarks="Passed mandatory pre-assembly QC.",
             ))
 
         # Update AssemblyOrder
@@ -2795,6 +3106,7 @@ async def list_production_orders(
 
         res = await uow.session.execute(query)
         orders = res.scalars().all()
+        source_codes = await _order_source_material_codes(uow.session, orders)
 
         rejected_order_ids = await _rejected_order_ids(uow.session, orders)
         results = []
@@ -2804,13 +3116,15 @@ async def list_production_orders(
             accepted = {"READY": {"MATERIAL_READY"}, "IN_PRODUCTION": {"IN_PRODUCTION", "IN-PROGRESS", "RUNNING"}, "COMPLETED": {"QC_PENDING", "COMPLETED", "CLOSED"}}.get(st_filter, {st_filter})
             if st_filter != "ALL" and effective_status not in accepted:
                 continue
-            can_start = effective_status == "MATERIAL_READY"
+            qc_status = await latest_status(uow.session, o.id)
+            can_start = effective_status == "MATERIAL_READY" and qc_status == "PASSED"
             can_complete = effective_status in ("IN_PRODUCTION", "IN-PROGRESS", "RUNNING")
             results.append({
                 "id": str(o.id),
                 "order_number": o.order_number,
                 "assembly_unit_code": o.assembly_unit_code,
                 "product_code": o.product_code or "",
+                "source_package_codes": source_codes.get(o.id, []),
                 "product_name": o.product_name,
                 "target_quantity": float(o.planned_quantity),
                 "produced_quantity": float(o.completed_quantity),
@@ -2823,6 +3137,7 @@ async def list_production_orders(
                 "assigned_operator": o.assigned_operator,
                 "material_request_number": o.request_number,
                 "can_start": can_start,
+                "preassembly_qc_status": qc_status or ("LEGACY" if o.started_at else "PENDING"),
                 "can_complete": can_complete,
                 "traceability_required": bool(o.traceability_required),
                 "started_at": o.started_at.isoformat() if o.started_at else None,
@@ -2853,11 +3168,17 @@ async def start_production(
         except ValueError:
             q = _scope_assembly_orders(select(AssemblyOrderModel).where(AssemblyOrderModel.order_number == order_id), current_user)
 
-        res = await uow.session.execute(q)
+        res = await uow.session.execute(q.with_for_update())
         order = res.scalars().first()
         if not order:
             raise HTTPException(status_code=404, detail=f"Assembly Order '{order_id}' not found.")
         _require_assembly_unit(order, current_user)
+
+        qc_status = await latest_status(uow.session, order.id)
+        if qc_status != "PASSED":
+            detail = ("Resolve and reinspect the failed components first." if qc_status == "EXCEPTIONS"
+                      else "Complete the pre-assembly quality inspection in Confirm Receipt first.")
+            raise HTTPException(409, f"Production is blocked. {detail}")
 
         # Require materials confirmed received
         if order.status != "MATERIAL_READY":
@@ -2925,7 +3246,8 @@ async def start_production(
 
 class MaterialConsumptionPayload(BaseModel):
     material_code: str = Field(..., min_length=1, max_length=64)
-    grn_batch_id: uuid.UUID
+    grn_batch_id: uuid.UUID | None = None
+    component_putaway_id: uuid.UUID | None = None
     material_qr: str = Field(..., min_length=1, max_length=128)
     actual_consumed: Decimal = Field(..., gt=0, max_digits=18, decimal_places=4)
     uom: str = Field(..., min_length=1, max_length=32)
@@ -2937,7 +3259,8 @@ def _consumption_event_response(event: AssemblyMaterialConsumptionEventModel, re
         "consumption_event_id": str(event.id),
         "assembly_order_id": str(event.assembly_order_id),
         "material_code": event.material_code,
-        "grn_batch_id": str(event.grn_batch_id),
+        "grn_batch_id": str(event.grn_batch_id) if event.grn_batch_id else None,
+        "component_putaway_id": str(event.component_putaway_id) if event.component_putaway_id else None,
         "original_material_qr_reference": event.material_qr,
         "consumed_quantity": float(event.actual_consumed),
         "uom": event.uom,
@@ -2949,6 +3272,23 @@ def _consumption_event_response(event: AssemblyMaterialConsumptionEventModel, re
     }
 
 
+def _consumption_lot(grn_batch_id, component_putaway_id):
+    if component_putaway_id:
+        movement = PutawayMovementModel.__table__.alias("component_source")
+        lot = select(movement.c.batch_lot).where(movement.c.id == component_putaway_id).scalar_subquery()
+        return AssemblyMaterialConsumptionEventModel.component_putaway_id.in_(
+            select(PutawayMovementModel.id).where(PutawayMovementModel.batch_lot == lot)
+        )
+    return AssemblyMaterialConsumptionEventModel.grn_batch_id == grn_batch_id
+
+
+async def _consumption_batch_number(session, event):
+    if event.component_putaway_id:
+        return await session.scalar(select(PutawayMovementModel.batch_lot).where(
+            PutawayMovementModel.id == event.component_putaway_id))
+    return await session.scalar(select(GrnBatchModel.batch_number).where(GrnBatchModel.id == event.grn_batch_id))
+
+
 async def _remaining_for_consumption_event(session, event: AssemblyMaterialConsumptionEventModel) -> Decimal:
     order = await session.get(AssemblyOrderModel, event.assembly_order_id)
     if order is None or not order.pick_task_id or not order.material_issue_id:
@@ -2957,7 +3297,7 @@ async def _remaining_for_consumption_event(session, event: AssemblyMaterialConsu
     material_issue = (await session.execute(select(
         MaterialIssueModel.id, MaterialIssueModel.pick_task_id, MaterialIssueModel.issue_number
     ).where(MaterialIssueModel.id == order.material_issue_id))).first()
-    batch_number = await session.scalar(select(GrnBatchModel.batch_number).where(GrnBatchModel.id == event.grn_batch_id))
+    batch_number = await _consumption_batch_number(session, event)
     receipt = await session.scalar(select(AssemblyMaterialReceiptModel).where(
         AssemblyMaterialReceiptModel.assembly_order_id == order.id,
         AssemblyMaterialReceiptModel.material_issue_id == order.material_issue_id,
@@ -2975,7 +3315,7 @@ async def _remaining_for_consumption_event(session, event: AssemblyMaterialConsu
     )) or Decimal("0")
     batch_consumed = await session.scalar(select(func.coalesce(func.sum(AssemblyMaterialConsumptionEventModel.actual_consumed), 0)).where(
         AssemblyMaterialConsumptionEventModel.assembly_order_id == order.id,
-        AssemblyMaterialConsumptionEventModel.grn_batch_id == event.grn_batch_id,
+        _consumption_lot(event.grn_batch_id, event.component_putaway_id),
         func.upper(func.trim(AssemblyMaterialConsumptionEventModel.material_code)) == event.material_code.upper(),
     )) or Decimal("0")
     material_consumed = await session.scalar(select(func.coalesce(func.sum(AssemblyMaterialConsumptionEventModel.actual_consumed), 0)).where(
@@ -3056,13 +3396,75 @@ async def get_material_consumption_history(
             "can_complete": not (required and bool(missing)),
             "events": [{
                 "consumption_event_id": str(event.id), "material_code": event.material_code,
-                "grn_batch_id": str(event.grn_batch_id), "batch_number": await uow.session.scalar(
-                    select(GrnBatchModel.batch_number).where(GrnBatchModel.id == event.grn_batch_id)),
+                "grn_batch_id": str(event.grn_batch_id) if event.grn_batch_id else None,
+                "component_putaway_id": str(event.component_putaway_id) if event.component_putaway_id else None,
+                "batch_number": await _consumption_batch_number(uow.session, event),
                 "material_qr": event.material_qr, "consumed_quantity": float(event.actual_consumed),
                 "uom": event.uom, "consumed_at": event.consumed_at.isoformat(),
                 "recorded_by": event.recorded_by, "status": "VERIFIED",
             } for event in events],
         }
+
+
+async def _verify_component_consumption(session, order, child_qr):
+    code = child_qr.payload
+    if not any(isinstance(item, dict) and item.get("material_code") == code for item in order.items or []):
+        raise HTTPException(409, "This sub-material is not assigned to the selected Assembly order")
+    task = await session.get(PickTaskModel, order.pick_task_id) if order.pick_task_id else None
+    issue = await session.scalar(select(MaterialIssueModel.id).where(
+        MaterialIssueModel.id == order.material_issue_id, MaterialIssueModel.pick_task_id == order.pick_task_id,
+    )) if order.material_issue_id else None
+    if not task or not issue:
+        raise HTTPException(409, "Order has no linked Warehouse pick and issue records")
+    receipt = await session.scalar(select(AssemblyMaterialReceiptModel).where(
+        AssemblyMaterialReceiptModel.assembly_order_id == order.id,
+        AssemblyMaterialReceiptModel.material_issue_id == issue,
+        AssemblyMaterialReceiptModel.material_code == code,
+    ))
+    if not receipt:
+        raise HTTPException(409, "Assembly has not confirmed receipt of this sub-material")
+
+    warehouse_issue = (select(InventoryMovementHistoryModel.id).where(
+        InventoryMovementHistoryModel.movement_type == "TAKEAWAY",
+        InventoryMovementHistoryModel.to_location == "ASSEMBLY",
+        InventoryMovementHistoryModel.reference_document == task.task_number,
+        InventoryMovementHistoryModel.material_code == code,
+        InventoryMovementHistoryModel.material_qr == code,
+        InventoryMovementHistoryModel.batch_lot == PutawayMovementModel.batch_lot,
+    )).exists()
+    sources = (await session.scalars(select(PutawayMovementModel).where(
+        PutawayMovementModel.material_package_qr_id == child_qr.id,
+        PutawayMovementModel.material_code == code, warehouse_issue,
+    ).order_by(PutawayMovementModel.confirmed_at, PutawayMovementModel.id))).all()
+    if not sources:
+        raise HTTPException(409, "This Child QR was not issued to the selected Assembly order")
+    result = None
+    for source in sources:
+        event = AssemblyMaterialConsumptionEventModel(
+            assembly_order_id=order.id, material_code=code, component_putaway_id=source.id,
+        )
+        remaining = await _remaining_for_consumption_event(session, event)
+        issued = await session.scalar(select(func.sum(InventoryMovementHistoryModel.quantity)).where(
+            InventoryMovementHistoryModel.movement_type == "TAKEAWAY",
+            InventoryMovementHistoryModel.to_location == "ASSEMBLY",
+            InventoryMovementHistoryModel.reference_document == task.task_number,
+            InventoryMovementHistoryModel.material_code == code,
+            InventoryMovementHistoryModel.material_qr == code,
+            InventoryMovementHistoryModel.batch_lot == source.batch_lot,
+        ))
+        consumed = await session.scalar(select(func.coalesce(func.sum(AssemblyMaterialConsumptionEventModel.actual_consumed), 0))
+            .where(AssemblyMaterialConsumptionEventModel.assembly_order_id == order.id,
+                   AssemblyMaterialConsumptionEventModel.material_code == code, _consumption_lot(None, source.id)))
+        result = {
+            "material_code": code, "material_name": child_qr.name or code,
+            "grn_batch_id": None, "component_putaway_id": str(source.id), "batch_number": source.batch_lot,
+            "material_qr": code, "quantity_issued": float(issued), "quantity_received": float(receipt.received_quantity),
+            "quantity_already_consumed": float(consumed), "remaining_quantity": float(remaining),
+            "uom": receipt.uom, "verified": True,
+        }
+        if remaining > 0:
+            break
+    return result
 
 
 @router.get("/orders/{order_id}/material-consumption/verify")
@@ -3078,6 +3480,10 @@ async def verify_material_consumption_qr(
         order = await _get_assembly_traceability_order(uow.session, order_id, current_user)
         if order.status not in ("IN_PRODUCTION", "IN-PROGRESS", "RUNNING"):
             raise HTTPException(status_code=409, detail="Order must be in production to verify material")
+        child_qr = await find_registered_material_qr(uow.session, scanned_qr.strip())
+        if child_qr and child_qr.kind == "CHILD":
+            return await _verify_component_consumption(uow.session, order, child_qr)
+
         # GRN labels encode a descriptive payload. Resolve its material and lot
         # fields back to the already persisted QR row, then submit that canonical
         # identity to Phase 2A; never treat the scanned text as a new identity.
@@ -3166,6 +3572,8 @@ async def record_material_consumption(
     idempotency_key = payload.idempotency_key.strip()
     if not material_code or not material_qr or not uom or not idempotency_key:
         raise HTTPException(status_code=422, detail="Material, original QR, UOM, and idempotency key are required")
+    if (payload.grn_batch_id is None) == (payload.component_putaway_id is None):
+        raise HTTPException(422, "Provide exactly one verified warehouse source for the original QR")
 
     async with uow:
         try:
@@ -3191,6 +3599,7 @@ async def record_material_consumption(
                 existing.assembly_order_id == order.id
                 and existing.material_code.strip().casefold() == material_code.casefold()
                 and existing.grn_batch_id == payload.grn_batch_id
+                and existing.component_putaway_id == payload.component_putaway_id
                 and existing.material_qr == material_qr
                 and existing.actual_consumed == payload.actual_consumed
                 and existing.uom.strip().casefold() == uom.casefold()
@@ -3217,23 +3626,31 @@ async def record_material_consumption(
         if not pick_task or not material_issue or material_issue.pick_task_id != pick_task.id:
             raise HTTPException(status_code=409, detail="Order's linked Warehouse issue is invalid")
 
-        qr_row = await uow.session.scalar(select(GrnBatchQrModel).where(
-            GrnBatchQrModel.qr_code == material_qr,
-            GrnBatchQrModel.batch_id == payload.grn_batch_id,
-            func.upper(func.trim(GrnBatchQrModel.item_code)) == material_code.upper(),
-        ).with_for_update())
-        if qr_row is None:
-            raise HTTPException(status_code=422, detail="Original material QR does not match the supplied GRN batch and material")
-
-        batch = (await uow.session.execute(
-            select(GrnBatchModel.batch_number, GrnLineModel.item_code)
-            .join(GrnLineModel, GrnLineModel.id == GrnBatchModel.grn_line_id)
-            .where(GrnBatchModel.id == payload.grn_batch_id)
-            .with_for_update()
-        )).first()
-        if batch is None or batch.item_code.strip().casefold() != material_code.casefold():
-            raise HTTPException(status_code=422, detail="GRN batch does not belong to this material")
-        batch_number = batch.batch_number
+        qr_row_id = None
+        if payload.component_putaway_id:
+            child_qr = await find_registered_material_qr(uow.session, material_qr)
+            if not child_qr or child_qr.kind != "CHILD" or child_qr.payload != material_code:
+                raise HTTPException(422, "Scan the exact original Child QR for this sub-material")
+            verified = await _verify_component_consumption(uow.session, order, child_qr)
+            if verified["component_putaway_id"] != str(payload.component_putaway_id):
+                raise HTTPException(409, "The verified component source changed. Scan the Child QR again.")
+            batch_number = verified["batch_number"]
+        else:
+            qr_row = await uow.session.scalar(select(GrnBatchQrModel).where(
+                GrnBatchQrModel.qr_code == material_qr,
+                GrnBatchQrModel.batch_id == payload.grn_batch_id,
+                func.upper(func.trim(GrnBatchQrModel.item_code)) == material_code.upper(),
+            ).with_for_update())
+            if qr_row is None:
+                raise HTTPException(status_code=422, detail="Original material QR does not match the supplied GRN batch and material")
+            batch = (await uow.session.execute(
+                select(GrnBatchModel.batch_number, GrnLineModel.item_code)
+                .join(GrnLineModel, GrnLineModel.id == GrnBatchModel.grn_line_id)
+                .where(GrnBatchModel.id == payload.grn_batch_id).with_for_update()
+            )).first()
+            if batch is None or batch.item_code.strip().casefold() != material_code.casefold():
+                raise HTTPException(status_code=422, detail="GRN batch does not belong to this material")
+            qr_row_id, batch_number = qr_row.id, batch.batch_number
 
         receipt = await uow.session.scalar(select(AssemblyMaterialReceiptModel).where(
             AssemblyMaterialReceiptModel.assembly_order_id == order.id,
@@ -3253,6 +3670,7 @@ async def record_material_consumption(
             func.upper(func.trim(InventoryMovementHistoryModel.material_code)) == material_code.upper(),
             InventoryMovementHistoryModel.batch_lot == batch_number,
             InventoryMovementHistoryModel.reference_document == pick_task.task_number,
+            InventoryMovementHistoryModel.material_qr == material_qr if payload.component_putaway_id else True,
         ).with_for_update())).all()
         if not movements:
             raise HTTPException(status_code=409, detail="This GRN batch was not issued to the linked Assembly order")
@@ -3265,7 +3683,7 @@ async def record_material_consumption(
         ).where(
             AssemblyMaterialConsumptionEventModel.assembly_order_id == order.id,
             func.upper(func.trim(AssemblyMaterialConsumptionEventModel.material_code)) == material_code.upper(),
-            AssemblyMaterialConsumptionEventModel.grn_batch_id == payload.grn_batch_id,
+            _consumption_lot(payload.grn_batch_id, payload.component_putaway_id),
         )) or Decimal("0")
         existing_material_consumed = await uow.session.scalar(select(
             func.coalesce(func.sum(AssemblyMaterialConsumptionEventModel.actual_consumed), 0)
@@ -3306,8 +3724,9 @@ async def record_material_consumption(
             assembly_order_id=order.id,
             material_code=material_code,
             grn_batch_id=payload.grn_batch_id,
-            grn_batch_qr_id=qr_row.id,
-            material_qr=qr_row.qr_code,
+            grn_batch_qr_id=qr_row_id,
+            component_putaway_id=payload.component_putaway_id,
+            material_qr=material_qr,
             idempotency_key=idempotency_key,
             actual_consumed=payload.actual_consumed,
             uom=uom,
@@ -3387,14 +3806,23 @@ async def complete_production(
                     AssemblyMaterialConsumptionEventModel.material_code,
                     func.sum(AssemblyMaterialConsumptionEventModel.actual_consumed),
                 )
-                .join(
+                .outerjoin(
                     GrnBatchQrModel,
                     (GrnBatchQrModel.id == AssemblyMaterialConsumptionEventModel.grn_batch_qr_id)
                     & (GrnBatchQrModel.batch_id == AssemblyMaterialConsumptionEventModel.grn_batch_id)
                     & (GrnBatchQrModel.qr_code == AssemblyMaterialConsumptionEventModel.material_qr)
                     & (func.upper(func.trim(GrnBatchQrModel.item_code)) == func.upper(func.trim(AssemblyMaterialConsumptionEventModel.material_code))),
                 )
-                .where(AssemblyMaterialConsumptionEventModel.assembly_order_id == order.id)
+                .outerjoin(PutawayMovementModel,
+                           PutawayMovementModel.id == AssemblyMaterialConsumptionEventModel.component_putaway_id)
+                .outerjoin(identities, and_(
+                    identities.c.id == PutawayMovementModel.material_package_qr_id,
+                    identities.c.kind == "CHILD",
+                    identities.c.payload == AssemblyMaterialConsumptionEventModel.material_qr,
+                    PutawayMovementModel.material_code == AssemblyMaterialConsumptionEventModel.material_code,
+                ))
+                .where(AssemblyMaterialConsumptionEventModel.assembly_order_id == order.id,
+                       or_(GrnBatchQrModel.id.is_not(None), identities.c.id.is_not(None)))
                 .group_by(AssemblyMaterialConsumptionEventModel.material_code)
             )).all()
             verified_consumption_by_code = {
@@ -3576,7 +4004,6 @@ async def _assembly_qc_components(session, order: AssemblyOrderModel) -> list[di
 
 class QualityInspectionPayload(BaseModel):
     authorized_person_confirmed: bool = Field(..., strict=True)
-    inspector_name: str = Field(..., max_length=128)
 
     @field_validator("authorized_person_confirmed")
     @classmethod
@@ -3584,15 +4011,6 @@ class QualityInspectionPayload(BaseModel):
         if not value:
             raise ValueError("Confirm quality check was performed by an authorized person.")
         return value
-
-    @field_validator("inspector_name")
-    @classmethod
-    def validate_inspector_name(cls, value: str) -> str:
-        name = value.strip()
-        if not (2 <= len(name) <= 128 and sum(c.isalpha() for c in name) >= 2
-                and all(c.isalpha() or c in " .'-" or unicodedata.category(c).startswith("M") for c in name)):
-            raise ValueError("Enter a valid inspector name (2-128 characters, at least two letters).")
-        return name
 
     order_id: str
     passed_quantity: Decimal = Field(..., ge=0, description="Quantity that passed QC")
@@ -3660,6 +4078,7 @@ async def list_quality_inspections(
         res = await uow.session.execute(orders_q)
         rows = res.all()
 
+        source_codes = await _order_source_material_codes(uow.session, {order.id: order for order, _, _ in rows}.values())
         results = []
         for order, inspection, has_checklist in rows:
             # Determine effective QC status
@@ -3669,7 +4088,6 @@ async def list_quality_inspections(
                 failed_qty = float(inspection.failed_quantity)
                 rework_qty = float(inspection.rework_quantity)
                 held_qty = float(inspection.held_quantity)
-                inspected_by = inspection.inspected_by
                 inspected_at = inspection.inspected_at.isoformat() if inspection.inspected_at else None
                 qc_notes = inspection.notes
             else:
@@ -3678,7 +4096,6 @@ async def list_quality_inspections(
                 failed_qty = 0.0
                 rework_qty = 0.0
                 held_qty = 0.0
-                inspected_by = None
                 inspected_at = None
                 qc_notes = None
 
@@ -3690,9 +4107,8 @@ async def list_quality_inspections(
                     sterm in order.order_number.lower()
                     or (order.product_name and sterm in order.product_name.lower())
                     or (order.product_code and sterm in order.product_code.lower())
-                    or (inspected_by and sterm in inspected_by.lower())
                 )
-                if not matches:
+                if not matches and not _matches_source_material_code(sterm, source_codes.get(order.id, [])):
                     continue
 
             # Filter by status
@@ -3706,6 +4122,7 @@ async def list_quality_inspections(
                 "order_number": order.order_number,
                 "assembly_unit_code": order.assembly_unit_code,
                 "product_code": order.product_code or "",
+                "source_package_codes": source_codes.get(order.id, []),
                 "product_name": order.product_name,
                 "uom": order.uom or "PCS",
                 "produced_quantity": float(order.completed_quantity),
@@ -3717,7 +4134,6 @@ async def list_quality_inspections(
                 "qc_status": qc_st,
                 "qc_status_group": qc_group,
                 "order_status": order.status,
-                "inspected_by": inspected_by,
                 "inspected_at": inspected_at,
                 "notes": qc_notes,
                 "has_checklist": has_checklist,
@@ -3775,7 +4191,7 @@ async def perform_quality_inspection(
             if existing_ins and existing_ins.status == "PASSED":
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Order '{order.order_number}' was already inspected and PASSED QC on {existing_ins.inspected_at.isoformat()} by {existing_ins.inspected_by}.",
+                    detail=f"Order '{order.order_number}' already passed QC on {existing_ins.inspected_at.isoformat()}.",
                 )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -3814,7 +4230,6 @@ async def perform_quality_inspection(
                 raise HTTPException(422, "Failed quantity must match the units with unchecked items.")
             checklist = {"components": components, "findings": [entry.model_dump() for entry in entries]}
 
-        inspector_name = payload.inspector_name
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         # Determine QC outcome status
@@ -3845,7 +4260,7 @@ async def perform_quality_inspection(
                 rework_quantity=payload.rework_quantity,
                 held_quantity=payload.held_quantity,
                 status=qc_status,
-                inspected_by=inspector_name,
+                inspected_by=current_user.username,
                 inspected_by_user_id=current_user.subject,
                 authorized_person_confirmed=payload.authorized_person_confirmed,
                 notes=payload.notes,
@@ -3862,7 +4277,7 @@ async def perform_quality_inspection(
             inspection.rework_quantity = payload.rework_quantity
             inspection.held_quantity = payload.held_quantity
             inspection.status = qc_status
-            inspection.inspected_by = inspector_name
+            inspection.inspected_by = current_user.username
             inspection.inspected_by_user_id = current_user.subject
             inspection.authorized_person_confirmed = payload.authorized_person_confirmed
             inspection.notes = payload.notes
@@ -3953,8 +4368,6 @@ async def perform_quality_inspection(
             "failed_quantity": float(payload.failed_quantity),
             "rework_quantity": float(payload.rework_quantity),
             "held_quantity": float(payload.held_quantity),
-            "inspected_by": inspector_name,
-            "inspected_by_user_id": current_user.subject,
             "authorized_person_confirmed": payload.authorized_person_confirmed,
             "inspected_at": now.isoformat(),
             "finished_goods": fg_created,
@@ -3978,13 +4391,52 @@ async def allocate_finished_goods_fifo(
         dispatch_uuid = (await uow.session.execute(select(DispatchModel.id).where(DispatchModel.dispatch_number == dispatch_id))).scalar_one_or_none()
     if not dispatch_uuid:
         raise HTTPException(404, "Dispatch order not found")
+    dispatch = await uow.session.get(DispatchModel, dispatch_uuid)
+    if not dispatch:
+        raise HTTPException(404, "Dispatch order not found")
+    unit_scope = _assembly_unit_scope(current_user)
+    allocation_unit = dispatch.assembly_unit_code
+    if isinstance(unit_scope, set):
+        if not allocation_unit or allocation_unit.upper() not in unit_scope:
+            raise HTTPException(404, "Dispatch order not found")
+        allocation_unit = allocation_unit.upper()
+    elif isinstance(unit_scope, str):
+        if not unit_scope or allocation_unit and allocation_unit.upper() != unit_scope:
+            raise HTTPException(404, "Dispatch order not found")
+        allocation_unit = unit_scope
     try:
-        result = await allocate_fifo(uow.session, dispatch_uuid)
+        result = await allocate_fifo(uow.session, dispatch_uuid, assembly_unit_code=allocation_unit)
         await uow.session.commit()
     except HTTPException:
         await uow.session.rollback()
         raise
     return {"dispatch_id": str(dispatch_uuid), "allocated": result, "status": "ALLOCATED"}
+
+async def _order_source_material_codes(session, orders):
+    children_by_order = {
+        order.id: {item["material_code"].strip() for item in order.items or []
+                   if isinstance(item, dict) and isinstance(item.get("material_code"), str) and item["material_code"].strip()}
+        for order in orders
+    }
+    codes = set().union(*children_by_order.values())
+    if not codes:
+        return {}
+    rows = (await session.execute(
+        select(identities.c.payload, MaterialModel.material_code)
+        .join(MaterialModel, MaterialModel.id == identities.c.material_id)
+        .where(identities.c.kind == "CHILD", identities.c.payload.in_(codes))
+    )).all()
+    parent_by_child = dict(rows)
+    return {
+        order_id: sorted({parent_by_child[code] for code in children if code in parent_by_child})
+        for order_id, children in children_by_order.items()
+    }
+
+
+def _matches_source_material_code(search: str, codes: list[str]) -> bool:
+    display_search = display_material_code(search).casefold()
+    return any(search in code.casefold() or display_search in display_material_code(code).casefold() for code in codes)
+
 
 @router.get("/finished-goods")
 async def list_assembly_finished_goods(
@@ -4017,6 +4469,7 @@ async def list_assembly_finished_goods(
 
         res = await uow.session.execute(await compatible_fg_read(uow.session, q))
         rows = res.all()
+        source_packages = await _order_source_material_codes(uow.session, {order.id: order for _, order in rows}.values())
 
         results = []
         for fg, order in rows:
@@ -4028,6 +4481,7 @@ async def list_assembly_finished_goods(
                     or (fg.product_code and sterm in fg.product_code.lower())
                     or (fg.serial_number and sterm in fg.serial_number.lower())
                     or (fg.qr_code and sterm in fg.qr_code.lower())
+                    or _matches_source_material_code(sterm, source_packages.get(order.id, []))
                 )
                 if not matches:
                     continue
@@ -4050,6 +4504,7 @@ async def list_assembly_finished_goods(
                 "order_id": str(order.id),
                 "order_number": order.order_number,
                 "assembly_unit_code": order.assembly_unit_code,
+                "source_package_codes": source_packages.get(order.id, []),
                 "product_code": fg.product_code,
                 "product_name": fg.product_name,
                 "quantity": float(fg.quantity),
@@ -4076,13 +4531,22 @@ async def list_assembly_finished_goods(
                     product[name] += Decimal(str(batch[name]))
             results = list(products.values())
             for product in results:
+                product["source_package_codes"] = sorted({
+                    code for batch in product["batches"] for code in batch["source_package_codes"]
+                })
                 product["status"] = "AVAILABLE" if product["available_quantity"] > 0 else "OUT_OF_STOCK"
                 product["allocation_enabled"] = product["available_quantity"] > 0
                 product["batches"].sort(key=lambda batch: (batch["posted_at"] or "", batch["id"]))
             if search:
                 term = search.strip().casefold()
-                results = [product for product in results if any(term in str(batch.get(field) or "").casefold()
-                    for batch in product["batches"] for field in ("product_code", "product_name", "order_number", "batch_number", "serial_number", "qr_code", "location_code"))]
+                results = [
+                    product for product in results
+                    if _matches_source_material_code(term, product["source_package_codes"]) or any(
+                        term in str(batch.get(field) or "").casefold()
+                        for batch in product["batches"]
+                        for field in ("product_code", "product_name", "order_number", "batch_number", "serial_number", "qr_code", "location_code")
+                    )
+                ]
         return results
 
 
@@ -4095,7 +4559,10 @@ async def get_finished_goods_inventory_summary(
     async with uow:
         unit_code = _assembly_unit_scope(current_user)
         if unit_code is not None:
-            order_ids = select(AssemblyOrderModel.id).where(AssemblyOrderModel.assembly_unit_code == unit_code) if unit_code else select(AssemblyOrderModel.id).where(AssemblyOrderModel.id.is_(None))
+            if isinstance(unit_code, set):
+                order_ids = select(AssemblyOrderModel.id).where(AssemblyOrderModel.assembly_unit_code.in_(unit_code)) if unit_code else select(AssemblyOrderModel.id).where(AssemblyOrderModel.id.is_(None))
+            else:
+                order_ids = select(AssemblyOrderModel.id).where(AssemblyOrderModel.assembly_unit_code == unit_code) if unit_code else select(AssemblyOrderModel.id).where(AssemblyOrderModel.id.is_(None))
             produced = (await uow.session.execute(select(func.coalesce(func.sum(AssemblyOrderModel.completed_quantity), 0)).where(AssemblyOrderModel.id.in_(order_ids), AssemblyOrderModel.completed_quantity > 0))).scalar_one()
             inspection_query = select(AssemblyQualityInspectionModel).where(AssemblyQualityInspectionModel.assembly_order_id.in_(order_ids))
             fg_query = select(AssemblyFinishedGoodsModel).where(AssemblyFinishedGoodsModel.assembly_order_id.in_(order_ids))
@@ -4289,17 +4756,21 @@ async def get_finished_goods_traceability(
         event_rows = (await uow.session.execute(
             select(
                 AssemblyMaterialConsumptionEventModel,
-                GrnBatchQrModel.qr_code,
-                GrnBatchQrModel.qr_payload,
-                GrnBatchQrModel.item_code,
-                GrnBatchModel.batch_number,
-                GrnLineModel.item_code,
-                GrnLineModel.material_name,
-                GrnLineModel.uom,
+                func.coalesce(GrnBatchQrModel.qr_code, identities.c.payload),
+                func.coalesce(GrnBatchQrModel.qr_payload, identities.c.payload),
+                func.coalesce(GrnBatchQrModel.item_code, PutawayMovementModel.material_code),
+                func.coalesce(GrnBatchModel.batch_number, PutawayMovementModel.batch_lot),
+                func.coalesce(GrnLineModel.item_code, PutawayMovementModel.material_code),
+                func.coalesce(GrnLineModel.material_name, identities.c.name),
+                func.coalesce(GrnLineModel.uom, PutawayMovementModel.uom),
                 GrnModel.grn_number,
                 GrnModel.id,
                 GrnModel.supplier_name,
                 GrnModel.supplier_company_name,
+                MaterialModel.material_code,
+                func.coalesce(GrnModel.asn_number, AsnModel.asn_number),
+                PutawayMovementModel.destination_location,
+                PutawayMovementModel.confirmed_at,
             )
             .select_from(AssemblyMaterialConsumptionEventModel)
             .outerjoin(GrnBatchQrModel, and_(
@@ -4309,7 +4780,15 @@ async def get_finished_goods_traceability(
             ))
             .outerjoin(GrnBatchModel, GrnBatchModel.id == AssemblyMaterialConsumptionEventModel.grn_batch_id)
             .outerjoin(GrnLineModel, GrnLineModel.id == GrnBatchModel.grn_line_id)
-            .outerjoin(GrnModel, GrnModel.id == GrnLineModel.grn_id)
+            .outerjoin(PutawayMovementModel, PutawayMovementModel.id == AssemblyMaterialConsumptionEventModel.component_putaway_id)
+            .outerjoin(identities, and_(
+                identities.c.id == PutawayMovementModel.material_package_qr_id, identities.c.kind == "CHILD",
+                identities.c.payload == AssemblyMaterialConsumptionEventModel.material_qr,
+            ))
+            .outerjoin(MaterialModel, MaterialModel.id == identities.c.material_id)
+            .outerjoin(PutawayTaskModel, PutawayTaskModel.id == PutawayMovementModel.putaway_task_id)
+            .outerjoin(GrnModel, GrnModel.id == func.coalesce(GrnLineModel.grn_id, PutawayTaskModel.grn_id))
+            .outerjoin(AsnModel, AsnModel.id == GrnModel.asn_id)
             .where(AssemblyMaterialConsumptionEventModel.assembly_order_id == order.id)
             .order_by(AssemblyMaterialConsumptionEventModel.consumed_at, AssemblyMaterialConsumptionEventModel.id)
         )).all()
@@ -4323,8 +4802,11 @@ async def get_finished_goods_traceability(
         verified_by_material: dict[str, Decimal] = {}
         all_material_batch_keys: set[tuple[str, str]] = set()
         for row in event_rows:
-            event, qr_code, qr_payload, qr_item_code, batch_number, line_code, material_name, line_uom, grn_number, grn_id, supplier_name, supplier_company_name = row
-            all_material_batch_keys.add((event.material_code.strip().upper(), str(event.grn_batch_id)))
+            (event, qr_code, qr_payload, qr_item_code, batch_number, line_code, material_name, line_uom,
+             grn_number, grn_id, supplier_name, supplier_company_name, package_code,
+             asn_number, putaway_location, putaway_at) = row
+            lot_key = str(event.grn_batch_id or event.component_putaway_id)
+            all_material_batch_keys.add((event.material_code.strip().upper(), lot_key))
             is_verified = bool(
                 qr_code and qr_payload and str(qr_payload).strip()
                 and event.material_qr == qr_code
@@ -4334,7 +4816,9 @@ async def get_finished_goods_traceability(
             )
             event_data = {
                 "consumption_event_id": str(event.id), "material_code": event.material_code,
-                "grn_batch_id": str(event.grn_batch_id), "batch_number": batch_number,
+                "grn_batch_id": str(event.grn_batch_id) if event.grn_batch_id else None,
+                "component_putaway_id": str(event.component_putaway_id) if event.component_putaway_id else None,
+                "batch_number": batch_number,
                 "original_material_qr_reference": event.material_qr,
                 "quantity_consumed": float(event.actual_consumed), "uom": event.uom,
                 "consumed_at": event.consumed_at.isoformat(), "recorded_by": event.recorded_by,
@@ -4346,11 +4830,13 @@ async def get_finished_goods_traceability(
             valid_events.append(event_data)
             material_key = event.material_code.strip().upper()
             verified_by_material[material_key] = verified_by_material.get(material_key, Decimal("0")) + Decimal(str(event.actual_consumed))
-            group_key = (material_key, str(event.grn_batch_id), str(event.grn_batch_qr_id))
+            group_key = (material_key, lot_key, qr_code)
             if group_key not in grouped:
                 grouped[group_key] = {
                     "material_code": event.material_code, "material_name": material_name or event.material_code,
-                    "grn_batch_id": str(event.grn_batch_id), "batch_number": batch_number,
+                    "grn_batch_id": str(event.grn_batch_id) if event.grn_batch_id else None,
+                    "component_putaway_id": str(event.component_putaway_id) if event.component_putaway_id else None,
+                    "batch_number": batch_number,
                     "original_qr_identity": qr_code, "original_qr_payload": qr_payload,
                     "quantity_consumed": Decimal("0"), "uom": event.uom,
                     "grn_reference": {"grn_id": str(grn_id) if grn_id else None,
@@ -4358,6 +4844,12 @@ async def get_finished_goods_traceability(
                     "supplier": {"supplier_name": supplier_company_name or supplier_name,
                                  "source": "GRN supplier snapshot" if (supplier_company_name or supplier_name) else None},
                     "consumption_event_ids": [],
+                    "genealogy": {
+                        "source_package_code": package_code,
+                        "asn_number": asn_number,
+                        "putaway_location": putaway_location,
+                        "putaway_at": putaway_at.isoformat() if putaway_at else None,
+                    },
                 }
             group = grouped[group_key]
             group["quantity_consumed"] += Decimal(str(event.actual_consumed))
@@ -4409,9 +4901,54 @@ async def get_finished_goods_traceability(
             traceability_status = "UNLINKED"
 
         consumed_materials = []
+        verified_quantities = {}
         for group in grouped.values():
+            key = (group["material_code"].strip().upper(), (group["uom"] or "").upper())
+            verified_quantities[key] = verified_quantities.get(key, Decimal("0")) + group["quantity_consumed"]
             group["quantity_consumed"] = float(group["quantity_consumed"])
             consumed_materials.append(group)
+        requirements = {}
+        for item in order.items or []:
+            if not isinstance(item, dict) or not isinstance(item.get("material_code"), str):
+                continue
+            code = item["material_code"].strip()
+            if not code:
+                continue
+            uom = str(item.get("uom") or "").strip()
+            key = (code.upper(), uom.upper())
+            try:
+                required = Decimal(str(item.get("required_quantity")))
+                if not required.is_finite() or required < 0:
+                    required = None
+            except InvalidOperation:
+                required = None
+            if key in requirements:
+                previous = requirements[key]["required_quantity"]
+                required = required + previous if required is not None and previous is not None else None
+            requirements[key] = {
+                "material_code": code,
+                "material_name": item.get("material_name") or code,
+                "uom": uom,
+                "required_quantity": required,
+                "verified_quantity": float(verified_quantities.get(key, 0)),
+            }
+        transport = await section_summary(uow.session, fg.id)
+        visit_ids = {section["gate_visit_id"] for section in transport["sections"] if section["gate_visit_id"]}
+        if visit_ids:
+            visits = (await uow.session.execute(
+                select(FinishedGoodsPickupGateVisitModel, FinishedGoodsRequestModel.request_number)
+                .join(FinishedGoodsRequestModel, FinishedGoodsRequestModel.id == FinishedGoodsPickupGateVisitModel.request_id)
+                .where(FinishedGoodsPickupGateVisitModel.id.in_(visit_ids), FinishedGoodsRequestModel.section_fg_id == fg.id)
+            )).all()
+            visits_by_id = {visit.id: (visit, request_number) for visit, request_number in visits}
+            for section in transport["sections"]:
+                match = visits_by_id.get(section["gate_visit_id"])
+                if match:
+                    visit, request_number = match
+                    section["dispatch"] = {
+                        "request_number": request_number, "gate_pass_number": visit.gate_pass_number,
+                        "vehicle_number": visit.vehicle_number, "exited_at": visit.exited_at.isoformat() if visit.exited_at else None,
+                    }
         return {
             "finished_goods": {
                 "fg_id": str(fg.id), "fg_batch_number": fg.batch_number,
@@ -4419,20 +4956,25 @@ async def get_finished_goods_traceability(
                 "product_name": fg.product_name, "finished_quantity": float(fg.quantity),
                 "uom": fg.uom, "qc_status": qc.status if qc else fg.status,
                 "qr_identity": fg.qr_code,
-                **(await section_summary(uow.session, fg.id)),
+                **transport,
             },
             "assembly": {
                 "assembly_order_id": str(order.id), "assembly_order_number": order.order_number,
-                "production_status": order.status,
+                "production_status": order.status, "assembly_unit_code": order.assembly_unit_code,
+                "serialized_unit_count": fg_count,
             },
             "traceability": {
                 "overall_status": traceability_status,
                 "total_material_batches": len(all_material_batch_keys),
-                "verified_material_batches": len({(entry["material_code"].strip().upper(), entry["grn_batch_id"]) for entry in grouped.values()}),
+                "verified_material_batches": len({(key[0], key[1]) for key in grouped}),
                 "unlinked_material_records": len(unlinked_records),
                 "data_quality_warnings": warnings,
             },
             "consumed_materials": consumed_materials,
+            "required_materials": [
+                {**row, "required_quantity": float(row["required_quantity"]) if row["required_quantity"] is not None else None}
+                for row in requirements.values()
+            ],
             "consumption_events": valid_events,
             "unlinked_material_records": unlinked_records,
         }
@@ -4454,7 +4996,11 @@ async def verify_finished_goods_qr(
             fg_uuid = uuid.UUID(fg_id)
         except ValueError:
             raise HTTPException(400, "Invalid finished-goods identifier")
-        fg = (await uow.session.execute(await compatible_fg_read(uow.session, select(AssemblyFinishedGoodsModel).where(AssemblyFinishedGoodsModel.id == fg_uuid)))).scalar_one_or_none()
+        scoped_fg_query = select(AssemblyFinishedGoodsModel).join(
+            AssemblyOrderModel, AssemblyOrderModel.id == AssemblyFinishedGoodsModel.assembly_order_id
+        ).where(AssemblyFinishedGoodsModel.id == fg_uuid)
+        scoped_fg_query = _scope_assembly_orders(scoped_fg_query, current_user)
+        fg = (await uow.session.execute(await compatible_fg_read(uow.session, scoped_fg_query))).scalars().first()
         if not fg:
             raise HTTPException(404, "Finished-goods batch not found")
         if fg.status not in ("QC_APPROVED", "AVAILABLE"):
@@ -4502,23 +5048,64 @@ async def fg_loading(current_user: CurrentUser = Depends(get_current_user), uow:
     _require_assembly_traceability_role(current_user)
     async with uow:
         await require_section_schema(uow.session)
-        rows = (await uow.session.execute(select(FinishedGoodsPickupGateVisitModel, FinishedGoodsRequestModel).join(
-            FinishedGoodsRequestModel, FinishedGoodsPickupGateVisitModel.request_id == FinishedGoodsRequestModel.id).where(
-            FinishedGoodsRequestModel.section_fg_id.is_not(None), FinishedGoodsPickupGateVisitModel.status == "INSIDE_FACILITY"))).all()
+        query = (
+            select(FinishedGoodsRequestModel, AssemblyFinishedGoodsModel.section_main_id)
+            .join(AssemblyFinishedGoodsModel, AssemblyFinishedGoodsModel.id == FinishedGoodsRequestModel.section_fg_id)
+            .where(FinishedGoodsRequestModel.status != "CANCELLED")
+            .order_by(FinishedGoodsRequestModel.expected_pickup_date, FinishedGoodsRequestModel.request_number)
+        )
+        unit_scope = _assembly_unit_scope(current_user)
+        if isinstance(unit_scope, set):
+            query = query.where(FinishedGoodsRequestModel.assembly_unit_code.in_(unit_scope)) if unit_scope else query.where(FinishedGoodsRequestModel.id.is_(None))
+        elif isinstance(unit_scope, str):
+            query = query.where(FinishedGoodsRequestModel.assembly_unit_code == unit_scope) if unit_scope else query.where(FinishedGoodsRequestModel.id.is_(None))
+        rows = (await uow.session.execute(query)).all()
         if not rows:
             return []
+        visits = await uow.session.scalars(select(FinishedGoodsPickupGateVisitModel).where(
+            FinishedGoodsPickupGateVisitModel.request_id.in_([request.id for request, _ in rows])
+        ).order_by(FinishedGoodsPickupGateVisitModel.arrived_at))
+        visits_by_request = {}
+        for visit in visits:
+            visits_by_request.setdefault(visit.request_id, []).append(visit)
+
         result = []
-        for v, r in rows:
-            summary = await section_summary(uow.session, r.section_fg_id) if r.section_fg_id else {}
-            result.append({
-                "gate_pass_number": v.gate_pass_number,
-                "vehicle_number": v.vehicle_number,
-                "fg_id": str(r.section_fg_id) if r.section_fg_id else None,
+        for r, main_fg_id in rows:
+            request_data = {
+                "request_number": r.request_number,
+                "expected_pickup_date": r.expected_pickup_date,
+                "fg_id": str(r.section_fg_id),
+                "main_fg_id": main_fg_id,
                 "product_code": r.material_code,
                 "product_name": r.material_name,
-                "status": v.status,
-                **summary
-            })
+            }
+            request_visits = visits_by_request.get(r.id, [])
+            active_visits = [visit for visit in request_visits
+                             if visit.status in {"INSIDE_FACILITY", "READY_FOR_GATE_EXIT"}]
+            if active_visits:
+                summary = await section_summary(uow.session, r.section_fg_id)
+                for visit in active_visits:
+                    sections = [section for section in summary["sections"]
+                                if section["gate_visit_id"] == visit.id
+                                or visit.status == "INSIDE_FACILITY" and section["status"] == "AVAILABLE"]
+                    result.append({
+                        **request_data, **summary, "sections": sections,
+                        "gate_pass_number": visit.gate_pass_number, "vehicle_number": visit.vehicle_number,
+                        "status": visit.status,
+                    })
+            if r.status not in {"ALLOCATED", "APPROVED", "READY_FOR_PICKUP"}:
+                continue
+            visited_vehicles = {normalize_vehicle(visit.vehicle_number) for visit in request_visits}
+            assigned = r.transport_entries or [{"vehicle_number": r.vehicle_number}]
+            for assignment in assigned:
+                vehicle_number = normalize_vehicle(str(assignment.get("vehicle_number") or ""))
+                if not vehicle_number or vehicle_number in visited_vehicles:
+                    continue
+                visited_vehicles.add(vehicle_number)
+                result.append({
+                    **request_data, "gate_pass_number": None, "vehicle_number": vehicle_number,
+                    "status": "AWAITING_GATE_ENTRY", "sections": [],
+                })
         return result
 
 class SectionScans(BaseModel):
@@ -4531,11 +5118,26 @@ async def confirm_fg_loading(gate_pass: str, payload: SectionScans, current_user
     async with uow:
         await require_section_schema(uow.session)
         visit = await uow.session.scalar(select(FinishedGoodsPickupGateVisitModel).where(FinishedGoodsPickupGateVisitModel.gate_pass_number == gate_pass).with_for_update())
-        if not visit or visit.status != "INSIDE_FACILITY":
+        if not visit:
+            raise HTTPException(404, "Finished-goods pickup not found")
+        if visit.status != "INSIDE_FACILITY" and _assembly_unit_scope(current_user) is None:
             raise HTTPException(409, "Vehicle must be inside facility and not already loaded")
         request = await uow.session.get(FinishedGoodsRequestModel, visit.request_id)
+        request_scope = _assembly_unit_scope(current_user)
+        if isinstance(request_scope, set) and (not request or (request.assembly_unit_code or "").upper() not in request_scope) or isinstance(request_scope, str) and (not request_scope or not request or (request.assembly_unit_code or "").upper() != request_scope):
+            raise HTTPException(404, "Finished-goods request not found")
+        if not request:
+            raise HTTPException(404, "Finished-goods request not found")
         if not request.section_fg_id:
             raise HTTPException(409, "Legacy pickup uses existing loading workflow")
+        if isinstance(request_scope, set):
+            fg_unit = await uow.session.scalar(select(AssemblyOrderModel.assembly_unit_code).join(
+                AssemblyFinishedGoodsModel, AssemblyFinishedGoodsModel.assembly_order_id == AssemblyOrderModel.id
+            ).where(AssemblyFinishedGoodsModel.id == request.section_fg_id))
+            if (fg_unit or "").upper() != (request.assembly_unit_code or "").upper():
+                raise HTTPException(404, "Finished-goods pickup not found")
+        if visit.status != "INSIDE_FACILITY":
+            raise HTTPException(409, "Vehicle must be inside facility and not already loaded")
         await transition_sections(uow.session, request.section_fg_id, visit.id, payload.qr_identities, current_user.username)
         visit.status = "READY_FOR_GATE_EXIT"
         uow.session.add(NotificationModel(

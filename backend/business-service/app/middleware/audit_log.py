@@ -10,6 +10,7 @@ from starlette.requests import Request
 from app.database.session import AsyncSessionFactory
 from app.logging.logger import get_logger
 from app.modules.admin.infrastructure.persistence.models import SystemAuditLogModel
+from app.security.system_admin_scope import SYSTEM_ADMIN_API
 
 logger = get_logger(__name__)
 
@@ -57,13 +58,16 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         path = request.url.path.rstrip("/") or "/"
         method = request.method.upper()
+        privileged = path.startswith(SYSTEM_ADMIN_API + "/")
+        if getattr(request.state, "audit_written", False):
+            return response
 
         # Enterprise optimization (R04): Skip read-only idempotent GET requests,
         # health probes, and preflight OPTIONS to prevent write amplification.
         if (
             not path.startswith("/api/")
             or path in IGNORED_PATHS
-            or method in {"GET", "OPTIONS", "HEAD"}
+            or (method in {"GET", "OPTIONS", "HEAD"} and not (privileged and response.status_code >= 400))
             or path in {"/api/health", "/api/v1/health"}
         ):
             return response
@@ -76,6 +80,10 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
         employee_id = getattr(request.state, "audit_employee_id", None) or claims.get("employee_id") or request.headers.get("X-Employee-Id")
         user_roles = getattr(user, "roles", None) if user else None
         roles = getattr(request.state, "audit_roles", None) or (",".join(user_roles) if user_roles else request.headers.get("X-User-Roles") or request.headers.get("X-User-Role"))
+        if privileged:
+            actor = user.username if user else "Unauthenticated"
+            employee_id = user.raw_claims.get("employee_id") if user else None
+            roles = ",".join(user.roles) if user else None
         lower_path = path.lower()
         if lower_path.endswith(("/login", "/dev-login", "/supplier-login", "/magic-login")):
             audit_action = "LOGIN"
@@ -83,15 +91,17 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
             audit_action = "LOGOUT"
         else:
             audit_action = method
+        if path == SYSTEM_ADMIN_API + "/head-admins" and method == "POST":
+            audit_action = "HEAD_ADMIN_PROVISION_DENIED"
 
         entry_data = {
             "actor_username": actor[:128],
             "actor_employee_id": employee_id[:64] if employee_id else None,
             "actor_roles": roles[:255] if roles else None,
             "module": _module_for_path(path),
-            "action": audit_action,
+            "action": getattr(request.state, "audit_action", audit_action),
             "request_path": path[:512],
-            "target_reference": _target_reference(path),
+            "target_reference": getattr(request.state, "audit_target_reference", None) or _target_reference(path),
             "status_code": response.status_code,
             "result": "SUCCESS" if response.status_code < 400 else "FAILED",
             "request_id": getattr(request.state, "request_id", None),
@@ -99,6 +109,9 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
             "user_agent": (request.headers.get("User-Agent") or "")[:1000] or None,
         }
 
+        if privileged:
+            await _persist_audit_log_entry(entry_data)
+            return response
         try:
             asyncio.create_task(_persist_audit_log_entry(entry_data))
         except Exception as exc:

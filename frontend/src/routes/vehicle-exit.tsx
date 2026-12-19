@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstDateTime } from "@/lib/ist-date-time";
 import { createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -585,7 +587,7 @@ function VehicleExit() {
                           <p className="mt-0.5 text-[11px] text-muted-foreground">
                             Reported by Officer{" "}
                             <strong>{dispatch.active_exception.security_officer_id}</strong> on{" "}
-                            {new Date(dispatch.active_exception.created_at).toLocaleString()}
+                            {formatIstDateTime(dispatch.active_exception.created_at)}
                           </p>
                         </div>
                       )}
@@ -845,7 +847,7 @@ function VehicleExit() {
                           className="grid grid-cols-[1fr_auto_auto] gap-3 px-3 py-2 text-xs"
                         >
                           <span className="font-semibold">
-                            {good.product || good.material_code || "—"}
+                            {displayMaterialCode(good.product || good.material_code || "—")}
                           </span>
                           <span className="font-mono font-bold">
                             {good.quantity} {good.uom || "Units"}
@@ -946,7 +948,7 @@ function VehicleExit() {
                     Gate Exit completed successfully by{" "}
                     {selectedDispatch.gate_exit_security_officer || "Security"}
                     {selectedDispatch.gate_exit_completed_at
-                      ? ` on ${new Date(selectedDispatch.gate_exit_completed_at).toLocaleString()}`
+                      ? ` on ${formatIstDateTime(selectedDispatch.gate_exit_completed_at)}`
                       : ""}
                     .
                   </span>
@@ -974,7 +976,7 @@ function VehicleExit() {
                       <span className="text-muted-foreground">Exit date/time</span>
                       <p className="font-mono">
                         {selectedDispatch.gate_exit_completed_at
-                          ? new Date(selectedDispatch.gate_exit_completed_at).toLocaleString()
+                          ? formatIstDateTime(selectedDispatch.gate_exit_completed_at)
                           : "Not recorded"}
                       </p>
                     </div>

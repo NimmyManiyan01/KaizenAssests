@@ -4,12 +4,14 @@ import datetime, uuid
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from app.database.session import UnitOfWork, get_uow
 from app.modules.gate.infrastructure.persistence.models import DamagePhotoModel, DamageReportModel, GateEntryModel, ReceivingLineModel, SupplierDamageClaimModel, SupplierReturnModel, ReplacementShipmentModel
 from app.common.persistence.models import AsnModel, AsnLineModel, SupplierModel, SupplierUserModel
 from app.modules.receiving.infrastructure.persistence.models import GrnModel, GrnLineModel, GrnDamageEvidenceModel
 from app.common.persistence.models import MaterialStockModel, NotificationModel
+from app.common.persistence.material_packages import identities
+from app.modules.gate.application.package_shipments import lock_packages
 from app.security.dependencies import CurrentUser, get_current_user
 
 router = APIRouter(prefix="/api/damage-claims", tags=["damage-claims"])
@@ -190,7 +192,11 @@ async def list_claims(user: CurrentUser = Depends(get_current_user), uow: UnitOf
                 .where(
                     AsnModel.supplier_id == supplier_id,
                     GrnModel.status.in_(("COMPLETED", "POSTED")),
-                    (GrnLineModel.damaged_quantity > 0) | (GrnLineModel.rejected_quantity > 0),
+                    or_(
+                        GrnLineModel.damaged_quantity > 0,
+                        GrnLineModel.rejected_quantity > 0,
+                        GrnLineModel.rejected_sub_materials.is_not(None),
+                    ),
                 )
             )).all()
             last_claim = (await uow.session.execute(
@@ -202,6 +208,12 @@ async def list_claims(user: CurrentUser = Depends(get_current_user), uow: UnitOf
                 sequence = 1
             created_any = False
             for grn, source_line, _asn in grn_lines:
+                if not (
+                    (source_line.damaged_quantity or 0) > 0
+                    or (source_line.rejected_quantity or 0) > 0
+                    or source_line.rejected_sub_materials
+                ):
+                    continue
                 existing = (await uow.session.execute(
                     select(SupplierDamageClaimModel.id).where(
                         SupplierDamageClaimModel.source_grn_line_id == source_line.id
@@ -246,6 +258,59 @@ async def list_claims(user: CurrentUser = Depends(get_current_user), uow: UnitOf
             shipment = (await uow.session.execute(select(ReplacementShipmentModel).where(ReplacementShipmentModel.claim_id == claim.id))).scalar_one_or_none()
             returned = (await uow.session.execute(select(SupplierReturnModel).where(SupplierReturnModel.claim_id == claim.id))).scalar_one_or_none()
 
+            damaged_components = list(source_line.rejected_sub_materials or [])
+            damaged_component_packages = {
+                int(entry.get("package_number", 0)) for entry in damaged_components
+                if entry.get("package_number") is not None
+            }
+            legacy_component_damage = min(
+                float(source_line.damaged_quantity or 0), float(len(damaged_component_packages)),
+            )
+            package_damaged_quantity = max(float(source_line.damaged_quantity or 0) - legacy_component_damage, 0.0)
+            package_accepted_quantity = max(
+                float(source_line.received_quantity or 0)
+                - package_damaged_quantity
+                - float(source_line.rejected_quantity or 0)
+                - float(source_line.held_quantity or 0),
+                0.0,
+            )
+            child_identities = []
+            package_id = source_line.material_package_id
+            if package_id is None and source_grn and source_grn.asn_id:
+                package_id = await uow.session.scalar(select(AsnLineModel.material_id).where(
+                    AsnLineModel.asn_id == source_grn.asn_id,
+                    func.upper(func.trim(AsnLineModel.item_code)) == source_line.item_code.strip().upper(),
+                    AsnLineModel.material_id.is_not(None),
+                ))
+            if package_id:
+                child_identities = (await uow.session.execute(select(
+                    identities.c.payload, identities.c.name, identities.c.quantity, identities.c.uom,
+                ).where(
+                    identities.c.material_id == package_id,
+                    identities.c.kind == "CHILD",
+                ))).all()
+            child_by_payload = {row.payload: row for row in child_identities}
+            damaged_component_details = []
+            for entry in damaged_components:
+                payload = entry.get("qr_payload") or entry.get("code") or ""
+                identity = child_by_payload.get(payload)
+                damaged_component_details.append({
+                    "name": entry.get("name") or (identity.name if identity else None) or "Damaged component",
+                    "qr_payload": payload,
+                    "package_number": entry.get("package_number"),
+                    "quantity": float(identity.quantity or 1) if identity else 1,
+                    "uom": (identity.uom if identity else None) or "PCS",
+                    "remark": entry.get("remark") or "",
+                })
+            total_component_quantity = sum(
+                float(identity.quantity or 1) for identity in child_identities
+            )
+            damaged_component_quantity = sum(
+                float(entry["quantity"]) for entry in damaged_component_details
+            )
+            accepted_component_quantity = max(total_component_quantity - damaged_component_quantity, 0.0)
+            accepted_component_uom = next((identity.uom for identity in child_identities if identity.uom), "PCS")
+
             orig_asn_num = (source_grn.asn_number if source_grn else None) or (asn.asn_number if asn else None)
             display_status = claim.status
             if claim.status == "CLOSED":
@@ -280,7 +345,14 @@ async def list_claims(user: CurrentUser = Depends(get_current_user), uow: UnitOf
               "grn_number": source_grn.grn_number if source_grn else None, "grn_id": str(source_grn.id) if source_grn else None,
               "material": source_line.material_name or source_line.item_code, "item_code": source_line.item_code,
               "batch_number": None, "received_quantity": float(source_line.received_quantity or 0),
-              "accepted_quantity": float(source_line.accepted_quantity or 0), "damaged_quantity": float(source_line.damaged_quantity or 0),
+              "accepted_quantity": package_accepted_quantity, "damaged_quantity": package_damaged_quantity,
+              "accepted_component_quantity": accepted_component_quantity if damaged_component_details else 0,
+              "accepted_component_uom": accepted_component_uom,
+              "damaged_component_quantity": damaged_component_quantity, "damaged_component_uom": (
+                  damaged_component_details[0]["uom"] if damaged_component_details and
+                  len({component["uom"] for component in damaged_component_details}) == 1 else ""
+              ),
+              "damaged_components": damaged_component_details,
               "rejected_quantity": float(source_line.rejected_quantity or 0), "uom": source_line.uom,
               "asn_number": orig_asn_num,
               "original_asn_number": orig_asn_num,
@@ -350,6 +422,28 @@ async def ensure_supplier_owns_claim(user: CurrentUser, claim: SupplierDamageCla
     if supplier_id is None or claim.supplier_id != supplier_id:
         raise HTTPException(403, "Claim belongs to another supplier")
 
+
+async def replacement_components(uow: UnitOfWork, claim: SupplierDamageClaimModel, line) -> list:
+    rejected = getattr(line, "rejected_sub_materials", None)
+    if not rejected:
+        return []
+    payloads = {entry.get("qr_payload") or entry.get("code") for entry in rejected}
+    registered = await lock_packages(uow.session, material_codes={line.item_code.strip().upper()})
+    if not registered or registered[0].supplier_id != claim.supplier_id or not all(payloads):
+        raise HTTPException(409, "The damaged sub-materials could not be matched to their registered package.")
+    rows = (await uow.session.execute(
+        select(identities.c.id, identities.c.name, identities.c.payload, identities.c.quantity, identities.c.uom)
+        .where(
+            identities.c.material_id == registered[0].material_id,
+            identities.c.kind == "CHILD",
+            identities.c.payload.in_(payloads),
+        )
+        .order_by(identities.c.position)
+    )).all()
+    if len(rows) != len(payloads):
+        raise HTTPException(409, "A rejected sub-material has no matching Child QR in Material Master.")
+    return rows
+
 @router.post("/{claim_id}/respond")
 async def respond(claim_id:str, body:ResponseBody, user:CurrentUser=Depends(get_current_user), uow:UnitOfWork=Depends(get_uow)):
     require_role(user,"SUPPLIER","ADMIN"); claim,report,line=await claim_context(claim_id,uow)
@@ -366,6 +460,7 @@ async def respond(claim_id:str, body:ResponseBody, user:CurrentUser=Depends(get_
 async def ship_replacement(claim_id:str, body:ShipmentBody,user:CurrentUser=Depends(get_current_user),uow:UnitOfWork=Depends(get_uow)):
     require_role(user,"SUPPLIER","ADMIN"); claim,report,line=await claim_context(claim_id,uow)
     await ensure_supplier_owns_claim(user, claim, uow)
+    await uow.session.refresh(claim, with_for_update=True)
     if not claim.resolution:
         claim.resolution = "REPLACEMENT"
         if not claim.supplier_response:
@@ -386,22 +481,22 @@ async def ship_replacement(claim_id:str, body:ShipmentBody,user:CurrentUser=Depe
         else (line.material_name or line.item_code if line is not None else item_code)
     )
     material_id = getattr(line, "material_id", None) if line is not None else None
-    max_eligible_qty = float(
-        report.damaged_quantity
-        if report is not None
-        else (line.damaged_quantity or 0) + (line.rejected_quantity or 0)
-    )
+    components = await replacement_components(uow, claim, line)
+    if not components and await lock_packages(uow.session, material_codes={item_code.strip().upper()}):
+        raise HTTPException(409, "Register a new physical package and use its material code for a full-package replacement.")
+    max_eligible_qty = eligible_damage_quantity(components, report, line)
     if max_eligible_qty <= 0:
         raise HTTPException(409, "Claim has no damaged or rejected quantity available for replacement")
-    uom = (line.uom if line is not None else "PCS") or "PCS"
+    units = {component.uom or "PCS" for component in components}
+    uom = (next(iter(units)) if len(units) == 1 else "MIXED") if components else (getattr(line, "uom", None) or "PCS")
 
     if body.replacement_quantity is not None:
-        req_qty = float(body.replacement_quantity)
-        if req_qty <= 0:
-            raise HTTPException(422, "Replacement quantity must be greater than zero")
+        req_qty = Decimal(str(body.replacement_quantity))
+        if components and req_qty != max_eligible_qty:
+            raise HTTPException(422, "Replacement quantities must match the rejected sub-material labels.")
         if req_qty > max_eligible_qty:
             raise HTTPException(422, f"Replacement quantity ({req_qty}) cannot exceed eligible damaged quantity ({max_eligible_qty})")
-        replacement_quantity = Decimal(str(req_qty))
+        replacement_quantity = req_qty
     else:
         replacement_quantity = Decimal(str(max_eligible_qty))
 
@@ -429,9 +524,25 @@ async def ship_replacement(claim_id:str, body:ShipmentBody,user:CurrentUser=Depe
         original_asn_number = f"ASN-{claim.claim_number}"
 
     replacement_asn_number = await get_next_replacement_asn_number(uow, original_asn_number)
+    replacement_lines = [
+        AsnLineModel(item_code=f"{replacement_asn_number}-SM-{index:03}", material_name=component.name,
+                     shipped_quantity=component.quantity, uom=component.uom or "PCS")
+        for index, component in enumerate(components, start=1)
+    ] or [AsnLineModel(material_id=material_id, item_code=item_code, material_name=material_name,
+                      shipped_quantity=replacement_quantity, uom=uom)]
+    component_references = [
+        {"item_code": asn_line.item_code, "name": asn_line.material_name,
+         "original_child_qr": component.payload, "original_child_qr_id": str(component.id),
+         "quantity": float(asn_line.shipped_quantity), "uom": asn_line.uom}
+        for component, asn_line in zip(components, replacement_lines)
+    ]
 
     supplier = await uow.session.get(SupplierModel, claim.supplier_id)
     supplier_name = supplier.supplier_name if supplier else "Supplier"
+    expected_arrival = body.expected_arrival or (now() + datetime.timedelta(days=1))
+    if expected_arrival.tzinfo is None:
+        expected_arrival = expected_arrival.replace(tzinfo=datetime.timezone.utc)
+    expected_arrival = expected_arrival.astimezone(datetime.timezone.utc)
 
     replacement_asn = AsnModel(
         asn_number=replacement_asn_number,
@@ -443,7 +554,7 @@ async def ship_replacement(claim_id:str, body:ShipmentBody,user:CurrentUser=Depe
         vehicle_number=body.vehicle_number.upper(),
         driver_name=body.driver_name or (original_asn.driver_name if original_asn else "Replacement Driver"),
         driver_contact=body.driver_contact or (original_asn.driver_contact if original_asn else None),
-        expected_arrival_at=body.expected_arrival or (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)),
+        expected_arrival_at=expected_arrival.replace(tzinfo=None),
         shipment_date=now().date(),
         shipment_type="REPLACEMENT",
         claim_id=claim.id,
@@ -460,7 +571,8 @@ async def ship_replacement(claim_id:str, body:ShipmentBody,user:CurrentUser=Depe
             "original_grn_number": source_grn.grn_number if source_grn else None,
             "material_code": item_code,
             "material_name": material_name,
-            "damaged_quantity": max_eligible_qty,
+            "components": component_references,
+            "damaged_quantity": float(max_eligible_qty),
             "replacement_quantity": float(replacement_quantity),
             "uom": uom,
         }, {
@@ -469,17 +581,11 @@ async def ship_replacement(claim_id:str, body:ShipmentBody,user:CurrentUser=Depe
             "destination_warehouse": "Main Warehouse",
         }],
     )
-    replacement_asn.lines.append(AsnLineModel(
-        material_id=material_id,
-        item_code=item_code,
-        material_name=material_name,
-        shipped_quantity=replacement_quantity,
-        uom=uom,
-    ))
+    replacement_asn.lines = replacement_lines
     uow.session.add(replacement_asn)
     await uow.session.flush()
 
-    shipment=ReplacementShipmentModel(shipment_number=replacement_asn_number,claim_id=claim.id,asn_id=replacement_asn.id,expected_quantity=replacement_quantity,vehicle_number=body.vehicle_number.upper(),expected_arrival=body.expected_arrival,status="IN_TRANSIT")
+    shipment=ReplacementShipmentModel(shipment_number=replacement_asn_number,claim_id=claim.id,asn_id=replacement_asn.id,expected_quantity=replacement_quantity,vehicle_number=body.vehicle_number.upper(),expected_arrival=expected_arrival,status="IN_TRANSIT")
     uow.session.add(shipment)
     claim.status="REPLACEMENT_IN_TRANSIT"
     uow.session.add(NotificationModel(user_role="GATE_SECURITY",title=f"Replacement {replacement_asn_number} expected",message=f"Vehicle {shipment.vehicle_number} carrying replacement {replacement_quantity} {uom} for claim {claim.claim_number} (Original ASN: {original_asn_number}).",link="/replacement-gate-entry"))
@@ -499,6 +605,8 @@ async def gate_entry(shipment_id:str,body:GateBody,user:CurrentUser=Depends(get_
     require_role(user,"GATE_SECURITY","ADMIN"); shipment=await get_shipment(shipment_id,uow)
     if body.vehicle_number.upper()!=shipment.vehicle_number: raise HTTPException(409,"Vehicle does not match replacement shipment")
     if shipment.asn_id:
+        asn = await uow.session.get(AsnModel, shipment.asn_id, with_for_update=True)
+        if asn is None: raise HTTPException(409, "Replacement ASN is missing")
         existing_gate = (await uow.session.execute(select(GateEntryModel).where(GateEntryModel.asn_id == shipment.asn_id))).scalar_one_or_none()
         if existing_gate:
             shipment.gate_entry_number = existing_gate.gate_entry_number
@@ -507,8 +615,10 @@ async def gate_entry(shipment_id:str,body:GateBody,user:CurrentUser=Depends(get_
             shipment.status = "AT_RECEIVING"
             await uow.session.flush()
             return {"gate_entry_number": existing_gate.gate_entry_number, "asn_id": str(shipment.asn_id), "status": shipment.status}
-        asn = await uow.session.get(AsnModel, shipment.asn_id)
-        if asn is None: raise HTTPException(409, "Replacement ASN is missing")
+        from app.modules.gate.infrastructure.api.router import _validate_package_gate_arrival
+
+        await uow.session.refresh(asn, ["lines"])
+        await _validate_package_gate_arrival(uow.session, asn, [{"item_code": line.item_code} for line in asn.lines])
         gate = GateEntryModel(
             gate_entry_number=await next_number(uow, GateEntryModel, GateEntryModel.gate_entry_number, "GE"),
             po_id=None,
@@ -535,6 +645,8 @@ async def gate_entry(shipment_id:str,body:GateBody,user:CurrentUser=Depends(get_
 async def receive(shipment_id:str,body:ReceiptBody,user:CurrentUser=Depends(get_current_user),uow:UnitOfWork=Depends(get_uow)):
     require_role(user,"WAREHOUSE","ADMIN"); shipment=await get_shipment(shipment_id,uow)
     if shipment.status!="AT_RECEIVING": raise HTTPException(409,"Replacement must complete gate entry first")
+    if Decimal(str(body.received_quantity)) > shipment.expected_quantity:
+        raise HTTPException(422, "Received quantity cannot exceed the replacement shipment quantity.")
     shipment.replacement_grn_number=await next_number(uow,ReplacementShipmentModel,ReplacementShipmentModel.replacement_grn_number,"RGRN")
     shipment.received_quantity=body.received_quantity; shipment.received_by=user.username; shipment.received_at=now(); shipment.status="AWAITING_INSPECTION"; await uow.session.flush()
     return {"replacement_grn":shipment.replacement_grn_number,"received":body.received_quantity,"expected":float(shipment.expected_quantity),"status":shipment.status}
@@ -555,23 +667,60 @@ async def putaway(shipment_id:str,body:PutawayBody,user:CurrentUser=Depends(get_
 @router.post("/replacement-shipments/{shipment_id}/post-inventory")
 async def post_inventory(shipment_id:str,user:CurrentUser=Depends(get_current_user),uow:UnitOfWork=Depends(get_uow)):
     require_role(user,"WAREHOUSE","ADMIN"); shipment=await get_shipment(shipment_id,uow)
+    await uow.session.refresh(shipment, with_for_update=True)
     if shipment.status!="PUTAWAY_COMPLETED" or shipment.inventory_posted_at: raise HTTPException(409,"Complete putaway before posting inventory")
     claim,report,line=await claim_context(str(shipment.claim_id),uow); qty=shipment.accepted_quantity or 0
-    mat_code = report.material_code if report is not None else (line.item_code if line is not None else "ITEM")
-    mat_name = (report.material_name or report.material_code) if report is not None else (line.material_name or line.item_code if line is not None else mat_code)
-    uom_val = (line.uom if line is not None else "PCS") or "PCS"
-    stock=(await uow.session.execute(select(MaterialStockModel).where(MaterialStockModel.material_code==mat_code).with_for_update())).scalar_one_or_none()
-    if stock is None: stock=MaterialStockModel(material_code=mat_code,material_name=mat_name,category="REPLACEMENT",on_hand=0,allocated=0,available=0,uom=uom_val,warehouse_id="WH_PUNE-01",reorder_point=0); uow.session.add(stock)
-    stock.on_hand=(stock.on_hand or 0)+qty; stock.available=(stock.available or 0)+qty; stock.updated_at=datetime.datetime.now(); shipment.inventory_posted_at=now(); shipment.status="INVENTORY_POSTED"; claim.status="REPLACEMENT_COMPLETED"; await uow.session.flush()
-    return {"status":shipment.status,"inventory_added":float(qty),"available_inventory":float(stock.available)}
+    asn = await uow.session.get(AsnModel, shipment.asn_id) if shipment.asn_id else None
+    if getattr(line, "rejected_sub_materials", None):
+        components = next((entry.get("components") for entry in (asn.logistics if asn else []) or []
+                           if entry.get("type") == "replacement_claim"), None)
+        if not components or qty != shipment.expected_quantity:
+            raise HTTPException(409, "Post component replacements through GRN if the full component manifest was not accepted.")
+        await uow.session.refresh(asn, ["lines"])
+        materials = [(entry.item_code, entry.material_name, entry.uom, entry.shipped_quantity) for entry in asn.lines]
+    else:
+        mat_code = report.material_code if report is not None else (line.item_code if line is not None else "ITEM")
+        mat_name = (report.material_name or report.material_code) if report is not None else (line.material_name or line.item_code if line is not None else mat_code)
+        materials = [(mat_code, mat_name, getattr(line, "uom", None) or "PCS", qty)]
+    available_inventory = Decimal("0")
+    for code, name, uom, quantity in materials:
+        stock = await uow.session.scalar(
+            select(MaterialStockModel).where(MaterialStockModel.material_code == code).with_for_update()
+        )
+        if stock is None:
+            stock = MaterialStockModel(material_code=code, material_name=name, category="REPLACEMENT",
+                                       on_hand=0, allocated=0, available=0, uom=uom,
+                                       warehouse_id=(asn.warehouse_id if asn else None) or "WH_PUNE-01")
+            uow.session.add(stock)
+        stock.on_hand = (stock.on_hand or 0) + quantity
+        stock.available = (stock.available or 0) + quantity
+        stock.updated_at = now()
+        available_inventory += stock.available
+    shipment.inventory_posted_at = now()
+    shipment.status = "INVENTORY_POSTED"
+    claim.status = "REPLACEMENT_COMPLETED"
+    await uow.session.flush()
+    return {"status": shipment.status, "inventory_added": float(qty), "available_inventory": float(available_inventory)}
+
+
+def eligible_damage_quantity(components, report, line) -> Decimal:
+    if components:
+        return sum((component.quantity for component in components), Decimal("0"))
+    if report is not None:
+        return Decimal(report.damaged_quantity)
+    if line is not None:
+        return Decimal((line.damaged_quantity or 0) + (line.rejected_quantity or 0))
+    return Decimal("0")
 
 @router.post("/{claim_id}/returns",status_code=201)
 async def create_return(claim_id:str,body:ReturnBody,user:CurrentUser=Depends(get_current_user),uow:UnitOfWork=Depends(get_uow)):
     require_role(user,"WAREHOUSE","PROCUREMENT","ADMIN"); claim,report,line=await claim_context(claim_id,uow)
+    await uow.session.refresh(claim, with_for_update=True)
     if not claim.return_required: raise HTTPException(409,"Supplier did not request return of damaged goods")
     existing=(await uow.session.execute(select(SupplierReturnModel).where(SupplierReturnModel.claim_id==claim.id))).scalar_one_or_none()
     if existing:return {"id":str(existing.id),"return_number":existing.return_number,"status":existing.status}
-    return_quantity = report.damaged_quantity if report is not None else (line.damaged_quantity or 0) + (line.rejected_quantity or 0)
+    components = await replacement_components(uow, claim, line)
+    return_quantity = eligible_damage_quantity(components, report, line)
     if return_quantity <= 0: raise HTTPException(409,"Claim has no damaged or rejected quantity available for return")
     number=await next_number(uow,SupplierReturnModel,SupplierReturnModel.return_number,"SR"); record=SupplierReturnModel(return_number=number,claim_id=claim.id,quantity=return_quantity,status="AWAITING_GATE_EXIT",vehicle_number=body.vehicle_number.upper(),created_by=user.username,created_at=now());uow.session.add(record);await uow.session.flush();return {"id":str(record.id),"return_number":number,"status":record.status}
 

@@ -1,3 +1,5 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
+import { formatIstDate, istDateKey, shiftIstDay } from "@/lib/ist-date-time";
 import { Badge } from "@/components/ui/badge";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { useSearch, createFileRoute, Link } from "@tanstack/react-router";
@@ -39,10 +41,7 @@ export const Route = createFileRoute("/supplier-dashboard")({
 });
 
 const inputClass = "mt-1.5 h-10 rounded-xl border-border/80 bg-background text-xs font-semibold";
-const todayDate = () => {
-  const today = new Date();
-  return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-};
+const todayDate = () => istDateKey();
 
 const statuses: Record<string, string> = {
   SUBMITTED: "supplier-status-submitted",
@@ -252,7 +251,7 @@ function SupplierDashboard() {
           expected_arrival_date:
             asn.expected_arrival_date ||
             asn.delivery_date ||
-            asn.expected_arrival_at?.split("T")[0] ||
+            istDateKey(asn.expected_arrival_at ?? null) ||
             "",
           supplier_name:
             asn.supplier_name ||
@@ -453,44 +452,19 @@ function SupplierDashboard() {
   }, [asns]);
 
   const trend = useMemo(() => {
-    const toLocalDateKey = (value: unknown) => {
-      if (!value) return "";
-      const text = String(value);
-      const isoDate = text.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
-      if (isoDate) return isoDate;
-      const parsed = new Date(text);
-      if (Number.isNaN(parsed.getTime())) return "";
-      return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
-    };
-    const days = Array.from({ length: trendDays }, (_, i) => {
-      const d = new Date();
-      d.setHours(0, 0, 0, 0);
-      d.setDate(d.getDate() - (trendDays - 1 - i));
-      return d;
-    });
+    const days = Array.from({ length: trendDays }, (_, index) => shiftIstDay(new Date(), index - trendDays + 1));
     return days.map((day) => ({
-      key: `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`,
-      label: day.toLocaleDateString(undefined, { month: "short", day: "2-digit" }),
-      count: asns.filter((a) => {
-        return (
-          toLocalDateKey(a.submitted_at || a.created_at || a.shipment_date) ===
-          `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`
-        );
-      }).length,
+      key: istDateKey(day),
+      label: formatIstDate(day, { month: "short", day: "2-digit" }),
+      count: asns.filter((asn) => istDateKey(asn.submitted_at || asn.created_at || asn.shipment_date) === istDateKey(day)).length,
     }));
   }, [asns, trendDays]);
 
   const kpiCharts = useMemo(() => {
-    const days = Array.from({ length: 7 }, (_, index) => {
-      const day = new Date();
-      day.setHours(0, 0, 0, 0);
-      day.setDate(day.getDate() - (6 - index));
-      return day;
-    });
+    const days = Array.from({ length: 7 }, (_, index) => shiftIstDay(new Date(), index - 6));
     return ["deliveries", "arrival", "vehicles"].map((kind) => days.map((day) => {
       const matching = asns.filter((asn) => {
-        const date = new Date(asn.submitted_at || asn.created_at || asn.shipment_date || "");
-        return !Number.isNaN(date.getTime()) && date.toDateString() === day.toDateString();
+        return istDateKey(asn.submitted_at || asn.created_at || asn.shipment_date) === istDateKey(day);
       });
       if (kind === "vehicles") return new Set(matching.map((asn) => asn.vehicle_number).filter(Boolean)).size;
       if (kind === "arrival") return matching.filter((asn) => String(asn.status || "SUBMITTED").toUpperCase() === "SUBMITTED").length;
@@ -735,10 +709,10 @@ function SupplierDashboard() {
                           </td>
                           <td className="px-3.5 py-3 text-muted-foreground">
                             {asn.created_at
-                              ? new Date(asn.created_at).toLocaleDateString()
+                              ? formatIstDate(asn.created_at)
                               : asn.delivery_date ||
                               asn.expected_arrival_date ||
-                              asn.expected_arrival_at?.split("T")[0] ||
+                              istDateKey(asn.expected_arrival_at ?? null) ||
                               "—"}
                           </td>
                           <td className="px-3.5 py-3 text-right">
@@ -892,7 +866,7 @@ function SupplierDashboard() {
                     </p>
                     <p className="mt-1 font-bold text-slate-900">
                       {selected.expected_arrival_date ||
-                        selected.expected_arrival_at?.split("T")[0] ||
+                        istDateKey(selected.expected_arrival_at ?? null) ||
                         selected.delivery_date ||
                         "—"}
                     </p>
@@ -916,9 +890,9 @@ function SupplierDashboard() {
                             className="flex justify-between gap-3 py-2"
                           >
                             <span className="font-semibold">
-                              {line.material_name || line.item_code}{" "}
+                              {displayMaterialCode(line.material_name || line.item_code)}{" "}
                               <span className="font-mono text-muted-foreground">
-                                ({line.item_code || "—"})
+                                ({displayMaterialCode(line.item_code || "—")})
                               </span>
                             </span>
                             <span className="font-bold">
@@ -1544,7 +1518,7 @@ function SupplierDashboard() {
                                     key={mat.code || mat.material_code || mIdx}
                                     value={mat.name || mat.material_name}
                                   >
-                                    {mat.name || mat.material_name} ({mat.category || "Component"})
+                                    {displayMaterialCode(mat.name || mat.material_name)} ({mat.category || "Component"})
                                   </option>
                                 ))}
                               </select>

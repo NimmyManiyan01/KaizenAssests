@@ -13,16 +13,21 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
 import json
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, get_args
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, TypeAdapter, field_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 
+from app.common.material_identity import find_registered_material_qr, qr_fingerprint, registered_package_for_code, registered_receipt_batches
+from app.common.persistence.material_packages import identities, packages
+from app.modules.receiving.infrastructure.persistence.models import GrnBatchModel, GrnLineModel
 from app.database.session import UnitOfWork, get_uow
 from app.common.persistence.models import (
+    AsnLineModel,
+    AsnModel,
     MaterialModel,
     MaterialRequestModel,
     MaterialStockModel,
@@ -89,7 +94,7 @@ RECOMMENDED_STOCK_STATUSES: List[str] = [
     "ISSUED",
 ]
 
-ADJUSTMENT_REASONS: List[str] = [
+AdjustmentReason = Literal[
     "Cycle Count Variance",
     "Damage",
     "Loss",
@@ -98,6 +103,8 @@ ADJUSTMENT_REASONS: List[str] = [
     "Approved Write-Off",
     "Other",
 ]
+ADJUSTMENT_REASONS = list(get_args(AdjustmentReason))
+MAX_ADJUSTMENT_STOCK = Decimal("99999999999999.9999")
 
 
 class BinTransferRequest(BaseModel):
@@ -156,14 +163,41 @@ class CycleCountSubmitRequest(BaseModel):
     items: List[Dict[str, Any]]
 
 
+AdjustmentMaterialOrBatchCode = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64, pattern=r"^[^\x00-\x1F\x7F]+$"),
+]
+AdjustmentLocationCode = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128, pattern=r"^[^\x00-\x1F\x7F]+$"),
+]
+adjustment_evidence_url = TypeAdapter(HttpUrl)
+
+
 class StockAdjustmentCreateRequest(BaseModel):
-    material_code: str
-    batch_number: Optional[str] = None
-    location_code: str
-    adjustment_quantity: Decimal
-    reason: str
-    notes: Optional[str] = None
-    evidence_url: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+
+    material_code: AdjustmentMaterialOrBatchCode
+    batch_number: AdjustmentMaterialOrBatchCode | None = None
+    location_code: AdjustmentLocationCode
+    adjustment_quantity: Annotated[Decimal, Field(max_digits=18, decimal_places=4, allow_inf_nan=False)]
+    reason: AdjustmentReason
+    notes: str | None = Field(default=None, max_length=2000, pattern=r"^[^\x00]*$")
+    evidence_url: str | None = Field(default=None, max_length=512, pattern=r"^[^\x00-\x1F\x7F]+$")
+
+    @field_validator("adjustment_quantity")
+    @classmethod
+    def require_nonzero_adjustment(cls, value: Decimal) -> Decimal:
+        if value == 0:
+            raise ValueError("Adjustment quantity must not be zero")
+        return value
+
+    @field_validator("evidence_url")
+    @classmethod
+    def validate_evidence_url(cls, value: str | None) -> str | None:
+        if value is not None:
+            url = adjustment_evidence_url.validate_python(value)
+            if url.username is not None or url.password is not None:
+                raise ValueError("Evidence URL must not contain credentials")
+        return value
 
 
 
@@ -218,6 +252,20 @@ async def perform_bin_to_bin_transfer(
             detail="Transfer quantity must be greater than zero.",
         )
 
+    registered = await find_registered_material_qr(uow.session, req.scanned_material_qr or "")
+    package_id = await registered_package_for_code(uow.session, req.material_code)
+    if registered and registered.material_id != package_id:
+        raise HTTPException(422, "The scanned QR belongs to another package")
+    if package_id:
+        if (req.mobile_controlled_mode or req.scanned_material_qr) and not registered:
+            raise HTTPException(422, "Scan the registered Parent or Child QR for this package")
+        batches = await registered_receipt_batches(uow.session, package_id)
+        if len(batches) != 1 or (req.batch_number and req.batch_number.casefold() != batches[0].batch_number.casefold()):
+            raise HTTPException(422, "The selected batch does not identify this package")
+        if req.quantity != 1:
+            raise HTTPException(422, "Transfer the complete physical package")
+        req.batch_number = batches[0].batch_number
+
     # Validate Mobile QR scanning if controlled mode is active
     if req.mobile_controlled_mode:
         s_qr = (req.scanned_source_bin_qr or "").strip().upper()
@@ -239,7 +287,7 @@ async def perform_bin_to_bin_transfer(
                 detail=f"Destination Bin physical QR validation failed! Scanned '{req.scanned_dest_bin_qr}' does not match Destination Bin '{req.destination_bin_code}'.",
             )
 
-        if not m_qr or (mat_code not in m_qr and m_qr not in mat_code):
+        if not registered and (not m_qr or (mat_code not in m_qr and m_qr not in mat_code)):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Material physical QR validation failed! Scanned '{req.scanned_material_qr}' does not match Material '{req.material_code}'.",
@@ -550,7 +598,7 @@ async def perform_bin_to_bin_transfer(
         movement_type="TRANSFER",
         material_code=src_bal.material_code,
         material_name=src_bal.material_name,
-        material_qr=req.scanned_material_qr,
+        material_qr=(f"PKGQR:{registered.id}" if registered and len(registered.payload) > 128 else req.scanned_material_qr),
         grn_number=src_bal.last_grn_number,
         batch_lot=src_bal.batch_number,
         from_location=from_loc_str,
@@ -594,6 +642,7 @@ async def get_material_inventory_detail(
     material_code: str,
     user: CurrentUser = Depends(get_current_user),
     uow: UnitOfWork = Depends(get_uow),
+    include_package: bool = False,
 ) -> Dict[str, Any]:
     """
     Returns material-centric comprehensive detail for Section 21 tabs:
@@ -626,11 +675,12 @@ async def get_material_inventory_detail(
 
     # 2. Locations & Location Balances
     loc_bal_res = await uow.session.execute(
-        select(InventoryLocationBalanceModel, StorageLocationModel, WarehouseModel, WarehouseZoneModel, WarehouseBinModel)
+        select(InventoryLocationBalanceModel, StorageLocationModel, WarehouseModel, WarehouseZoneModel, WarehouseBinModel, PutawayTaskModel.placement_metadata)
         .join(StorageLocationModel, StorageLocationModel.id == InventoryLocationBalanceModel.storage_location_id)
         .outerjoin(WarehouseModel, WarehouseModel.id == StorageLocationModel.warehouse_ref_id)
         .outerjoin(WarehouseZoneModel, WarehouseZoneModel.id == StorageLocationModel.zone_id)
         .outerjoin(WarehouseBinModel, WarehouseBinModel.id == StorageLocationModel.bin_id)
+        .outerjoin(PutawayTaskModel, PutawayTaskModel.id == InventoryLocationBalanceModel.last_putaway_task_id)
         .where(func.lower(InventoryLocationBalanceModel.material_code) == m_code.lower())
     )
     loc_rows = loc_bal_res.all()
@@ -638,12 +688,15 @@ async def get_material_inventory_detail(
     locations_list: List[Dict[str, Any]] = []
     tot_loc_avail = 0.0
     tot_loc_on_hand = 0.0
+    tot_hold = 0.0
 
-    for bal, sloc, warehouse, zone, bin_item in loc_rows:
+    for bal, sloc, warehouse, zone, bin_item, placement_metadata in loc_rows:
         avail = float(bal.available_quantity)
         tot = float(bal.quantity or bal.available_quantity)
+        held = tot if (placement_metadata or {}).get("quality_hold") else 0.0
         tot_loc_avail += avail
         tot_loc_on_hand += tot
+        tot_hold += held
         locations_list.append({
             "id": str(bal.id),
             "warehouse_code": warehouse.warehouse_code if warehouse else None,
@@ -655,9 +708,9 @@ async def get_material_inventory_detail(
             "available_quantity": avail,
             "total_quantity": tot,
             "reserved_quantity": 0.0,
-            "hold_quantity": 0.0,
+            "hold_quantity": held,
             "uom": bal.uom,
-            "status": "AVAILABLE" if avail > 0 else "OUT_OF_STOCK",
+            "status": "QC_HOLD" if held else ("AVAILABLE" if avail > 0 else "OUT_OF_STOCK"),
             "last_grn_number": bal.last_grn_number,
             "updated_at": bal.updated_at.isoformat() if bal.updated_at else datetime.now(timezone.utc).isoformat(),
         })
@@ -689,49 +742,41 @@ async def get_material_inventory_detail(
             "reserved_at": r.reserved_at.isoformat() if r.reserved_at else None,
         })
 
-    # Quarantine was removed; no quarantine-held stock is included.
-    tot_hold = 0.0
-
     # Total Stock & Available Stock according to Stock Formula (Section 22)
     total_stock = sum(float(stock.on_hand_quantity) for stock in stock_rows) if stock_rows else max(tot_loc_on_hand, tot_loc_avail + tot_hold)
     eligible_on_hand = max(0.0, total_stock - tot_hold)
     available_stock = max(0.0, eligible_on_hand - tot_reserved)
 
-    # 5. Batches
-    batches_data: List[Dict[str, Any]] = []
-    batch_qrs_stmt = select(GrnBatchQrModel).where(func.lower(GrnBatchQrModel.item_code) == m_code.lower())
-    batch_qrs_res = await uow.session.execute(batch_qrs_stmt)
-    for b_qr in batch_qrs_res.scalars().all():
-        batches_data.append({
-            "id": str(b_qr.id),
-            "batch_number": f"BT-{m_code.replace('MAT-', '')}-001",
-            "qr_code": b_qr.qr_code,
-            "item_code": b_qr.item_code,
-            "total_quantity": total_stock,
-            "available_quantity": available_stock,
-            "hold_quantity": tot_hold,
-            "qc_status": "QC_HOLD" if tot_hold > 0 else "PASSED",
-            "stock_status": "AVAILABLE" if available_stock > 0 else "QC_HOLD",
-            "mfg_date": datetime.now(timezone.utc).isoformat()[:10],
-            "expiry_date": "2028-12-31",
-            "supplier_name": "Verified Supplier",
-        })
-
-    if not batches_data:
-        batches_data.append({
-            "id": f"batch-{m_code}",
-            "batch_number": f"BT-{m_code.replace('MAT-', '')}-101",
-            "qr_code": f"QR-{m_code}",
-            "item_code": m_code,
-            "total_quantity": total_stock,
-            "available_quantity": available_stock,
-            "hold_quantity": tot_hold,
-            "qc_status": "QC_HOLD" if tot_hold > 0 else "PASSED",
-            "stock_status": "AVAILABLE" if available_stock > 0 else "QC_HOLD",
-            "mfg_date": datetime.now(timezone.utc).isoformat()[:10],
-            "expiry_date": "2028-12-31",
-            "supplier_name": "Authorized Vendor",
-        })
+    # 5. Existing lot accounting and persisted labels.
+    package_qr = await uow.session.scalar(select(identities.c.payload)
+        .where(identities.c.material_id == mat_obj.id, identities.c.kind == "CHILD")
+        .order_by(identities.c.position).limit(1)) if mat_obj else None
+    if package_qr:
+        await require_permission("storage:read", "warehouse:read", "putaway:execute")(user)
+    batch_rows = (await uow.session.execute(
+        select(GrnBatchModel, GrnBatchQrModel).join(GrnLineModel, GrnLineModel.id == GrnBatchModel.grn_line_id)
+        .outerjoin(GrnBatchQrModel, GrnBatchQrModel.batch_id == GrnBatchModel.id)
+        .where(func.lower(GrnLineModel.item_code) == m_code.lower(), GrnBatchModel.superseded.is_(False))
+        .order_by(GrnBatchModel.created_at)
+    )).all()
+    batches_data = [
+        {"id": str(batch.id), "batch_number": batch.batch_number, "item_code": m_code,
+         "qr_code": package_qr or (qr.qr_code if qr else None),
+         "qr_payload": package_qr or (qr.qr_payload if qr else None),
+         "total_quantity": float(batch.batch_quantity), "quantity": float(batch.batch_quantity),
+         "available_quantity": sum(float(balance.available_quantity) for balance, *_ in loc_rows
+                                   if balance.batch_number == batch.batch_number),
+         "uom": uom, "created_at": batch.created_at.isoformat()}
+        for batch, qr in batch_rows
+    ]
+    historical_material_qrs = await uow.session.scalars(select(GrnBatchQrModel).where(
+        func.lower(GrnBatchQrModel.item_code) == m_code.lower(), GrnBatchQrModel.batch_id.is_(None),
+    ))
+    batches_data.extend(
+        {"id": str(qr.id), "batch_number": None, "item_code": m_code, "qr_code": qr.qr_code,
+         "qr_payload": qr.qr_payload, "uom": uom}
+        for qr in historical_material_qrs
+    )
 
     # 6. Movements
     mov_stmt = select(InventoryMovementHistoryModel).where(
@@ -775,7 +820,7 @@ async def get_material_inventory_detail(
         for g in grn_res.scalars().all()
     ]
 
-    putaway_history = [m for m in movements_data if m["movement_type"] == "PUTAWAY"]
+    putaway_history = [m for m in movements_data if m["movement_type"] in {"PUTAWAY", "QUARANTINE"}]
     issue_history = [m for m in movements_data if m["movement_type"] in ("TAKEAWAY", "DISPATCH")]
     received_history_qty = sum(m["quantity"] for m in putaway_history)
     issued_history_qty = sum(m["quantity"] for m in issue_history)
@@ -797,7 +842,49 @@ async def get_material_inventory_detail(
             .limit(1)
         )
 
+    package = None
+    if include_package:
+        package_id = await registered_package_for_code(uow.session, m_code) if mat_obj else None
+        if package_id:
+            children = (await uow.session.execute(
+                select(identities.c.payload, identities.c.name, identities.c.quantity, identities.c.uom)
+                .where(identities.c.material_id == package_id, identities.c.kind == "CHILD")
+                .order_by(identities.c.position)
+            )).all()
+            package = {
+                "code": mat_obj.material_code,
+                "name": mat_obj.material_name,
+                "components": [
+                    {"code": child.payload, "name": child.name, "quantity": float(child.quantity), "uom": child.uom}
+                    for child in children
+                ],
+            }
+        else:
+            registered = await find_registered_material_qr(uow.session, m_code)
+            if registered and registered.kind == "CHILD":
+                package = {"code": registered.master_code, "name": registered.master_name,
+                           "child": {"code": registered.payload, "name": registered.name, "uom": registered.uom}}
+            elif "-SM-" in m_code and m_code.startswith("ASN-"):
+                replacement = (await uow.session.execute(
+                    select(AsnModel.logistics, AsnLineModel.material_name, AsnLineModel.uom)
+                    .join(AsnLineModel, AsnLineModel.asn_id == AsnModel.id)
+                    .where(AsnLineModel.item_code == m_code, AsnModel.shipment_type == "REPLACEMENT")
+                    .limit(1)
+                )).first()
+                if replacement:
+                    original_qr = next((
+                        component.get("original_child_qr")
+                        for entry in replacement.logistics or [] if entry.get("type") == "replacement_claim"
+                        for component in entry.get("components") or [] if component.get("item_code") == m_code
+                    ), None)
+                    original = await find_registered_material_qr(uow.session, original_qr) if original_qr else None
+                    if original and original.kind == "CHILD":
+                        package = {"code": original.master_code, "name": original.master_name,
+                                   "child": {"code": m_code, "name": replacement.material_name, "uom": replacement.uom,
+                                             "originalQr": original_qr}}
+
     return {
+        **({"package": package} if include_package else {}),
         "summary": {
             "material_code": m_code,
             "material_name": material_name,
@@ -846,6 +933,7 @@ async def get_warehouse_inventory_summary(
     availability: Optional[str] = None,
     status_filter: Optional[str] = None,
     search: Optional[str] = None,
+    include_package: bool = False,
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     user: CurrentUser = Depends(get_current_user),
@@ -926,8 +1014,9 @@ async def get_warehouse_inventory_summary(
 
     # 7. Fetch location balances
     loc_bal_query = (
-        select(InventoryLocationBalanceModel, StorageLocationModel)
+        select(InventoryLocationBalanceModel, StorageLocationModel, PutawayTaskModel.placement_metadata)
         .join(StorageLocationModel, StorageLocationModel.id == InventoryLocationBalanceModel.storage_location_id)
+        .outerjoin(PutawayTaskModel, PutawayTaskModel.id == InventoryLocationBalanceModel.last_putaway_task_id)
     )
     if target_warehouse_ref_id:
         loc_bal_query = loc_bal_query.where(StorageLocationModel.warehouse_ref_id == target_warehouse_ref_id)
@@ -949,7 +1038,7 @@ async def get_warehouse_inventory_summary(
 
     legacy_reserved_remaining = dict(legacy_res_by_mat)
     legacy_quarantine_remaining = dict(quar_by_mat)
-    for bal, loc in balances:
+    for bal, loc, placement_metadata in balances:
         m_code = bal.material_code
         seen_mat_codes.add(m_code)
         mat_obj = mat_map.get(m_code)
@@ -971,9 +1060,10 @@ async def get_warehouse_inventory_summary(
             res_for_location = min(legacy_reserved_remaining.get(m_code, Decimal("0.0")), Decimal(str(bal.available_quantity or 0)))
             legacy_reserved_remaining[m_code] = max(Decimal("0.0"), legacy_reserved_remaining.get(m_code, Decimal("0.0")) - res_for_location)
         res_qty = float(res_for_location)
-        hold_qty = quar_qty
+        component_hold = on_hand_qty if (placement_metadata or {}).get("quality_hold") else 0.0
+        hold_qty = max(quar_qty, component_hold)
 
-        eligible_on_hand = max(0.0, float(bal.available_quantity or 0) - hold_qty)
+        eligible_on_hand = max(0.0, float(bal.available_quantity or 0) - quar_qty)
         available_qty = max(0.0, eligible_on_hand - res_qty)
 
         bin_code_val = b_obj.bin_code if b_obj else (loc.bin if loc.bin and loc.bin != "DEFAULT" else None)
@@ -1020,9 +1110,9 @@ async def get_warehouse_inventory_summary(
             .where(func.lower(InventoryMovementHistoryModel.material_code) == m_code.lower())
             .order_by(InventoryMovementHistoryModel.performed_at.asc())
         )).scalars().all()
-        received_qty = sum((Decimal(str(h.quantity)) for h in history_rows if h.movement_type == "PUTAWAY"), Decimal("0"))
+        received_qty = sum((Decimal(str(h.quantity)) for h in history_rows if h.movement_type in {"PUTAWAY", "QUARANTINE"}), Decimal("0"))
         issued_qty = sum((Decimal(str(h.quantity)) for h in history_rows if h.movement_type in ("TAKEAWAY", "DISPATCH")), Decimal("0"))
-        original_putaway = next((h for h in history_rows if h.movement_type == "PUTAWAY"), None)
+        original_putaway = next((h for h in history_rows if h.movement_type in {"PUTAWAY", "QUARANTINE"}), None)
         issued_movement = next((h for h in reversed(history_rows) if h.movement_type in ("TAKEAWAY", "DISPATCH")), None)
         request_ref = issued_movement.reference_document if issued_movement else None
         picking_task_number = None
@@ -1238,7 +1328,24 @@ async def get_warehouse_inventory_summary(
 
     if response:
         response.headers["X-Total-Count"] = str(len(filtered_output))
-    return filtered_output[offset : offset + limit]
+    page = filtered_output[offset : offset + limit]
+    if include_package and page:
+        codes = {row["material_code"] for row in page}
+        matched_children = (await uow.session.execute(
+            select(identities.c.payload, identities.c.name, identities.c.uom,
+                   MaterialModel.material_code, MaterialModel.material_name)
+            .join(packages, packages.c.material_id == identities.c.material_id)
+            .join(MaterialModel, MaterialModel.id == packages.c.material_id)
+            .where(identities.c.kind == "CHILD", identities.c.payload_hash.in_({qr_fingerprint(code) for code in codes}))
+        )).all()
+        parent_by_child = {
+            child.payload: {"code": child.material_code, "name": child.material_name,
+                            "child": {"code": child.payload, "name": child.name, "uom": child.uom}}
+            for child in matched_children
+        }
+        for row in page:
+            row["package"] = parent_by_child.get(row["material_code"])
+    return page
 
 
 
@@ -1979,6 +2086,18 @@ async def perform_takeaway(
             cleaned_mat_code = hu_match.item_code
             batch_number = batch_number or hu_match.batch_number
 
+    registered = await find_registered_material_qr(uow.session, req.material_scan)
+    if registered:
+        batches = await registered_receipt_batches(uow.session, registered.material_id)
+        if len(batches) != 1 or (req.batch_number and req.batch_number.casefold() != batches[0].batch_number.casefold()):
+            raise HTTPException(422, "The selected batch does not identify this package")
+        if req.quantity != 1:
+            raise HTTPException(422, "Issue the complete physical package")
+        cleaned_mat_code = registered.master_code
+        batch_number = batches[0].batch_number
+    elif await registered_package_for_code(uow.session, cleaned_mat_code):
+        raise HTTPException(422, "Scan the registered Parent or Child QR for this package")
+
     # 4. Find Storage Location for this Bin
     loc_res = await uow.session.execute(
         select(StorageLocationModel).where(
@@ -2078,7 +2197,7 @@ async def perform_takeaway(
         movement_type="ADJUSTMENT" if req.reference_document == "RACK_ADJUSTMENT" else "TAKEAWAY",
         material_code=balance.material_code,
         material_name=balance.material_name,
-        material_qr=req.material_scan.strip(),
+        material_qr=(f"PKGQR:{registered.id}" if registered and len(registered.payload) > 128 else req.material_scan.strip()),
         grn_number=balance.last_grn_number,
         batch_lot=balance.batch_number,
         from_location=f"{target_warehouse.warehouse_code} / {bin_obj.bin_code}",
@@ -2829,14 +2948,8 @@ async def create_stock_adjustment(
     Requires selecting one of the 7 approved adjustment reasons.
     Updates inventory location balance & creates immutable StockAdjustmentModel + MovementHistory.
     """
-    if req.reason not in ADJUSTMENT_REASONS:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid adjustment reason. Must be one of: {', '.join(ADJUSTMENT_REASONS)}",
-        )
-
-    m_code = req.material_code.strip()
-    loc_code = req.location_code.strip()
+    m_code = req.material_code
+    loc_code = req.location_code
     adj_qty = req.adjustment_quantity
 
     # Fetch Location Balance & Stock
@@ -2852,23 +2965,36 @@ async def create_stock_adjustment(
         balance_query = balance_query.where(func.upper(InventoryLocationBalanceModel.batch_number) == req.batch_number.upper())
     bal_res = await uow.session.execute(balance_query.with_for_update())
     matching_balances = bal_res.scalars().all()
+    if not matching_balances:
+        raise HTTPException(status_code=404, detail="No stock balance matches the material, location, and batch")
     if not req.batch_number and len(matching_balances) > 1:
         raise HTTPException(status_code=422, detail="Specify the batch number for a multi-batch location adjustment")
-    bal_obj = matching_balances[0] if matching_balances else None
+    if len(matching_balances) > 1:
+        raise HTTPException(status_code=409, detail="More than one stock balance matches the requested batch")
+    bal_obj = matching_balances[0]
+    if len(bal_obj.batch_number) > 64:
+        raise HTTPException(status_code=409, detail="The stored batch number exceeds the stock adjustment limit")
 
     stk_res = await uow.session.execute(
         select(MaterialStockModel).where(func.lower(MaterialStockModel.material_code) == m_code.lower()).with_for_update()
     )
     stk_obj = stk_res.scalar_one_or_none()
 
-    curr_qty = Decimal(str(bal_obj.available_quantity)) if bal_obj else (stk_obj.available_quantity if stk_obj else Decimal("0.0"))
+    curr_qty = bal_obj.available_quantity
     new_qty = curr_qty + adj_qty
 
-    if new_qty < Decimal("0.0"):
+    if new_qty.is_finite() and new_qty < Decimal("0.0"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Adjustment would result in negative stock level ({float(new_qty)}). Current: {float(curr_qty)}.",
         )
+    resulting_quantities = [new_qty]
+    if stk_obj is not None:
+        new_on_hand = stk_obj.on_hand_quantity + adj_qty
+        new_available = stk_obj.available_quantity + adj_qty
+        resulting_quantities.extend((new_on_hand, new_available))
+    if any(not quantity.is_finite() or not 0 <= quantity <= MAX_ADJUSTMENT_STOCK for quantity in resulting_quantities):
+        raise HTTPException(status_code=409, detail="Adjustment would produce stock outside the supported range")
 
     now_utc = datetime.now(timezone.utc)
     count_adj = await uow.session.execute(select(func.count(StockAdjustmentModel.id)))
@@ -2876,26 +3002,25 @@ async def create_stock_adjustment(
     adjustment_number = f"ADJ-2026-{adj_seq:06d}"
 
     # Perform stock update
-    if bal_obj:
-        bal_obj.quantity = new_qty
-        bal_obj.available_quantity = new_qty
-        bal_obj.updated_at = now_utc
+    bal_obj.quantity = new_qty
+    bal_obj.available_quantity = new_qty
+    bal_obj.updated_at = now_utc
 
-    if stk_obj:
-        stk_obj.on_hand_quantity = max(Decimal("0.0"), stk_obj.on_hand_quantity + adj_qty)
-        stk_obj.available_quantity = max(Decimal("0.0"), stk_obj.available_quantity + adj_qty)
+    if stk_obj is not None:
+        stk_obj.on_hand_quantity = new_on_hand
+        stk_obj.available_quantity = new_available
 
     # Record Stock Adjustment
     adj_rec = StockAdjustmentModel(
         adjustment_number=adjustment_number,
         material_code=m_code,
-        material_name=bal_obj.material_name if bal_obj else (stk_obj.material_name if stk_obj else m_code),
-        batch_number=bal_obj.batch_number if bal_obj else req.batch_number,
+        material_name=bal_obj.material_name,
+        batch_number=bal_obj.batch_number,
         location_code=loc_code,
         current_quantity=curr_qty,
         adjustment_quantity=adj_qty,
         new_quantity=new_qty,
-        uom=bal_obj.uom if bal_obj else "PCS",
+        uom=bal_obj.uom,
         reason=req.reason,
         notes=req.notes,
         evidence_url=req.evidence_url,
@@ -3006,22 +3131,38 @@ async def universal_scan(
         )
         loc_bin = loc_res.scalar_one_or_none()
         if loc_bin:
+            zone = await uow.session.get(WarehouseZoneModel, loc_bin.zone_id)
             return {
                 "entity_type": "LOCATION",
                 "scan_code": code,
                 "title": f"Bin Location {loc_bin.bin_code}",
-                "subtitle": f"Zone: {loc_bin.zone_code or 'General'} Â· Storage: {loc_bin.storage_type or 'STANDARD'}",
+                "subtitle": f"Zone: {zone.zone_code if zone else 'General'} Â· Storage: {loc_bin.storage_type or 'STANDARD'}",
                 "data": {
                     "bin_code": loc_bin.bin_code,
-                    "zone_code": loc_bin.zone_code,
+                    "zone_code": zone.zone_code if zone else None,
                     "storage_type": loc_bin.storage_type,
                     "maximum_weight": float(loc_bin.maximum_weight) if loc_bin.maximum_weight else None,
                     "maximum_volume": float(loc_bin.maximum_volume) if loc_bin.maximum_volume else None,
                     "allowed_category": loc_bin.allowed_material_category,
-                    "is_active": loc_bin.is_active,
+                    "is_active": loc_bin.status.upper() not in {"INACTIVE", "DISABLED"},
                 },
             }
-        raise HTTPException(status_code=404, detail="Scanned location was not found")
+
+    registered = await find_registered_material_qr(uow.session, req.scan_code)
+    if registered:
+        await require_permission("storage:read", "warehouse:read", "putaway:execute")(user)
+        qrs = (await uow.session.execute(select(identities.c.kind, identities.c.payload)
+            .where(identities.c.material_id == registered.material_id).order_by(identities.c.position))).all()
+        return {
+            "entity_type": "MATERIAL",
+            "scan_code": registered.payload,
+            "title": registered.name or registered.master_name,
+            "subtitle": registered.master_code,
+            "data": {"material_code": registered.master_code, "qr_kind": registered.kind,
+                     "parent_qr": next(payload for kind, payload in qrs if kind == "PARENT"),
+                     "child_qrs": [payload for kind, payload in qrs if kind == "CHILD"],
+                     "quantity": registered.quantity, "uom": registered.uom},
+        }
 
     # 2. Material Issue Scan
     if upper_code.startswith("MI-"):

@@ -83,7 +83,6 @@ const roleModules: Record<string, { label: string; links: { label: string; to: s
     links: [
       { label: "Admin dashboard", to: "/admin" },
       { label: "User management", to: "/admin/users" },
-      { label: "Suppliers", to: "/admin/suppliers" },
       { label: "Inventory", to: "/inventory" },
     ],
   },

@@ -129,6 +129,10 @@ class PutawayMovementModel(Base):
     confirmation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
     confirmation_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     putaway_task_id: Mapped[uuid.UUID] = mapped_column(GUID, ForeignKey("putaway_task.id", ondelete="RESTRICT"), nullable=False, index=True)
+    material_package_qr_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID, ForeignKey("material_package_qr.id", name="fk_putaway_movement_material_package_qr", ondelete="RESTRICT"),
+        nullable=True, index=True,
+    )
     material_scan: Mapped[str] = mapped_column(String(64), nullable=False)
     location_scan: Mapped[str] = mapped_column(String(64), nullable=False)
     material_code: Mapped[str] = mapped_column(String(64), nullable=False)

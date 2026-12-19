@@ -1,5 +1,6 @@
 # Media Uploads & Temp files
 media_uploads/
+private_grn_documents/
 *.log
 .DS_Store
 
@@ -83,3 +84,7 @@ backend/business-service/final-backend-selection.txt
 **/.gradle/
 
 .azure/
+
+# Local files that must not be published
+local-demo-backup*.dump
+Enterprise Software Checklist_1.pdf

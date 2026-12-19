@@ -1,3 +1,4 @@
+import { formatIstDateTime } from "@/lib/ist-date-time";
 import { Badge } from "@/components/ui/badge";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
@@ -16,16 +17,20 @@ import {
 } from "@/components/ui/dialog";
 import { AppShell } from "@/components/wms/app-shell";
 import { api } from "@/lib/api-client";
-import { requireRole } from "@/lib/auth-utils";
+import { isHeadAdmin, requireRole } from "@/lib/auth-utils";
 import { ROLE_PAGES, type PageAccess } from "@/lib/page-permissions";
 import { AdminTablePagination } from "@/components/admin/admin-table-pagination";
 import { PasswordInput } from "@/components/admin/password-input";
 import { formatToIST } from "@/lib/utils";
+import { AccountActionsMenu, type AccountMenuActions } from "@/components/admin/account-actions-menu";
+import { SupplierPrimaryDialog, supplierPrimaryActions, type SupplierPrimarySelection } from "@/components/admin/supplier-primary-dialog";
+import { getUserInfo } from "@/lib/auth-utils";
 
 const ADMIN_PAGE_SIZE = 10;
 const isValidEmail = (value: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 const hasValidPageAccess = (role: string, permissions: Record<string, PageAccess>) => {
-  if (["ADMIN", "SUPERUSER", "SUPER_ADMIN"].includes(role.trim().toUpperCase().replace(/[\s-]+/g, "_"))) {
+  if (role === "SAFETY_ENGINEER") return Object.keys(permissions).length === 0;
+  if (["ADMIN", "HEAD_ADMIN", "SUPERUSER", "SUPER_ADMIN"].includes(role.trim().toUpperCase().replace(/[\s-]+/g, "_"))) {
     return true;
   }
   const allowedPages = new Set((ROLE_PAGES[role] || []).map((page) => page.key));
@@ -36,7 +41,7 @@ const hasValidPageAccess = (role: string, permissions: Record<string, PageAccess
 };
 
 export const Route = createFileRoute("/admin_/users")({
-  beforeLoad: () => requireRole(["ADMIN", "SUPERUSER", "SUPER_ADMIN"]),
+  beforeLoad: () => requireRole(["ADMIN", "HEAD_ADMIN", "SUPERUSER", "SUPER_ADMIN"]),
   component: AdminUsersPage,
 });
 
@@ -52,15 +57,21 @@ type ManagedUser = {
   page_permissions?: Record<string, PageAccess>;
   shift_name?: string | null;
   assembly_unit_code?: string | null;
+  organization?: string | null;
+  created_by?: string | null;
+  assignments?: Array<{ unit_code: string; unit_name: string; project_code?: string | null; project_name?: string | null }>;
 };
 
 type RoleOption = { value: string; label: string };
+const HEAD_ADMIN_ASSIGNABLE_ROLES = new Set(["WAREHOUSE_MANAGER", "GATE_SECURITY", "GRN", "SITE_MANAGER", "SAFETY_ENGINEER"]);
+const HISTORICAL_ROLES = new Set(["ASSEMBLY_MANAGER", "QUALITY", "DISPATCH"]);
+const DEDICATED_ROLES = new Set(["SYSTEM_ADMIN", "HEAD_ADMIN", "SUPPLIER_ADMIN", "SUPPLIER_USER"]);
 const DEFAULT_ROLES: RoleOption[] = [
   { value: "ADMIN", label: "System Administrator" },
   { value: "WAREHOUSE_MANAGER", label: "Warehouse Manager" },
   { value: "GATE_SECURITY", label: "Gate Security" },
   { value: "GRN", label: "GRN / Receiving" },
-  { value: "ASSEMBLY_MANAGER", label: "Assembly Manager" },
+  { value: "SITE_MANAGER", label: "Site Manager" },
   { value: "SUPPLIER", label: "Supplier" },
 ];
 type AssemblyUnit = { id: string; code: string; name: string; description?: string | null; status: string };
@@ -72,7 +83,6 @@ const emptyForm = {
   password: "",
   role: "WAREHOUSE_MANAGER",
   shift_name: "GENERAL",
-  assembly_unit_code: "",
   page_permissions: {} as Record<string, PageAccess>,
 };
 
@@ -88,10 +98,20 @@ type EditForm = {
   page_permissions: Record<string, PageAccess>;
 };
 
-function AdminUsersPage() {
+export function AdminUsersPage() {
+  const headAdmin = isHeadAdmin();
+  const [showSupplierPrimary, setShowSupplierPrimary] = useState(false);
+  const [supplierAction, setSupplierAction] = useState<SupplierPrimarySelection | null>(null);
+  const [primaryStatus, setPrimaryStatus] = useState<Awaited<ReturnType<typeof api.getSupplierPrimaryStatus>> | null>(null);
+  const [detailsUser, setDetailsUser] = useState<ManagedUser | null>(null);
+  const [passwordTarget, setPasswordTarget] = useState<ManagedUser | null>(null);
+  const [resetPassword, setResetPassword] = useState("");
+  const [resettingPassword, setResettingPassword] = useState(false);
+  const [deactivateTarget, setDeactivateTarget] = useState<ManagedUser | null>(null);
+  const [deactivating, setDeactivating] = useState(false);
   const navigate = useNavigate();
   const [users, setUsers] = useState<ManagedUser[]>([]);
-  const [roles, setRoles] = useState<RoleOption[]>(DEFAULT_ROLES);
+  const [roles, setRoles] = useState<RoleOption[]>(headAdmin ? [] : DEFAULT_ROLES);
   const [assemblyUnits, setAssemblyUnits] = useState<AssemblyUnit[]>([]);
   const [form, setForm] = useState(emptyForm);
   const [loading, setLoading] = useState(true);
@@ -117,10 +137,13 @@ function AdminUsersPage() {
       const [userData, roleData, unitData] = await Promise.all([
         api.getAdminUsers(),
         api.getAdminRoles(),
-        api.getAdminAssemblyUnits(),
+        headAdmin ? Promise.resolve([]) : api.getAdminAssemblyUnits(),
       ]);
       setUsers(userData);
-      const mergedRoles = [...DEFAULT_ROLES];
+      setPrimaryStatus(headAdmin && userData.some((user: ManagedUser) => user.role === "SUPPLIER_ADMIN")
+        ? await api.getSupplierPrimaryStatus().catch(() => null)
+        : null);
+      const mergedRoles = headAdmin ? [] : [...DEFAULT_ROLES];
       for (const r of (roleData || [])) {
         if (!mergedRoles.some((existing) => existing.value === r.value)) {
           mergedRoles.push(r);
@@ -191,9 +214,16 @@ function AdminUsersPage() {
   const pageInactiveAssemblyUnits = visibleInactiveAssemblyUnits.slice((inactiveUnitPage - 1) * ADMIN_PAGE_SIZE, inactiveUnitPage * ADMIN_PAGE_SIZE);
   const shifts = Array.from(new Set(users.map((user) => user.shift_name || "GENERAL"))).sort();
 
+  const assignableRoles = useMemo(
+    () => (headAdmin || roles.length > 0 ? roles : DEFAULT_ROLES).filter(({ value }) =>
+      headAdmin ? HEAD_ADMIN_ASSIGNABLE_ROLES.has(value)
+        : !["ADMIN", "SUPER_ADMIN", "SUPERUSER", "ADMIN_OFFICER", "ASSEMBLY_MANAGER", "QUALITY", "SITE_ENGINEER", "SAFETY_ENGINEER"].includes(value)),
+    [headAdmin, roles],
+  );
   const availableEditRoles = useMemo(() => {
-    const list = roles.length > 0 ? [...roles] : [...DEFAULT_ROLES];
-    const currentRole = editForm?.role;
+    const currentRole = editForm?.user.role;
+    const list = assignableRoles.filter(({ value }) =>
+      currentRole === "SAFETY_ENGINEER" ? value === currentRole : value !== "SAFETY_ENGINEER");
     if (currentRole && !list.some((r) => r.value === currentRole)) {
       const formatted = currentRole
         .split("_")
@@ -202,7 +232,7 @@ function AdminUsersPage() {
       list.unshift({ value: currentRole, label: formatted });
     }
     return list;
-  }, [roles, editForm?.role]);
+  }, [assignableRoles, editForm?.user.role]);
 
   useEffect(() => { setUserPage(1); }, [activeTab, roleFilter, search, shiftFilter, statusFilter]);
   useEffect(() => { setActiveUnitPage(1); setInactiveUnitPage(1); }, [unitSearch]);
@@ -219,10 +249,8 @@ function AdminUsersPage() {
     if (username.length < 3 || username.length > 64) { toast.error("Username must be 3–64 characters"); return; }
     if (email.length < 3 || email.length > 128 || !isValidEmail(email)) { toast.error("Enter a valid email address (up to 128 characters)"); return; }
     if (form.password.trim().length === 0 || form.password.length < 8 || form.password.length > 128) { toast.error("Password must be 8–128 characters and cannot be blank"); return; }
-    if (!roles.some((role) => role.value === form.role)) { toast.error("Select a valid role"); return; }
+    if (!assignableRoles.some((role) => role.value === form.role)) { toast.error("Select a valid role"); return; }
     if (form.shift_name.trim().length > 64) { toast.error("Work shift must be 64 characters or fewer"); return; }
-    if (form.assembly_unit_code.length > 64) { toast.error("Assembly unit code must be 64 characters or fewer"); return; }
-    if (form.role === "ASSEMBLY_MANAGER" && !activeAssemblyUnits.some((unit) => unit.code === form.assembly_unit_code)) { toast.error("Select an active assembly unit for this role"); return; }
     if (users.some((user) => user.username.toLowerCase() === username.toLowerCase() || user.email.toLowerCase() === email)) { toast.error("That username or email is already in use"); return; }
     if (!hasValidPageAccess(form.role, form.page_permissions)) { toast.error("Choose valid page access for at least one page"); return; }
     setSaving(true);
@@ -233,7 +261,6 @@ function AdminUsersPage() {
         full_name: fullName,
         email,
         shift_name: form.role === "SUPPLIER" ? null : form.shift_name.trim(),
-        assembly_unit_code: form.role === "ASSEMBLY_MANAGER" ? form.assembly_unit_code.trim().toUpperCase() : null,
       });
       toast.success(`User account created · Employee ID: ${created.employee_id}`);
       setForm(emptyForm);
@@ -258,12 +285,6 @@ function AdminUsersPage() {
       setAssemblyUnits((current) => [...current, created].sort((a, b) => a.code.localeCompare(b.code)));
       setUnitForm({ unit_name: "", description: "" });
       setShowUnitForm(false);
-      setForm({
-        ...emptyForm,
-        role: "ASSEMBLY_MANAGER",
-        assembly_unit_code: created.code,
-      });
-      setShowForm(true);
       toast.success(`Assembly unit ${created.code} created`);
     } catch (error: any) {
       toast.error(error.message || "Unable to create assembly unit");
@@ -315,9 +336,38 @@ function AdminUsersPage() {
         current.map((candidate) => (candidate.id === user.id ? updated : candidate)),
       );
       toast.success("User access updated");
+      return true;
     } catch (error: any) {
       toast.error(error.message || "Unable to update user");
+      return false;
     }
+  };
+
+  const accountActions = (user: ManagedUser): AccountMenuActions => {
+    const view = () => setDetailsUser(user);
+    if (user.role === "DISPATCH") {
+      const isCurrentUser = getUserInfo()?.username === user.username;
+      return {
+        view,
+        ...(user.status === "ACTIVE" && !isCurrentUser && { deactivate: () => setDeactivateTarget(user) }),
+      };
+    }
+    if (headAdmin && user.role === "SUPPLIER_ADMIN" && primaryStatus?.account?.id === user.id) {
+      return { view, ...supplierPrimaryActions(user, setSupplierAction, primaryStatus.can_activate === true) };
+    }
+    if (user.organization || DEDICATED_ROLES.has(user.role) ||
+      (headAdmin && !HEAD_ADMIN_ASSIGNABLE_ROLES.has(user.role) && !HISTORICAL_ROLES.has(user.role))) {
+      return { view };
+    }
+    const isCurrentUser = getUserInfo()?.username === user.username;
+    return {
+      view,
+      edit: () => openEdit(user),
+      "reset-password": () => { setResetPassword(""); setPasswordTarget(user); },
+      ...(user.status === "ACTIVE"
+        ? !isCurrentUser && { deactivate: () => setDeactivateTarget(user) }
+        : !HISTORICAL_ROLES.has(user.role) && { activate: () => void updateUser(user, { status: "ACTIVE" }) }),
+    };
   };
 
   const openEdit = (user: ManagedUser) => {
@@ -344,10 +394,10 @@ function AdminUsersPage() {
     if (username.length < 3 || username.length > 64) { toast.error("Username must be 3–64 characters"); return; }
     if (email.length < 3 || email.length > 128 || !isValidEmail(email)) { toast.error("Enter a valid email address (up to 128 characters)"); return; }
     if (editForm.password && (editForm.password.trim().length === 0 || editForm.password.length < 8 || editForm.password.length > 128)) { toast.error("New password must be 8–128 characters and cannot be blank"); return; }
-    if (!roles.some((role) => role.value === editForm.role)) { toast.error("Select a valid role"); return; }
+    if (!availableEditRoles.some((role) => role.value === editForm.role)) { toast.error("Select a valid role"); return; }
     if (editForm.shift_name.trim().length > 64) { toast.error("Work shift must be 64 characters or fewer"); return; }
     if (editForm.assembly_unit_code.length > 64) { toast.error("Assembly unit code must be 64 characters or fewer"); return; }
-    if (editForm.role === "ASSEMBLY_MANAGER" && !assemblyUnits.some((unit) => unit.code === editForm.assembly_unit_code)) { toast.error("Select an existing assembly unit for this role"); return; }
+    if (!headAdmin && editForm.role === "ASSEMBLY_MANAGER" && !assemblyUnits.some((unit) => unit.code === editForm.assembly_unit_code)) { toast.error("Select an existing assembly unit for this role"); return; }
     if (users.some((user) => user.id !== editForm.user.id && (user.username.toLowerCase() === username.toLowerCase() || user.email.toLowerCase() === email))) { toast.error("That username or email is already in use"); return; }
     if (!hasValidPageAccess(editForm.role, editForm.page_permissions)) { toast.error("Choose valid page access for at least one page"); return; }
     setSaving(true);
@@ -360,7 +410,7 @@ function AdminUsersPage() {
           ? { role: editForm.role }
           : {}),
         shift_name: editForm.role === "SUPPLIER" ? null : editForm.shift_name.trim(),
-        assembly_unit_code: editForm.role === "ASSEMBLY_MANAGER" ? editForm.assembly_unit_code.trim().toUpperCase() : null,
+        ...(!headAdmin && editForm.role === "ASSEMBLY_MANAGER" ? { assembly_unit_code: editForm.assembly_unit_code.trim().toUpperCase() } : {}),
         page_permissions: editForm.page_permissions,
       };
       if (editForm.password) payload.password = editForm.password;
@@ -380,15 +430,18 @@ function AdminUsersPage() {
   return (
     <AppShell
       title="User Management"
-      subtitle="Manage staff accounts, roles, assembly units and access permissions."
+      subtitle={headAdmin ? "Manage operational staff accounts and delegated access." : "Manage staff accounts, roles, assembly units and access permissions."}
       actions={<>
-        <Button className="rounded-xl bg-white shadow-sm" variant="outline" onClick={() => {
+        {headAdmin && <Button className="rounded-xl bg-white shadow-sm" variant="outline" onClick={() => setShowSupplierPrimary(true)}>
+          <ShieldCheck /> {users.some((user) => user.role === "SUPPLIER_ADMIN") ? "Manage Supplier Admin" : "Create Supplier Admin"}
+        </Button>}
+        {!headAdmin && <Button className="rounded-xl bg-white shadow-sm" variant="outline" onClick={() => {
               setShowForm(false);
               setActiveTab("units");
               setShowUnitForm((current) => !current);
             }}>
           <Factory /> Create assembly unit
-        </Button>
+        </Button>}
         <Button className="rounded-xl shadow-sm" onClick={() => {
               setShowUnitForm(false);
               setActiveTab("staff");
@@ -400,6 +453,9 @@ function AdminUsersPage() {
       </>}
     >
       <div className="space-y-5">
+        {headAdmin && <SupplierPrimaryDialog open={showSupplierPrimary} onOpenChange={setShowSupplierPrimary} onChanged={load} />}
+        {headAdmin && supplierAction && <SupplierPrimaryDialog open selection={supplierAction}
+          onOpenChange={(open) => { if (!open) setSupplierAction(null); }} onChanged={load} />}
 
         <div className="grid gap-3 sm:grid-cols-3">
           <Card className="rounded-2xl border-border/80 bg-white shadow-sm transition-shadow hover:shadow-md">
@@ -470,6 +526,7 @@ function AdminUsersPage() {
                 <label className="space-y-1.5 text-sm font-medium">
                   Role
                   <select
+                    aria-label="Role"
                     required
                     value={form.role || "WAREHOUSE_MANAGER"}
                     onChange={(event) => {
@@ -478,27 +535,13 @@ function AdminUsersPage() {
                     }}
                     className="h-10 w-full rounded-md border bg-background px-3 font-normal"
                   >
-                    {(roles.length > 0 ? roles : DEFAULT_ROLES).map((role) => (
+                    {assignableRoles.map((role) => (
                       <option key={role.value} value={role.value}>
                         {role.label}
                       </option>
                     ))}
                   </select>
                 </label>
-                {form.role === "ASSEMBLY_MANAGER" ? (
-                  <label className="space-y-1.5 text-sm font-medium">
-                    Assembly unit code
-                    <select
-                      required
-                      value={form.assembly_unit_code}
-                      onChange={(event) => setForm({ ...form, assembly_unit_code: event.target.value.toUpperCase() })}
-                      className="h-10 w-full rounded-md border bg-background px-3 font-normal"
-                    >
-                      <option value="">Select assembly unit</option>
-                      {assemblyUnits.filter((unit) => unit.status === "ACTIVE").map((unit) => <option key={unit.id} value={unit.code}>{unit.name} ({unit.code})</option>)}
-                    </select>
-                  </label>
-                ) : (
                   <label className="space-y-1.5 text-sm font-medium">
                     Work shift
                       <input
@@ -510,8 +553,9 @@ function AdminUsersPage() {
                       className="h-10 w-full rounded-md border bg-background px-3 font-normal disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground"
                     />
                   </label>
-                )}
-                <div className="md:col-span-2 xl:col-span-3">
+                {form.role === "SAFETY_ENGINEER" ? (
+                  <p className="rounded-lg border bg-muted/40 p-3 text-sm md:col-span-2 xl:col-span-3">Workspace access · HSE only</p>
+                ) : <div className="md:col-span-2 xl:col-span-3">
                   <div className="mb-2">
                     <p className="text-sm font-semibold">Page access</p>
                     <p className="text-xs text-muted-foreground">
@@ -522,7 +566,7 @@ function AdminUsersPage() {
                     <div className="grid grid-cols-[1fr_110px_120px] bg-muted/50 px-4 py-2 text-xs font-semibold uppercase text-muted-foreground">
                       <span>Page</span>
                       <span className="text-center">Read only</span>
-                      <span className="text-center">Can perform</span>
+                      <span className="text-center">Edit</span>
                     </div>
                     {permissionPages.map((page) => (
                       <div
@@ -544,7 +588,7 @@ function AdminUsersPage() {
                       </div>
                     ))}
                   </div>
-                </div>
+                </div>}
                 <DialogFooter className="md:col-span-2 xl:col-span-3">
                   <Button type="button" variant="outline" onClick={() => setShowForm(false)}>
                     Cancel
@@ -557,7 +601,7 @@ function AdminUsersPage() {
           </DialogContent>
         </Dialog>
 
-        <Dialog open={showUnitForm} onOpenChange={setShowUnitForm}>
+        <Dialog open={!headAdmin && showUnitForm} onOpenChange={setShowUnitForm}>
           <DialogContent className="sm:max-w-2xl">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2"><Factory className="text-primary" /> Create assembly unit</DialogTitle>
@@ -589,13 +633,13 @@ function AdminUsersPage() {
           >
             <Users className="size-4" /> Staff Accounts
           </button>
-          <button
+          {!headAdmin && <button
             type="button"
             onClick={() => setActiveTab("units")}
             className={`flex items-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold transition-colors ${activeTab === "units" ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:bg-muted"}`}
           >
             <Factory className="size-4" /> Assembly Units
-          </button>
+          </button>}
           <button
             type="button"
             onClick={() => {
@@ -609,7 +653,7 @@ function AdminUsersPage() {
           </button>
         </div>
 
-        {activeTab === "units" && <Card className="rounded-2xl shadow-sm">
+        {!headAdmin && activeTab === "units" && <Card className="rounded-2xl shadow-sm">
           <CardHeader className="gap-4 border-b sm:flex-row sm:items-center sm:justify-between">
             <div>
               <CardTitle className="flex items-center gap-2">
@@ -648,14 +692,14 @@ function AdminUsersPage() {
                           </span>
                         </td>
                         <td className="px-4 py-3">
-                          <div className="flex justify-end gap-2">
+                          {!headAdmin && <div className="flex justify-end gap-2">
                             <Button size="sm" variant="outline" onClick={() => setEditUnit({ unit, name: unit.name, description: unit.description || "" })}>
                               <Pencil className="size-4" /> Edit
                             </Button>
                             <Button size="sm" variant="outline" className={unit.status === "ACTIVE" ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800" : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800"} onClick={() => void updateAssemblyUnit(unit, { status: unit.status === "ACTIVE" ? "INACTIVE" : "ACTIVE" })}>
                               {unit.status === "ACTIVE" ? "Deactivate" : "Activate"}
                             </Button>
-                          </div>
+                          </div>}
                         </td>
                       </tr>
                     ))}
@@ -671,7 +715,7 @@ function AdminUsersPage() {
           </CardContent>
         </Card>}
 
-        {activeTab === "deactivated" && inactiveAssemblyUnits.length > 0 && <Card className="rounded-2xl shadow-sm">
+        {!headAdmin && activeTab === "deactivated" && inactiveAssemblyUnits.length > 0 && <Card className="rounded-2xl shadow-sm">
           <CardHeader className="gap-4 border-b sm:flex-row sm:items-center sm:justify-between">
             <div>
               <CardTitle className="flex items-center gap-2"><Factory className="text-primary" /> Deactivated assembly units <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">{inactiveAssemblyUnits.length}</span></CardTitle>
@@ -693,10 +737,10 @@ function AdminUsersPage() {
                   <td className="px-4 py-3 font-medium">{unit.name}</td>
                   <td className="px-4 py-3 text-muted-foreground">{unit.description || "—"}</td>
                   <td className="px-4 py-3"><span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">INACTIVE</span></td>
-                  <td className="px-4 py-3"><div className="flex justify-end gap-2">
+                  <td className="px-4 py-3">{!headAdmin && <div className="flex justify-end gap-2">
                     <Button size="sm" variant="outline" onClick={() => setEditUnit({ unit, name: unit.name, description: unit.description || "" })}><Pencil className="size-4" /> Edit</Button>
                     <Button size="sm" variant="outline" className="border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800" onClick={() => void updateAssemblyUnit(unit, { status: "ACTIVE" })}>Activate</Button>
-                  </div></td>
+                  </div>}</td>
                 </tr>)}</tbody>
               </table>
             </div>
@@ -706,7 +750,7 @@ function AdminUsersPage() {
         </Card>}
 
         {activeTab === "deactivated" && inactiveAssemblyUnits.length === 0 && inactiveUsers === 0 && (
-          <p className="rounded-lg border border-dashed bg-background p-8 text-center text-sm text-muted-foreground">No deactivated accounts or assembly units.</p>
+          <p className="rounded-lg border border-dashed bg-background p-8 text-center text-sm text-muted-foreground">{headAdmin ? "No deactivated accounts." : "No deactivated accounts or assembly units."}</p>
         )}
 
         {(activeTab === "staff" || (activeTab === "deactivated" && inactiveUsers > 0)) && <Card className="overflow-hidden rounded-2xl shadow-sm">
@@ -720,6 +764,7 @@ function AdminUsersPage() {
               <select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)} className="h-10 rounded-md border bg-background px-3 text-sm">
                 <option value="ALL">All Roles</option>
                 {roles.map((role) => <option key={role.value} value={role.value}>{role.label}</option>)}
+                {headAdmin && <><option value="SUPPLIER_ADMIN">Supplier Admin</option><option value="SUPPLIER_USER">Supplier User</option></>}
               </select>
               <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="h-10 rounded-md border bg-background px-3 text-sm">
                 <option value="ALL">All Status</option><option value="ACTIVE">Active</option><option value="INACTIVE">Inactive</option>
@@ -738,15 +783,20 @@ function AdminUsersPage() {
                 </tr></thead>
                 <tbody>{pageUsers.map((user) => (
                   <tr key={user.id} className="border-b last:border-0">
-                    <td className="px-4 py-4"><div className="font-semibold">{user.full_name}</div><div className="text-xs text-muted-foreground">{user.email}</div></td>
+                    <td className="px-4 py-4"><div className="font-semibold">{user.full_name}</div><div className="text-xs text-muted-foreground">{user.username} · {user.email}</div>
+                      {user.organization && <div className="mt-1 text-xs text-muted-foreground">{user.organization}{user.created_by ? ` · Created by ${user.created_by}` : ""}</div>}
+                    </td>
                     <td className="px-4 font-mono text-xs">{user.employee_id}</td>
-                    <td className="px-4">{roles.find((role) => role.value === user.role)?.label || user.role}</td>
-                    <td className="px-4 text-muted-foreground">{user.role === "ASSEMBLY_MANAGER" ? user.assembly_unit_code || "Unassigned" : user.shift_name || "GENERAL"}</td>
+                    <td className="px-4">
+                      {roles.find((role) => role.value === user.role)?.label || ({
+                        SUPPLIER_ADMIN: "Supplier Admin", SUPPLIER_USER: "Supplier User",
+                      } as Record<string, string>)[user.role] || user.role}
+                    </td>
+                    <td className="px-4 text-muted-foreground">{user.role === "SITE_ENGINEER" ? (user.assignments?.map((assignment) => `${assignment.project_code || "Project"} · ${assignment.unit_code}`).join(", ") || "No active unit assignment") : user.role === "ASSEMBLY_MANAGER" ? user.assembly_unit_code || "Unassigned" : user.shift_name || "GENERAL"}</td>
                     <td className="px-4 text-muted-foreground">{formatToIST(user.last_login)}</td>
                     <td className="px-4"><Badge className={`rounded-full px-2.5 py-1 text-xs font-semibold ${user.status === "ACTIVE" ? "bg-emerald-100 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>{user.status === "ACTIVE" ? "Active" : "Inactive"}</Badge></td>
-                    <td className="flex justify-end gap-2 px-4 py-3">
-                      <Button size="sm" variant="outline" onClick={() => openEdit(user)}><Pencil className="size-4" /> Edit</Button>
-                      <Button size="sm" variant="outline" className={user.status === "ACTIVE" ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800" : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800"} onClick={() => void updateUser(user, { status: user.status === "ACTIVE" ? "INACTIVE" : "ACTIVE" })}>{user.status === "ACTIVE" ? "Deactivate account" : "Activate account"}</Button>
+                    <td className="px-4 py-3 text-right">
+                      <AccountActionsMenu username={user.username} status={user.status} actions={accountActions(user)} />
                     </td>
                   </tr>
                 ))}</tbody>
@@ -757,6 +807,71 @@ function AdminUsersPage() {
           </CardContent>
         </Card>}
 
+        <Dialog open={Boolean(detailsUser)} onOpenChange={(open) => { if (!open) setDetailsUser(null); }}>
+          {detailsUser && <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Account details</DialogTitle>
+              <DialogDescription>{detailsUser.full_name}</DialogDescription>
+            </DialogHeader>
+            <dl className="grid grid-cols-[auto_1fr] gap-3 break-words text-sm">
+              <dt>Username</dt><dd>{detailsUser.username}</dd>
+              <dt>Email</dt><dd>{detailsUser.email}</dd>
+              <dt>Employee ID</dt><dd>{detailsUser.employee_id}</dd>
+              <dt>Role</dt><dd>{roles.find((role) => role.value === detailsUser.role)?.label ?? detailsUser.role.replaceAll("_", " ")}</dd>
+              <dt>Status</dt><dd>{detailsUser.status}</dd>
+              {detailsUser.organization && <><dt>Organization</dt><dd>{detailsUser.organization}</dd></>}
+              {detailsUser.created_by && <><dt>Created by</dt><dd>{detailsUser.created_by}</dd></>}
+            </dl>
+          </DialogContent>}
+        </Dialog>
+
+        <Dialog open={Boolean(passwordTarget)} onOpenChange={(open) => { if (!open && !resettingPassword) setPasswordTarget(null); }}>
+          {passwordTarget && <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Reset password</DialogTitle>
+              <DialogDescription>Set a new password for {passwordTarget.username} and revoke their active sessions.</DialogDescription>
+            </DialogHeader>
+            <form className="grid gap-4" onSubmit={async (event) => {
+              event.preventDefault();
+              if (resettingPassword) return;
+              if (!resetPassword.trim()) { toast.error("Password cannot be blank"); return; }
+              setResettingPassword(true);
+              try {
+                if (await updateUser(passwordTarget, { password: resetPassword })) setPasswordTarget(null);
+              } finally {
+                setResettingPassword(false);
+              }
+            }}>
+              <PasswordInput label="New password" value={resetPassword} onChange={setResetPassword}
+                required minLength={8} maxLength={128} autoComplete="new-password" />
+              <DialogFooter>
+                <Button type="button" variant="outline" disabled={resettingPassword} onClick={() => setPasswordTarget(null)}>Cancel</Button>
+                <Button type="submit" disabled={resettingPassword}>Reset password</Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>}
+        </Dialog>
+
+        <Dialog open={Boolean(deactivateTarget)} onOpenChange={(open) => { if (!open && !deactivating) setDeactivateTarget(null); }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Deactivate account</DialogTitle>
+              <DialogDescription>Deactivate {deactivateTarget?.username} and revoke their active sessions?</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" disabled={deactivating} onClick={() => setDeactivateTarget(null)}>Cancel</Button>
+              <Button variant="destructive" disabled={deactivating} onClick={async () => {
+                if (!deactivateTarget || deactivating) return;
+                setDeactivating(true);
+                try {
+                  if (await updateUser(deactivateTarget, { status: "INACTIVE" })) setDeactivateTarget(null);
+                } finally {
+                  setDeactivating(false);
+                }
+              }}>Deactivate account</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
         <Dialog open={Boolean(editUnit)} onOpenChange={(open) => !open && setEditUnit(null)}>
           <DialogContent className="max-w-lg">
             <DialogHeader>
@@ -851,7 +966,7 @@ function AdminUsersPage() {
                       ))}
                     </select>
                   </label>
-                  {editForm.role === "ASSEMBLY_MANAGER" ? (
+                  {!headAdmin && editForm.role === "ASSEMBLY_MANAGER" ? (
                     <label className="space-y-1.5 text-sm font-medium">
                       Assembly unit code
                       <select
@@ -879,7 +994,9 @@ function AdminUsersPage() {
                   )}
                 </div>
 
-                <div>
+                {editForm.role === "SAFETY_ENGINEER" ? (
+                  <p className="rounded-lg border bg-muted/40 p-3 text-sm">Workspace access · HSE only</p>
+                ) : <div>
                   <p className="mb-2 text-sm font-semibold">Page access</p>
                   <div className="overflow-hidden rounded-lg border">
                     {(ROLE_PAGES[editForm.role] || []).map((page) => (
@@ -911,7 +1028,7 @@ function AdminUsersPage() {
                       </div>
                     ))}
                   </div>
-                </div>
+                </div>}
 
                 <DialogFooter>
                   <Button type="button" variant="outline" onClick={() => setEditForm(null)}>

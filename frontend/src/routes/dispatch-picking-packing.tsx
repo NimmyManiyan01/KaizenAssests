@@ -1,3 +1,4 @@
+import { displayMaterialCode } from "@/lib/material-code-display";
 import { hasRole } from "@/lib/auth-utils";
 import { createFileRoute, Link, redirect } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -479,7 +480,7 @@ function DispatchPickingPackingPage() {
                     {productRows.map((item: any, idx: number) => (
                       <tr key={idx} className="border-t font-medium">
                         <td className="px-4 py-3 font-semibold text-foreground">
-                          {item.material_name || item.material_code || "—"}
+                          {displayMaterialCode(item.material_name || item.material_code || "—")}
                         </td>
                         <td className="px-4 py-3 text-right font-mono">
                           {item.quantity_ordered ?? 0}

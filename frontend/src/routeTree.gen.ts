@@ -22,12 +22,16 @@ import { Route as DockManagementRouteImport } from './routes/dock-management'
 import { Route as DockMasterRouteImport } from './routes/dock-master'
 import { Route as GateDashboardRouteImport } from './routes/gate-dashboard'
 import { Route as GrnRouteImport } from './routes/grn'
+import { Route as HeadAdminRouteImport } from './routes/head-admin'
+import { Route as HseRouteImport } from './routes/hse'
 import { Route as InventoryRouteImport } from './routes/inventory'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as NotificationsRouteImport } from './routes/notifications'
 import { Route as PutawayTasksRouteImport } from './routes/putaway-tasks'
 import { Route as ReceivingRouteImport } from './routes/receiving'
 import { Route as ReportsRouteImport } from './routes/reports'
+import { Route as SiteEngineerRouteImport } from './routes/site-engineer'
+import { Route as SiteManagerRouteImport } from './routes/site-manager'
 import { Route as SupplierDashboardRouteImport } from './routes/supplier-dashboard'
 import { Route as SupplierMaterialsRouteImport } from './routes/supplier-materials'
 import { Route as VehicleExitRouteImport } from './routes/vehicle-exit'
@@ -35,7 +39,6 @@ import { Route as VehicleQueueRouteImport } from './routes/vehicle-queue'
 import { Route as WarehouseDashboardRouteImport } from './routes/warehouse-dashboard'
 import { Route as AdminAuditRouteImport } from './routes/admin_.audit'
 import { Route as AdminOperationsRouteImport } from './routes/admin_.operations'
-import { Route as AdminSuppliersRouteImport } from './routes/admin_.suppliers'
 import { Route as AdminUsersRouteImport } from './routes/admin_.users'
 import { Route as AssemblyDispatchRouteImport } from './routes/assembly.dispatch'
 import { Route as AssemblyFinishedGoodsRouteImport } from './routes/assembly.finished-goods'
@@ -45,8 +48,13 @@ import { Route as AssemblyQualityRouteImport } from './routes/assembly.quality'
 import { Route as AssemblyRequestsRouteImport } from './routes/assembly.requests'
 import { Route as GateFinishedGoodsPickupRouteImport } from './routes/gate.finished-goods-pickup'
 import { Route as GateFinishedGoodsPickupExitRouteImport } from './routes/gate.finished-goods-pickup-exit'
+import { Route as SiteManagerAssignmentsRouteImport } from './routes/site-manager_.assignments'
+import { Route as SiteManagerEngineersRouteImport } from './routes/site-manager_.engineers'
+import { Route as SiteManagerProjectsRouteImport } from './routes/site-manager_.projects'
+import { Route as SiteManagerUnitsRouteImport } from './routes/site-manager_.units'
 import { Route as SupplierAsnsRouteImport } from './routes/supplier.asns'
 import { Route as SupplierDispatchRouteImport } from './routes/supplier.dispatch'
+import { Route as SupplierTeamRouteImport } from './routes/supplier.team'
 import { Route as WarehouseAssemblyRequisitionsRouteImport } from './routes/warehouse.assembly-requisitions'
 import { Route as WarehouseFinishedGoodsRequestsRouteImport } from './routes/warehouse.finished-goods-requests'
 import { Route as WarehouseMaterialRequestsRouteImport } from './routes/warehouse.material-requests'
@@ -118,6 +126,16 @@ const GrnRoute = GrnRouteImport.update({
   path: '/grn',
   getParentRoute: () => rootRouteImport,
 } as any)
+const HeadAdminRoute = HeadAdminRouteImport.update({
+  id: '/head-admin',
+  path: '/head-admin',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const HseRoute = HseRouteImport.update({
+  id: '/hse',
+  path: '/hse',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const InventoryRoute = InventoryRouteImport.update({
   id: '/inventory',
   path: '/inventory',
@@ -146,6 +164,16 @@ const ReceivingRoute = ReceivingRouteImport.update({
 const ReportsRoute = ReportsRouteImport.update({
   id: '/reports',
   path: '/reports',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SiteEngineerRoute = SiteEngineerRouteImport.update({
+  id: '/site-engineer',
+  path: '/site-engineer',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SiteManagerRoute = SiteManagerRouteImport.update({
+  id: '/site-manager',
+  path: '/site-manager',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SupplierDashboardRoute = SupplierDashboardRouteImport.update({
@@ -181,11 +209,6 @@ const AdminAuditRoute = AdminAuditRouteImport.update({
 const AdminOperationsRoute = AdminOperationsRouteImport.update({
   id: '/admin_/operations',
   path: '/admin/operations',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AdminSuppliersRoute = AdminSuppliersRouteImport.update({
-  id: '/admin_/suppliers',
-  path: '/admin/suppliers',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AdminUsersRoute = AdminUsersRouteImport.update({
@@ -235,6 +258,26 @@ const GateFinishedGoodsPickupExitRoute =
     path: '/gate/finished-goods-pickup-exit',
     getParentRoute: () => rootRouteImport,
   } as any)
+const SiteManagerAssignmentsRoute = SiteManagerAssignmentsRouteImport.update({
+  id: '/site-manager_/assignments',
+  path: '/site-manager/assignments',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SiteManagerEngineersRoute = SiteManagerEngineersRouteImport.update({
+  id: '/site-manager_/engineers',
+  path: '/site-manager/engineers',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SiteManagerProjectsRoute = SiteManagerProjectsRouteImport.update({
+  id: '/site-manager_/projects',
+  path: '/site-manager/projects',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SiteManagerUnitsRoute = SiteManagerUnitsRouteImport.update({
+  id: '/site-manager_/units',
+  path: '/site-manager/units',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SupplierAsnsRoute = SupplierAsnsRouteImport.update({
   id: '/supplier/asns',
   path: '/supplier/asns',
@@ -243,6 +286,11 @@ const SupplierAsnsRoute = SupplierAsnsRouteImport.update({
 const SupplierDispatchRoute = SupplierDispatchRouteImport.update({
   id: '/supplier/dispatch',
   path: '/supplier/dispatch',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SupplierTeamRoute = SupplierTeamRouteImport.update({
+  id: '/supplier/team',
+  path: '/supplier/team',
   getParentRoute: () => rootRouteImport,
 } as any)
 const WarehouseAssemblyRequisitionsRoute =
@@ -288,12 +336,16 @@ export interface FileRoutesByFullPath {
   '/dock-master': typeof DockMasterRoute
   '/gate-dashboard': typeof GateDashboardRoute
   '/grn': typeof GrnRoute
+  '/head-admin': typeof HeadAdminRoute
+  '/hse': typeof HseRoute
   '/inventory': typeof InventoryRoute
   '/login': typeof LoginRoute
   '/notifications': typeof NotificationsRoute
   '/putaway-tasks': typeof PutawayTasksRoute
   '/receiving': typeof ReceivingRoute
   '/reports': typeof ReportsRoute
+  '/site-engineer': typeof SiteEngineerRoute
+  '/site-manager': typeof SiteManagerRoute
   '/supplier-dashboard': typeof SupplierDashboardRoute
   '/supplier-materials': typeof SupplierMaterialsRoute
   '/vehicle-exit': typeof VehicleExitRoute
@@ -301,7 +353,6 @@ export interface FileRoutesByFullPath {
   '/warehouse-dashboard': typeof WarehouseDashboardRoute
   '/admin/audit': typeof AdminAuditRoute
   '/admin/operations': typeof AdminOperationsRoute
-  '/admin/suppliers': typeof AdminSuppliersRoute
   '/admin/users': typeof AdminUsersRoute
   '/assembly/dispatch': typeof AssemblyDispatchRoute
   '/assembly/finished-goods': typeof AssemblyFinishedGoodsRoute
@@ -311,8 +362,13 @@ export interface FileRoutesByFullPath {
   '/assembly/requests': typeof AssemblyRequestsRoute
   '/gate/finished-goods-pickup': typeof GateFinishedGoodsPickupRoute
   '/gate/finished-goods-pickup-exit': typeof GateFinishedGoodsPickupExitRoute
+  '/site-manager/assignments': typeof SiteManagerAssignmentsRoute
+  '/site-manager/engineers': typeof SiteManagerEngineersRoute
+  '/site-manager/projects': typeof SiteManagerProjectsRoute
+  '/site-manager/units': typeof SiteManagerUnitsRoute
   '/supplier/asns': typeof SupplierAsnsRouteWithChildren
   '/supplier/dispatch': typeof SupplierDispatchRoute
+  '/supplier/team': typeof SupplierTeamRoute
   '/warehouse/assembly-requisitions': typeof WarehouseAssemblyRequisitionsRoute
   '/warehouse/finished-goods-requests': typeof WarehouseFinishedGoodsRequestsRoute
   '/warehouse/material-requests': typeof WarehouseMaterialRequestsRoute
@@ -333,12 +389,16 @@ export interface FileRoutesByTo {
   '/dock-master': typeof DockMasterRoute
   '/gate-dashboard': typeof GateDashboardRoute
   '/grn': typeof GrnRoute
+  '/head-admin': typeof HeadAdminRoute
+  '/hse': typeof HseRoute
   '/inventory': typeof InventoryRoute
   '/login': typeof LoginRoute
   '/notifications': typeof NotificationsRoute
   '/putaway-tasks': typeof PutawayTasksRoute
   '/receiving': typeof ReceivingRoute
   '/reports': typeof ReportsRoute
+  '/site-engineer': typeof SiteEngineerRoute
+  '/site-manager': typeof SiteManagerRoute
   '/supplier-dashboard': typeof SupplierDashboardRoute
   '/supplier-materials': typeof SupplierMaterialsRoute
   '/vehicle-exit': typeof VehicleExitRoute
@@ -346,7 +406,6 @@ export interface FileRoutesByTo {
   '/warehouse-dashboard': typeof WarehouseDashboardRoute
   '/admin/audit': typeof AdminAuditRoute
   '/admin/operations': typeof AdminOperationsRoute
-  '/admin/suppliers': typeof AdminSuppliersRoute
   '/admin/users': typeof AdminUsersRoute
   '/assembly/dispatch': typeof AssemblyDispatchRoute
   '/assembly/finished-goods': typeof AssemblyFinishedGoodsRoute
@@ -356,8 +415,13 @@ export interface FileRoutesByTo {
   '/assembly/requests': typeof AssemblyRequestsRoute
   '/gate/finished-goods-pickup': typeof GateFinishedGoodsPickupRoute
   '/gate/finished-goods-pickup-exit': typeof GateFinishedGoodsPickupExitRoute
+  '/site-manager/assignments': typeof SiteManagerAssignmentsRoute
+  '/site-manager/engineers': typeof SiteManagerEngineersRoute
+  '/site-manager/projects': typeof SiteManagerProjectsRoute
+  '/site-manager/units': typeof SiteManagerUnitsRoute
   '/supplier/asns': typeof SupplierAsnsRouteWithChildren
   '/supplier/dispatch': typeof SupplierDispatchRoute
+  '/supplier/team': typeof SupplierTeamRoute
   '/warehouse/assembly-requisitions': typeof WarehouseAssemblyRequisitionsRoute
   '/warehouse/finished-goods-requests': typeof WarehouseFinishedGoodsRequestsRoute
   '/warehouse/material-requests': typeof WarehouseMaterialRequestsRoute
@@ -379,12 +443,16 @@ export interface FileRoutesById {
   '/dock-master': typeof DockMasterRoute
   '/gate-dashboard': typeof GateDashboardRoute
   '/grn': typeof GrnRoute
+  '/head-admin': typeof HeadAdminRoute
+  '/hse': typeof HseRoute
   '/inventory': typeof InventoryRoute
   '/login': typeof LoginRoute
   '/notifications': typeof NotificationsRoute
   '/putaway-tasks': typeof PutawayTasksRoute
   '/receiving': typeof ReceivingRoute
   '/reports': typeof ReportsRoute
+  '/site-engineer': typeof SiteEngineerRoute
+  '/site-manager': typeof SiteManagerRoute
   '/supplier-dashboard': typeof SupplierDashboardRoute
   '/supplier-materials': typeof SupplierMaterialsRoute
   '/vehicle-exit': typeof VehicleExitRoute
@@ -392,7 +460,6 @@ export interface FileRoutesById {
   '/warehouse-dashboard': typeof WarehouseDashboardRoute
   '/admin_/audit': typeof AdminAuditRoute
   '/admin_/operations': typeof AdminOperationsRoute
-  '/admin_/suppliers': typeof AdminSuppliersRoute
   '/admin_/users': typeof AdminUsersRoute
   '/assembly/dispatch': typeof AssemblyDispatchRoute
   '/assembly/finished-goods': typeof AssemblyFinishedGoodsRoute
@@ -402,8 +469,13 @@ export interface FileRoutesById {
   '/assembly/requests': typeof AssemblyRequestsRoute
   '/gate/finished-goods-pickup': typeof GateFinishedGoodsPickupRoute
   '/gate/finished-goods-pickup-exit': typeof GateFinishedGoodsPickupExitRoute
+  '/site-manager_/assignments': typeof SiteManagerAssignmentsRoute
+  '/site-manager_/engineers': typeof SiteManagerEngineersRoute
+  '/site-manager_/projects': typeof SiteManagerProjectsRoute
+  '/site-manager_/units': typeof SiteManagerUnitsRoute
   '/supplier/asns': typeof SupplierAsnsRouteWithChildren
   '/supplier/dispatch': typeof SupplierDispatchRoute
+  '/supplier/team': typeof SupplierTeamRoute
   '/warehouse/assembly-requisitions': typeof WarehouseAssemblyRequisitionsRoute
   '/warehouse/finished-goods-requests': typeof WarehouseFinishedGoodsRequestsRoute
   '/warehouse/material-requests': typeof WarehouseMaterialRequestsRoute
@@ -426,12 +498,16 @@ export interface FileRouteTypes {
     | '/dock-master'
     | '/gate-dashboard'
     | '/grn'
+    | '/head-admin'
+    | '/hse'
     | '/inventory'
     | '/login'
     | '/notifications'
     | '/putaway-tasks'
     | '/receiving'
     | '/reports'
+    | '/site-engineer'
+    | '/site-manager'
     | '/supplier-dashboard'
     | '/supplier-materials'
     | '/vehicle-exit'
@@ -439,7 +515,6 @@ export interface FileRouteTypes {
     | '/warehouse-dashboard'
     | '/admin/audit'
     | '/admin/operations'
-    | '/admin/suppliers'
     | '/admin/users'
     | '/assembly/dispatch'
     | '/assembly/finished-goods'
@@ -449,8 +524,13 @@ export interface FileRouteTypes {
     | '/assembly/requests'
     | '/gate/finished-goods-pickup'
     | '/gate/finished-goods-pickup-exit'
+    | '/site-manager/assignments'
+    | '/site-manager/engineers'
+    | '/site-manager/projects'
+    | '/site-manager/units'
     | '/supplier/asns'
     | '/supplier/dispatch'
+    | '/supplier/team'
     | '/warehouse/assembly-requisitions'
     | '/warehouse/finished-goods-requests'
     | '/warehouse/material-requests'
@@ -471,12 +551,16 @@ export interface FileRouteTypes {
     | '/dock-master'
     | '/gate-dashboard'
     | '/grn'
+    | '/head-admin'
+    | '/hse'
     | '/inventory'
     | '/login'
     | '/notifications'
     | '/putaway-tasks'
     | '/receiving'
     | '/reports'
+    | '/site-engineer'
+    | '/site-manager'
     | '/supplier-dashboard'
     | '/supplier-materials'
     | '/vehicle-exit'
@@ -484,7 +568,6 @@ export interface FileRouteTypes {
     | '/warehouse-dashboard'
     | '/admin/audit'
     | '/admin/operations'
-    | '/admin/suppliers'
     | '/admin/users'
     | '/assembly/dispatch'
     | '/assembly/finished-goods'
@@ -494,8 +577,13 @@ export interface FileRouteTypes {
     | '/assembly/requests'
     | '/gate/finished-goods-pickup'
     | '/gate/finished-goods-pickup-exit'
+    | '/site-manager/assignments'
+    | '/site-manager/engineers'
+    | '/site-manager/projects'
+    | '/site-manager/units'
     | '/supplier/asns'
     | '/supplier/dispatch'
+    | '/supplier/team'
     | '/warehouse/assembly-requisitions'
     | '/warehouse/finished-goods-requests'
     | '/warehouse/material-requests'
@@ -516,12 +604,16 @@ export interface FileRouteTypes {
     | '/dock-master'
     | '/gate-dashboard'
     | '/grn'
+    | '/head-admin'
+    | '/hse'
     | '/inventory'
     | '/login'
     | '/notifications'
     | '/putaway-tasks'
     | '/receiving'
     | '/reports'
+    | '/site-engineer'
+    | '/site-manager'
     | '/supplier-dashboard'
     | '/supplier-materials'
     | '/vehicle-exit'
@@ -529,7 +621,6 @@ export interface FileRouteTypes {
     | '/warehouse-dashboard'
     | '/admin_/audit'
     | '/admin_/operations'
-    | '/admin_/suppliers'
     | '/admin_/users'
     | '/assembly/dispatch'
     | '/assembly/finished-goods'
@@ -539,8 +630,13 @@ export interface FileRouteTypes {
     | '/assembly/requests'
     | '/gate/finished-goods-pickup'
     | '/gate/finished-goods-pickup-exit'
+    | '/site-manager_/assignments'
+    | '/site-manager_/engineers'
+    | '/site-manager_/projects'
+    | '/site-manager_/units'
     | '/supplier/asns'
     | '/supplier/dispatch'
+    | '/supplier/team'
     | '/warehouse/assembly-requisitions'
     | '/warehouse/finished-goods-requests'
     | '/warehouse/material-requests'
@@ -562,12 +658,16 @@ export interface RootRouteChildren {
   DockMasterRoute: typeof DockMasterRoute
   GateDashboardRoute: typeof GateDashboardRoute
   GrnRoute: typeof GrnRoute
+  HeadAdminRoute: typeof HeadAdminRoute
+  HseRoute: typeof HseRoute
   InventoryRoute: typeof InventoryRoute
   LoginRoute: typeof LoginRoute
   NotificationsRoute: typeof NotificationsRoute
   PutawayTasksRoute: typeof PutawayTasksRoute
   ReceivingRoute: typeof ReceivingRoute
   ReportsRoute: typeof ReportsRoute
+  SiteEngineerRoute: typeof SiteEngineerRoute
+  SiteManagerRoute: typeof SiteManagerRoute
   SupplierDashboardRoute: typeof SupplierDashboardRoute
   SupplierMaterialsRoute: typeof SupplierMaterialsRoute
   VehicleExitRoute: typeof VehicleExitRoute
@@ -575,7 +675,6 @@ export interface RootRouteChildren {
   WarehouseDashboardRoute: typeof WarehouseDashboardRoute
   AdminAuditRoute: typeof AdminAuditRoute
   AdminOperationsRoute: typeof AdminOperationsRoute
-  AdminSuppliersRoute: typeof AdminSuppliersRoute
   AdminUsersRoute: typeof AdminUsersRoute
   AssemblyDispatchRoute: typeof AssemblyDispatchRoute
   AssemblyFinishedGoodsRoute: typeof AssemblyFinishedGoodsRoute
@@ -585,8 +684,13 @@ export interface RootRouteChildren {
   AssemblyRequestsRoute: typeof AssemblyRequestsRoute
   GateFinishedGoodsPickupRoute: typeof GateFinishedGoodsPickupRoute
   GateFinishedGoodsPickupExitRoute: typeof GateFinishedGoodsPickupExitRoute
+  SiteManagerAssignmentsRoute: typeof SiteManagerAssignmentsRoute
+  SiteManagerEngineersRoute: typeof SiteManagerEngineersRoute
+  SiteManagerProjectsRoute: typeof SiteManagerProjectsRoute
+  SiteManagerUnitsRoute: typeof SiteManagerUnitsRoute
   SupplierAsnsRoute: typeof SupplierAsnsRouteWithChildren
   SupplierDispatchRoute: typeof SupplierDispatchRoute
+  SupplierTeamRoute: typeof SupplierTeamRoute
   WarehouseAssemblyRequisitionsRoute: typeof WarehouseAssemblyRequisitionsRoute
   WarehouseFinishedGoodsRequestsRoute: typeof WarehouseFinishedGoodsRequestsRoute
   WarehouseMaterialRequestsRoute: typeof WarehouseMaterialRequestsRoute
@@ -686,6 +790,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof GrnRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/head-admin': {
+      id: '/head-admin'
+      path: '/head-admin'
+      fullPath: '/head-admin'
+      preLoaderRoute: typeof HeadAdminRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/hse': {
+      id: '/hse'
+      path: '/hse'
+      fullPath: '/hse'
+      preLoaderRoute: typeof HseRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/inventory': {
       id: '/inventory'
       path: '/inventory'
@@ -726,6 +844,20 @@ declare module '@tanstack/react-router' {
       path: '/reports'
       fullPath: '/reports'
       preLoaderRoute: typeof ReportsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/site-engineer': {
+      id: '/site-engineer'
+      path: '/site-engineer'
+      fullPath: '/site-engineer'
+      preLoaderRoute: typeof SiteEngineerRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/site-manager': {
+      id: '/site-manager'
+      path: '/site-manager'
+      fullPath: '/site-manager'
+      preLoaderRoute: typeof SiteManagerRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/supplier-dashboard': {
@@ -775,13 +907,6 @@ declare module '@tanstack/react-router' {
       path: '/admin/operations'
       fullPath: '/admin/operations'
       preLoaderRoute: typeof AdminOperationsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/admin_/suppliers': {
-      id: '/admin_/suppliers'
-      path: '/admin/suppliers'
-      fullPath: '/admin/suppliers'
-      preLoaderRoute: typeof AdminSuppliersRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/admin_/users': {
@@ -847,6 +972,34 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof GateFinishedGoodsPickupExitRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/site-manager_/assignments': {
+      id: '/site-manager_/assignments'
+      path: '/site-manager/assignments'
+      fullPath: '/site-manager/assignments'
+      preLoaderRoute: typeof SiteManagerAssignmentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/site-manager_/engineers': {
+      id: '/site-manager_/engineers'
+      path: '/site-manager/engineers'
+      fullPath: '/site-manager/engineers'
+      preLoaderRoute: typeof SiteManagerEngineersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/site-manager_/projects': {
+      id: '/site-manager_/projects'
+      path: '/site-manager/projects'
+      fullPath: '/site-manager/projects'
+      preLoaderRoute: typeof SiteManagerProjectsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/site-manager_/units': {
+      id: '/site-manager_/units'
+      path: '/site-manager/units'
+      fullPath: '/site-manager/units'
+      preLoaderRoute: typeof SiteManagerUnitsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/supplier/asns': {
       id: '/supplier/asns'
       path: '/supplier/asns'
@@ -859,6 +1012,13 @@ declare module '@tanstack/react-router' {
       path: '/supplier/dispatch'
       fullPath: '/supplier/dispatch'
       preLoaderRoute: typeof SupplierDispatchRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/supplier/team': {
+      id: '/supplier/team'
+      path: '/supplier/team'
+      fullPath: '/supplier/team'
+      preLoaderRoute: typeof SupplierTeamRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/warehouse/assembly-requisitions': {
@@ -925,12 +1085,16 @@ const rootRouteChildren: RootRouteChildren = {
   DockMasterRoute: DockMasterRoute,
   GateDashboardRoute: GateDashboardRoute,
   GrnRoute: GrnRoute,
+  HeadAdminRoute: HeadAdminRoute,
+  HseRoute: HseRoute,
   InventoryRoute: InventoryRoute,
   LoginRoute: LoginRoute,
   NotificationsRoute: NotificationsRoute,
   PutawayTasksRoute: PutawayTasksRoute,
   ReceivingRoute: ReceivingRoute,
   ReportsRoute: ReportsRoute,
+  SiteEngineerRoute: SiteEngineerRoute,
+  SiteManagerRoute: SiteManagerRoute,
   SupplierDashboardRoute: SupplierDashboardRoute,
   SupplierMaterialsRoute: SupplierMaterialsRoute,
   VehicleExitRoute: VehicleExitRoute,
@@ -938,7 +1102,6 @@ const rootRouteChildren: RootRouteChildren = {
   WarehouseDashboardRoute: WarehouseDashboardRoute,
   AdminAuditRoute: AdminAuditRoute,
   AdminOperationsRoute: AdminOperationsRoute,
-  AdminSuppliersRoute: AdminSuppliersRoute,
   AdminUsersRoute: AdminUsersRoute,
   AssemblyDispatchRoute: AssemblyDispatchRoute,
   AssemblyFinishedGoodsRoute: AssemblyFinishedGoodsRoute,
@@ -948,8 +1111,13 @@ const rootRouteChildren: RootRouteChildren = {
   AssemblyRequestsRoute: AssemblyRequestsRoute,
   GateFinishedGoodsPickupRoute: GateFinishedGoodsPickupRoute,
   GateFinishedGoodsPickupExitRoute: GateFinishedGoodsPickupExitRoute,
+  SiteManagerAssignmentsRoute: SiteManagerAssignmentsRoute,
+  SiteManagerEngineersRoute: SiteManagerEngineersRoute,
+  SiteManagerProjectsRoute: SiteManagerProjectsRoute,
+  SiteManagerUnitsRoute: SiteManagerUnitsRoute,
   SupplierAsnsRoute: SupplierAsnsRouteWithChildren,
   SupplierDispatchRoute: SupplierDispatchRoute,
+  SupplierTeamRoute: SupplierTeamRoute,
   WarehouseAssemblyRequisitionsRoute: WarehouseAssemblyRequisitionsRoute,
   WarehouseFinishedGoodsRequestsRoute: WarehouseFinishedGoodsRequestsRoute,
   WarehouseMaterialRequestsRoute: WarehouseMaterialRequestsRoute,

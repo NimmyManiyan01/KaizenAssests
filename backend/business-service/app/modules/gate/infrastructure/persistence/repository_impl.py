@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.common.business_time import ist_today
 from app.events.outbox_repository import to_outbox_row
 from app.modules.gate.application.repository import GateEntryRepository, PurchaseOrderLookupRepository
 from app.modules.gate.domain.aggregate import AuditLogEntry, GateEntry
@@ -305,6 +306,6 @@ class SqlAlchemyPurchaseOrderLookupRepository(PurchaseOrderLookupRepository):
             supplier_name="Manual Entry",
             product_material="General Cargo",
             total_quantity=Decimal("0"),
-            po_date=date.today(),
-            expected_delivery_date=date.today(),
+            po_date=ist_today(),
+            expected_delivery_date=ist_today(),
         )

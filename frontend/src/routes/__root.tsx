@@ -4,6 +4,7 @@ import {
   Link,
   createRootRouteWithContext,
   useRouter,
+  useRouterState,
   HeadContent,
   Scripts,
 } from "@tanstack/react-router";
@@ -12,7 +13,7 @@ import { Toaster } from "@/components/ui/sonner";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
-import { requireRouteAccess } from "../lib/auth-utils";
+import { getHseRedirect, getUserInfo, isSafetyEngineer, requireRouteAccess } from "../lib/auth-utils";
 import { redirect } from "@tanstack/react-router";
 
 function NotFoundComponent() {
@@ -140,6 +141,20 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+  const router = useRouter();
+  const path = useRouterState({ select: (state) => state.location.pathname.replace(/\/+$/, "") || "/" });
+  const search = useRouterState({ select: (state) => state.location.searchStr });
+
+  useEffect(() => {
+    // The server cannot see tab-scoped credentials on a direct URL load.
+    const user = getUserInfo();
+    if (isSafetyEngineer(user) && path !== "/hse" && path !== "/" && path !== "/login") {
+      void router.navigate({ to: "/hse", replace: true });
+    } else if (path === "/hse") {
+      const href = getHseRedirect(search, user);
+      if (href) void router.navigate({ href, replace: true });
+    }
+  }, [path, search, router]);
 
   return (
     <QueryClientProvider client={queryClient}>

@@ -1,4 +1,5 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { formatIstDate, formatIstDateTime, formatIstTime, istDateKey, parseWareHubDate, shiftIstDay } from "@/lib/ist-date-time";
+import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Activity, CalendarDays, CheckCircle2, ClipboardList, Download, Eye, FileClock, Loader2, RefreshCw, Search, Settings2, ShieldCheck, TriangleAlert, UserRound, Users, X } from "lucide-react";
 import { toast } from "sonner";
@@ -7,10 +8,13 @@ import { AppShell } from "@/components/wms/app-shell";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api-client";
-import { requireRole } from "@/lib/auth-utils";
+import { isHeadAdmin, requireRole } from "@/lib/auth-utils";
 
 export const Route = createFileRoute("/admin_/audit")({
-  beforeLoad: () => requireRole(["ADMIN", "SUPERUSER", "SUPER_ADMIN"]),
+  beforeLoad: () => {
+    if (isHeadAdmin()) throw redirect({ to: "/head-admin" });
+    requireRole(["ADMIN", "SUPERUSER", "SUPER_ADMIN"]);
+  },
   component: AdminAuditPage,
 });
 
@@ -39,10 +43,12 @@ const displayAction = (row: AuditRow) => {
   const operation = row.action === "POST" ? "Create" : row.action === "DELETE" ? "Remove" : row.action === "GET" ? "View" : "Update";
   return `${operation} ${titleCase(row.target_reference || row.module || "Record")}`;
 };
-const shortDate = (value: string) => parseAuditDate(value).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
-const shortTime = (value: string) => parseAuditDate(value).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+const shortDate = (value: string) => formatIstDate(parseAuditDate(value), { month: "short", day: "numeric", year: "numeric" });
+const shortTime = (value: string) => formatIstTime(parseAuditDate(value), { hour: "numeric", minute: "2-digit" });
 
-function AdminAuditPage() {
+export function AdminAuditPage() {
+  const headAdmin = isHeadAdmin();
+  const navigate = useNavigate();
   const [rows, setRows] = useState<AuditRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<AuditRow | null>(null);
@@ -50,6 +56,7 @@ function AdminAuditPage() {
   const [filters, setFilters] = useState(EMPTY_FILTERS);
 
   const load = useCallback(async () => {
+    if (headAdmin) return;
     setLoading(true);
     try {
       const firstPage = await api.getAdminAuditLogs({ limit: 500, offset: 0 });
@@ -62,8 +69,11 @@ function AdminAuditPage() {
     } catch (error: any) {
       toast.error(error.message || "Unable to load audit log");
     } finally { setLoading(false); }
-  }, []);
+  }, [headAdmin]);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    if (headAdmin) void navigate({ to: "/head-admin", replace: true });
+  }, [headAdmin, navigate]);
 
   const modules = useMemo(() => Array.from(new Set(rows.map(displayModule))).sort(), [rows]);
   const actions = useMemo(() => Array.from(new Set(rows.map(displayAction))).sort(), [rows]);
@@ -72,11 +82,11 @@ function AdminAuditPage() {
     const query = filters.search.trim().toLowerCase();
     const searchable = [row.actor_username, row.actor_employee_id, displayModule(row), displayAction(row), row.target_reference, row.request_path].join(" ").toLowerCase();
     const occurred = parseAuditDate(row.occurred_at);
-    const from = filters.from ? new Date(`${filters.from}T00:00:00`) : null;
-    const to = filters.to ? new Date(`${filters.to}T23:59:59`) : null;
+    const from = filters.from ? parseWareHubDate(filters.from) : null;
+    const to = filters.to ? shiftIstDay(filters.to, 1) : null;
     return (!query || searchable.includes(query)) && (!filters.module || displayModule(row) === filters.module)
       && (!filters.action || displayAction(row) === filters.action) && (!filters.user || row.actor_username === filters.user)
-      && (!filters.result || row.result === filters.result) && (!from || occurred >= from) && (!to || occurred <= to);
+      && (!filters.result || row.result === filters.result) && (!from || occurred >= from) && (!to || occurred < to);
   }), [filters, rows]);
   useEffect(() => { setPage(1); }, [filters]);
 
@@ -87,11 +97,11 @@ function AdminAuditPage() {
 
   const exportCsv = () => {
     const headings = ["Date & Time", "User", "Employee ID", "Module", "Action", "Target", "Result", "HTTP Status", "IP Address", "Request ID"];
-    const values = filteredRows.map((row) => [parseAuditDate(row.occurred_at).toLocaleString(), row.actor_username, row.actor_employee_id || "", displayModule(row), displayAction(row), row.target_reference || "", row.result, row.status_code, row.ip_address || "", row.request_id || ""]);
+    const values = filteredRows.map((row) => [formatIstDateTime(parseAuditDate(row.occurred_at)), row.actor_username, row.actor_employee_id || "", displayModule(row), displayAction(row), row.target_reference || "", row.result, row.status_code, row.ip_address || "", row.request_id || ""]);
     const csv = [headings, ...values].map((line) => line.map((value) => `"${String(value).replace(/"/g, '""')}"`).join(",")).join("\n");
     const link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    link.download = `audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `audit-log-${istDateKey()}.csv`;
     link.click();
     URL.revokeObjectURL(link.href);
   };
@@ -99,7 +109,7 @@ function AdminAuditPage() {
   const detailSections = selected ? [
     { title: "User information", icon: UserRound, details: [["Name", selected.actor_username], ["Employee ID", selected.actor_employee_id || "—"], ["Role", selected.actor_roles || "—"]] },
     { title: "Action information", icon: Settings2, details: [["Module", displayModule(selected)], ["Action", displayAction(selected)], ["Target", selected.target_reference || "—"]] },
-    { title: "Result information", icon: CheckCircle2, details: [["Result", selected.result], ["HTTP status", selected.status_code], ["Date & time", parseAuditDate(selected.occurred_at).toLocaleString()]] },
+    { title: "Result information", icon: CheckCircle2, details: [["Result", selected.result], ["HTTP status", selected.status_code], ["Date & time", formatIstDateTime(parseAuditDate(selected.occurred_at))]] },
     { title: "Request information", icon: ClipboardList, details: [["Request ID", selected.request_id || "—"], ["IP address", selected.ip_address || "—"], ["Endpoint", selected.request_path]] },
   ] : [];
 
@@ -117,8 +127,10 @@ function AdminAuditPage() {
   const selectClass = "h-10 min-w-0 rounded-lg border border-border bg-white px-3 text-sm text-foreground outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/10";
   const statusClass = (result: string) => result === "SUCCESS" ? "bg-success-soft text-success-foreground" : "bg-danger-soft text-destructive";
 
+  if (headAdmin) return null;
+
   return (
-    <AppShell title="Audit Log" subtitle="Administrator record of operational changes across every module." actions={<div className="flex gap-2"><Button variant="outline" className="h-10 w-10 rounded-lg bg-white px-0" aria-label="Reload audit data" title="Reload audit data" onClick={() => void load()} disabled={loading}><RefreshCw className={loading ? "animate-spin" : ""} /></Button><Button variant="outline" className="rounded-lg bg-white shadow-sm" onClick={exportCsv}><Download /> Export Logs</Button></div>}>
+    <AppShell title="Audit Log" subtitle="Review recorded security and account audit events." actions={<div className="flex gap-2"><Button variant="outline" className="h-10 w-10 rounded-lg bg-white px-0" aria-label="Reload audit log" title="Reload audit log" onClick={() => void load()} disabled={loading}><RefreshCw className={loading ? "animate-spin" : ""} /></Button><Button variant="outline" className="rounded-lg bg-white shadow-sm" onClick={exportCsv}><Download /> Export Logs</Button></div>}>
       <div className={`grid items-start gap-4 ${selected ? "xl:grid-cols-[minmax(0,1fr)_340px]" : ""}`}>
         <div className="min-w-0 space-y-4">
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">

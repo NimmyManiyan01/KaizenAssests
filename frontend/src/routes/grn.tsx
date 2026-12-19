@@ -1,8 +1,13 @@
+import { displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { AsnDocuments } from "@/components/wms/asn-documents";
+import { formatIstDate, formatIstDateTime, istDateKey, parseWareHubDate, shiftIstDay } from "@/lib/ist-date-time";
+import { labelDocument } from "@/lib/material-package-labels";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel } from "@/components/ui/alert-dialog";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
+import jsQR from "jsqr";
 import { loadGrnQrRecord } from "@/lib/grn-qr-record";
 import { DamagePhoto } from "@/components/wms/damage-photo";
 import { isValidPersonName, isValidVehicleNumber } from "@/lib/input-validation";
@@ -82,7 +87,7 @@ export const Route = createFileRoute("/grn")({
   } => ({
     search: typeof search.search === "string" ? search.search : undefined,
     tab: (search.tab as string) || "dashboard",
-    page: Number(search.page) || 1,
+    page: Math.max(1, Math.min(4, Number(search.page) || 1)),
     grn_id:
       search.grn_id && !["undefined", "null", ""].includes(String(search.grn_id).toLowerCase())
         ? String(search.grn_id)
@@ -179,32 +184,20 @@ const PAGES = [
   },
   {
     id: 4,
-    title: "Batch Creation",
-    subtitle: "Lot/Batch Allocation & Total Quantity Validation",
-    icon: Boxes,
-  },
-  {
-    id: 5,
     title: "Documents",
     subtitle: "ASN Copy, Invoice, Challan & Packing List",
     icon: FileText,
-  },
-  {
-    id: 6,
-    title: "QR Generation",
-    subtitle: "Batch-wise QR Identification & Label Printing",
-    icon: QrCode,
   },
 ];
 
 const GRN_LOCAL_DRAFT_KEY = "grn_wizard_local_draft";
 
 function formatCardDate(dateVal?: string | null): string {
-  if (!dateVal) return new Date().toISOString().slice(0, 10);
+  if (!dateVal) return istDateKey();
   try {
-    const d = new Date(dateVal);
+    const d = parseWareHubDate(dateVal);
     if (isNaN(d.getTime())) return String(dateVal);
-    return d.toISOString().slice(0, 10);
+    return istDateKey(d);
   } catch {
     return String(dateVal);
   }
@@ -214,7 +207,7 @@ const formatApiDateTime = (value?: string | null) => {
   if (!value) return "—";
   const normalized = value.includes("T") ? value : value.replace(" ", "T");
   const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
-  return new Date(hasTimezone ? normalized : `${normalized}Z`).toLocaleString();
+  return formatIstDateTime(hasTimezone ? normalized : `${normalized}Z`);
 };
 
 const normalizeVehicleKey = (value: unknown) =>
@@ -246,6 +239,7 @@ function grnMaterialKey(item: GrnLineItem, index: number): string {
 type PackageRejection = {
   package_number: number;
   code: string;
+  qr_payload?: string;
   name: string;
   remark: string;
   evidence_id?: string;
@@ -297,14 +291,14 @@ function PackageDamageChecklist({ count, components, entries, onChange }: {
       )}
       {components.map((component) => {
         const matches = (entry: PackageRejection) =>
-          entry.code === component.code && entry.package_number === packageNumber;
+          (entry.qr_payload || entry.code) === component.code && entry.package_number === packageNumber;
         const rejected = entries.find(matches);
         const setEntry = (entry?: PackageRejection) =>
           onChange([...entries.filter((item) => !matches(item)), ...(entry ? [entry] : [])]);
         return (
           <div key={component.code} className="space-y-2 rounded-lg border p-3">
             <label className="flex items-center gap-2 text-sm font-medium">
-              <span>{component.name} <span className="text-muted-foreground">{component.code}</span></span>
+              <span>{component.name} <span className="font-mono text-muted-foreground">· Child QR {component.qr_payload}</span></span>
               <input type="checkbox" checked={!rejected} onChange={(event) =>
                 setEntry(!event.target.checked ? {
                   ...component, package_number: packageNumber, remark: "",
@@ -584,7 +578,7 @@ function GrnPageWorkflow() {
   const [packageRejections, setPackageRejections] = useState<Record<string, PackageRejection[]>>({});
   const [packageCatalog, setPackageCatalog] = useState<{
     key: string;
-    materials: Awaited<ReturnType<typeof api.getPackageMaterials>>;
+    materials: Awaited<ReturnType<typeof api.getPackageChildIdentities>>;
   }>();
   const [packageCatalogError, setPackageCatalogError] = useState("");
 
@@ -604,18 +598,35 @@ function GrnPageWorkflow() {
   const [newCustomCategoryInput, setNewCustomCategoryInput] = useState("");
   const [pendingDocFile, setPendingDocFile] = useState<File | null>(null);
   const [viewingDocumentModal, setViewingDocumentModal] = useState<UploadedDocument | null>(null);
-
-  // Page 6 - QR Generation State
-  const [selectedQrMaterialCode, setSelectedQrMaterialCode] = useState<string>("ALL");
-  const [enlargedQr, setEnlargedQr] = useState<{
-    title: string;
-    qr_id: string;
-    data_url: string;
-    payload: string;
-    batch: BatchEntry;
-    itemCode: string;
+  const [documentPreview, setDocumentPreview] = useState<{
+    document: UploadedDocument;
+    url?: string;
+    mediaType?: string;
+    error?: string;
   } | null>(null);
+  useEffect(() => {
+    const document = viewingDocumentModal;
+    if (!document?.grn_id || !document.document_id || document.file_path.startsWith("blob:")) return;
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    void api.getGrnDocumentContent(document.grn_id, document.document_id, controller.signal)
+      .then((blob) => {
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setDocumentPreview({ document, url: objectUrl, mediaType: blob.type });
+      })
+      .catch((error: Error) => {
+        if (!controller.signal.aborted) setDocumentPreview({ document, error: error.message });
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      setDocumentPreview((current) => current?.document === document ? null : current);
+    };
+  }, [viewingDocumentModal]);
+
   const [historyQrLabels, setHistoryQrLabels] = useState<Array<{
+    type: "PARENT" | "CHILD" | "BATCH" | "QUARANTINE";
     title: string;
     qrId: string;
     dataUrl: string;
@@ -661,8 +672,8 @@ function GrnPageWorkflow() {
       if (draft?.qualityApproved) setQualityApproved(draft.qualityApproved);
       if (draft?.materialBatches) setMaterialBatches(draft.materialBatches);
       if (Array.isArray(draft?.uploadedDocuments)) setUploadedDocuments(draft.uploadedDocuments);
-      if (Number(draft?.currentPage) > 0) setCurrentPage(Number(draft.currentPage));
-      if (Number(draft?.maxCompletedStep) > 0) setMaxCompletedStep(Number(draft.maxCompletedStep));
+      if (Number(draft?.currentPage) > 0) setCurrentPage(Math.min(4, Number(draft.currentPage)));
+      if (Number(draft?.maxCompletedStep) > 0) setMaxCompletedStep(Math.min(4, Number(draft.maxCompletedStep)));
       const draftGrnId = typeof draft?.grnId === "string" ? draft.grnId.trim() : "";
       const hasValidDraftId =
         draftGrnId && !["undefined", "null"].includes(draftGrnId.toLowerCase());
@@ -742,7 +753,7 @@ function GrnPageWorkflow() {
         if (Array.isArray(res)) setMaterialMasterList(res);
         else if (res?.items && Array.isArray(res.items)) setMaterialMasterList(res.items);
       })
-      .catch((err) => console.warn("Could not preload material master for QR generation:", err));
+      .catch((err) => console.warn("Could not preload material master:", err));
   }, []);
 
   // Fetch All Docks & Allocations Created in Warehouse Module
@@ -895,15 +906,13 @@ function GrnPageWorkflow() {
   function formatReadableDate(dateStr?: string) {
     if (!dateStr) {
       const now = new Date();
-      return now
-        .toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })
+      return formatIstDate(now, { day: "2-digit", month: "short", year: "numeric" })
         .replace(/ /g, "-");
     }
     try {
-      const d = new Date(dateStr);
+      const d = parseWareHubDate(dateStr);
       if (isNaN(d.getTime())) return dateStr;
-      return d
-        .toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })
+      return formatIstDate(d, { day: "2-digit", month: "short", year: "numeric" })
         .replace(/ /g, "-");
     } catch {
       return dateStr;
@@ -966,6 +975,8 @@ function GrnPageWorkflow() {
 
   // Dashboard & Detail Drawer State
   const [selectedGrnDetail, setSelectedGrnDetail] = useState<any | null>(null);
+  const [grnDetailDialogOpen, setGrnDetailDialogOpen] = useState(false);
+  const grnDetailTriggerRef = useRef<HTMLElement | null>(null);
   const [detailDockInfo, setDetailDockInfo] = useState<{
     dock: any | null;
     allocation: any | null;
@@ -1028,7 +1039,10 @@ function GrnPageWorkflow() {
       (r.vehicle_number || "").toLowerCase().includes(t) ||
       (r.driver_name || "").toLowerCase().includes(t) ||
       (r.dock_number || "").toLowerCase().includes(t) ||
-      (r.status || "").toLowerCase().includes(t)
+      (r.status || "").toLowerCase().includes(t) ||
+      (r.lines ?? r.items ?? []).some((line: any) =>
+        matchesMaterialDisplay(line.item_code || line.itemCode, t) ||
+        matchesMaterialDisplay(line.material_name || line.materialName, t))
     );
   };
 
@@ -1088,7 +1102,10 @@ function GrnPageWorkflow() {
 
     try {
       const detail = await api.getGrnDetail(grnNumber);
-      if (detail) setSelectedGrnDetail(normalizeGrnRecord(detail));
+      if (detail) {
+        setSelectedGrnDetail(normalizeGrnRecord(detail));
+        setGrnDetailDialogOpen(true);
+      }
     } catch (detailError) {
       console.warn("Could not open completed GRN details:", detailError);
     }
@@ -1999,7 +2016,7 @@ function GrnPageWorkflow() {
               batch_id: b.id || b.batch_id,
               batch_number: b.batch_number,
               batch_quantity: Number(b.batch_quantity || 0),
-              qr_id: b.qr_code?.qr_code || `QR-MAT-${l.item_code}`,
+              qr_id: b.qr_code?.qr_code,
             }));
           } else {
             bMap[rowKey] = [
@@ -2041,10 +2058,11 @@ function GrnPageWorkflow() {
       if (Array.isArray(detail.documents) && detail.documents.length > 0) {
         setUploadedDocuments(
           detail.documents.map((d: any) => ({
-            document_id: d.id || d.document_id,
+            document_id: d.id || d.document_id || d.documentId,
+            grn_id: d.grn_id || d.grnId || detail.grn_id || detail.grnId || grnId,
             category: d.document_type || d.category || "Invoice Copy",
             file_name: d.file_name || d.name || "Attachment",
-            file_path: d.file_path || "",
+            file_path: d.file_path || d.filePath || "",
           })),
         );
       }
@@ -2068,14 +2086,14 @@ function GrnPageWorkflow() {
         const hasBatches = persistedLines.some(
           (l: any) => Array.isArray(l.batches) && l.batches.length > 0,
         );
-        if (hasBatches) computedStep = 5;
+        if (hasBatches) computedStep = 4;
       }
       if (detail.documents && detail.documents.length > 0) {
-        computedStep = 6;
+        computedStep = 4;
       }
 
-      const effectiveMaxStep = Math.max(detail.max_completed_step || 0, computedStep - 1);
-      const targetStep = (search as any).page || detail.current_step || Math.min(computedStep, 6);
+      const effectiveMaxStep = Math.min(4, Math.max(detail.max_completed_step || 0, computedStep - 1));
+      const targetStep = Math.min(4, (search as any).page || detail.current_step || computedStep);
 
       setMaxCompletedStep(effectiveMaxStep);
       setCurrentPage(targetStep);
@@ -2307,14 +2325,20 @@ function GrnPageWorkflow() {
   }
 
   // Page 2 Calculations & Totals (Physical Receiving Reconciliation)
-  const packageCatalogKey = JSON.stringify([...new Set(materials.map((item) =>
+  const packageCatalogCodes = [...new Set(materials.map((item) =>
     resolveGrnMaterialCode(item).trim().toUpperCase(),
-  ).filter(Boolean))].sort());
+  ).filter(Boolean))].sort();
+  const packageCatalogKey = JSON.stringify([grnId, ...packageCatalogCodes]);
   useEffect(() => {
-    if (![3, 6].includes(currentPage) || activeTab !== "wizard") return;
+    if (currentPage !== 3 || activeTab !== "wizard") return;
     let cancelled = false;
     setPackageCatalogError("");
-    api.getPackageMaterials(JSON.parse(packageCatalogKey)).then((rows) => {
+    const [activeGrnId, ...codes] = JSON.parse(packageCatalogKey) as string[];
+    if (!activeGrnId) {
+      setPackageCatalogError("Save the GRN header before loading Material Master QR identities.");
+      return () => { cancelled = true; };
+    }
+    api.getPackageChildIdentities(activeGrnId, codes).then((rows) => {
       if (!cancelled) setPackageCatalog({ key: packageCatalogKey, materials: rows });
     }).catch(() => {
       if (!cancelled) setPackageCatalogError("Could not load package contents. Reload this GRN to retry.");
@@ -2323,16 +2347,14 @@ function GrnPageWorkflow() {
   }, [activeTab, currentPage, packageCatalogKey]);
   const packageCatalogReady = packageCatalog?.key === packageCatalogKey && !packageCatalogError;
   const catalogSubMaterials = (code: string) =>
-    packageCatalog?.materials.find((row) => row.code.toUpperCase() === code.trim().toUpperCase())?.sub_materials ?? [];
+    packageCatalog?.materials.find((row) => row.code.toUpperCase() === code.trim().toUpperCase())?.children ?? [];
   const packageComponents = (item: GrnLineItem, index: number) => {
-    const components = new Map<string, Pick<SubMaterial, "name" | "code">>();
+    const components = new Map<string, Pick<PackageRejection, "name" | "code" | "qr_payload">>();
     for (const entry of packageRejections[grnMaterialKey(item, index)] ?? []) {
-      components.set(entry.code, { code: entry.code, name: entry.name });
+      components.set(entry.qr_payload || entry.code, { code: entry.qr_payload || entry.code, qr_payload: entry.qr_payload, name: entry.name });
     }
     for (const component of catalogSubMaterials(resolveGrnMaterialCode(item))) {
-      const name = typeof component === "string" ? component : component.name;
-      const subCode = typeof component === "string" ? name : component.code || name;
-      components.set(subCode, { name, code: subCode });
+      components.set(component.payload, { name: component.name, code: component.payload, qr_payload: component.payload });
     }
     return [...components.values()];
   };
@@ -2343,21 +2365,22 @@ function GrnPageWorkflow() {
     const entries = packageRejections[grnMaterialKey(item, index)] ?? [];
     const received = Number(item.received_quantity);
     return Number.isSafeInteger(received) && received > 0 &&
-      new Set(entries.map((entry) => entry.package_number)).size === Number(item.damaged_quantity || 0) &&
+      new Set(entries.map((entry) => entry.package_number)).size <= received &&
       entries.every((entry) =>
         entry.package_number <= received && entry.remark.trim() && (entry.file || entry.evidence_id),
       );
   };
   const updatePackageChecklist = (item: GrnLineItem, index: number, entries: PackageRejection[]) => {
     const key = grnMaterialKey(item, index);
-    const damaged = new Set(entries.map((entry) => entry.package_number)).size;
-    const accepted = Number(item.received_quantity) - damaged;
+    // A rejected child QR is a component level damage record. It does not make
+    // the complete DG/AE parent package unusable or remove it from putaway.
+    const accepted = Number(item.received_quantity) || 0;
     setPackageRejections((previous) => ({ ...previous, [key]: entries }));
     setQualityApproved((previous) => ({ ...previous, [key]: accepted }));
     setMaterials((previous) => previous.map((line, i) => i === index ? {
       ...line,
       good_quantity: accepted,
-      damaged_quantity: damaged,
+      damaged_quantity: 0,
       rejected_quantity: 0,
       held_quantity: 0,
       damage_reason: entries.map((entry) =>
@@ -2737,7 +2760,12 @@ function GrnPageWorkflow() {
         const key = grnMaterialKey(materials[idx] ?? line, idx);
         const entries = packageRejections[key] ?? [];
         const saved = [];
-        for (const entry of entries) {
+        for (const storedEntry of entries) {
+          const child = catalogSubMaterials(resolveGrnMaterialCode(line)).find((item) =>
+            item.payload === storedEntry.qr_payload || item.name === storedEntry.name,
+          );
+          if (!child) throw new Error(`Could not map damaged ${storedEntry.name} to its Material Master Child QR.`);
+          const entry = { ...storedEntry, code: child.payload, qr_payload: child.payload, name: child.name };
           let evidenceId = entry.evidence_id;
           if (!evidenceId) {
             if (!line.grn_line_id || !entry.file) throw new Error("Each rejected sub-material needs a photo.");
@@ -2753,12 +2781,12 @@ function GrnPageWorkflow() {
             setPackageRejections((previous) => ({
               ...previous,
               [key]: (previous[key] ?? []).map((item) =>
-                item.package_number === entry.package_number && item.code === entry.code ? updated : item,
+                item.package_number === storedEntry.package_number && item.code === storedEntry.code ? updated : item,
               ),
             }));
           }
           saved.push({
-            package_number: entry.package_number, code: entry.code, name: entry.name,
+            package_number: entry.package_number, code: entry.code, qr_payload: entry.qr_payload, name: entry.name,
             remark: entry.remark.trim(), evidence_id: evidenceId,
           });
         }
@@ -2820,7 +2848,8 @@ function GrnPageWorkflow() {
             quality_result:
               (m.rejected_quantity || 0) > 0 ||
               (m.damaged_quantity || 0) > 0 ||
-              (m.held_quantity || 0) > 0
+              (m.held_quantity || 0) > 0 ||
+              (savedChecklists.get(idx)?.length ?? 0) > 0
                 ? "PARTIALLY_ACCEPTED"
                 : "ACCEPTED",
           })),
@@ -2843,124 +2872,117 @@ function GrnPageWorkflow() {
     }
   }
 
-  async function handleProceedFromPage4() {
-    const isUuid = (value: string | undefined) =>
-      Boolean(
-        value &&
-          /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value),
-      );
-    if (!allBatchesValid) {
-      toast.error("Total batch quantity must match the approved good quantity for every material.");
+  async function handlePostGrn() {
+    if (busyAction || !grnId) return;
+    if (!uploadedDocuments.some((document) =>
+      isPersistedDocument(document) && document.category.toLowerCase().includes("asn"),
+    )) {
+      toast.error("ASN document must be uploaded and saved before posting.");
       return;
     }
     setBusyAction(true);
-    setSaveStatus("saving");
     try {
-      let batchMaterials = materials;
-      if (grnId) {
-        const detail = await api.getGrnDetail(grnId);
-        const persistedLines = Array.isArray(detail?.lines) ? detail.lines : [];
-        batchMaterials = materials.map((material) => {
-          const match = persistedLines.find(
-            (line: any) =>
-              (line.item_code || line.itemCode || line.material_code) === material.item_code,
-          );
-          const persistedId = match
-            ? match.grn_line_id || match.grnLineId || match.line_id || match.uuid || match.id
-            : undefined;
-          return persistedId ? { ...material, grn_line_id: String(persistedId) } : material;
-        });
-        setMaterials(batchMaterials);
+      // A GRN is complete only when every received quantity is
+      // accounted for exactly once across all QC outcomes.
+      const currentMaterials = materials;
+
+      const processedMaterials = currentMaterials.map((m, idx) => {
+        const rowKey = grnMaterialKey(m, idx);
+        const good = Number(qualityApproved[rowKey] ?? m.good_quantity) || 0;
+        const damaged = Number(m.damaged_quantity) || 0;
+        const rejected = Number(m.rejected_quantity) || 0;
+        const held = Number(m.held_quantity) || 0;
+        const received = Number(m.received_quantity) || 0;
+        const accounted = good + rejected + damaged + held;
+        const balance = Math.max(0, received - accounted);
+        return {
+          ...m,
+          good_quantity: good,
+          damaged_quantity: damaged,
+          rejected_quantity: rejected,
+          held_quantity: held,
+          combined_received: accounted,
+          balance_quantity: balance,
+          is_line_complete: received > 0 && accounted === received,
+        };
+      });
+
+      const isAllFullyDelivered = processedMaterials.every(
+        (m) => m.is_line_complete,
+      );
+      const computedStatus = isAllFullyDelivered
+        ? "COMPLETED"
+        : "PARTIALLY COMPLETED";
+
+      const grnNumber =
+        header.grn_number ||
+        "";
+
+      const newRecord = {
+        grn_id: grnId || grnNumber,
+        grn_number: grnNumber,
+        po_number: header.po_number || "",
+        supplier_name: header.supplier_name || header.supplier_company_name || "",
+        supplier_company_name:
+          header.supplier_company_name || header.supplier_name || "",
+        supplier_email: header.supplier_email || "",
+        vehicle_number: header.vehicle_number || "",
+        driver_name: header.driver_name || "",
+        dock_number: header.receiving_dock || "",
+        status: computedStatus,
+        receipt_date: istDateKey(),
+        created_at: new Date().toISOString(),
+        received_by: loggedInUserName || "Warehouse Officer",
+        allocation_id: allocatedDockInfo?.allocation_id || "",
+        materials: processedMaterials,
+      };
+
+      let persistedStatus = computedStatus;
+      if (grnId || grnNumber) {
+        const postedGrn = await api.postGrn(
+          grnId || grnNumber,
+          `Status: ${computedStatus} - Posted from GRN Console`,
+        );
+        persistedStatus =
+          postedGrn?.status || postedGrn?.grn?.status || computedStatus;
+      }
+      newRecord.status = persistedStatus;
+
+      // Ask the GRN operator to release the dock after the
+      // GRN has been successfully posted.
+      if (allocatedDockInfo?.allocation_id) {
+        setDockReleasePrompt(String(allocatedDockInfo.allocation_id));
       }
 
-      for (const [idx, m] of batchMaterials.entries()) {
-        const rowKey = grnMaterialKey(m, idx);
-        const batchesForLine = materialBatches[rowKey] || materialBatches[materials[idx] ? grnMaterialKey(materials[idx]!, idx) : ""] || materialBatches[m.item_code];
-        if (Number(m.good_quantity || 0) > 0 && (!batchesForLine?.length || batchesForLine.reduce((sum, batch) => sum + Number(batch.batch_quantity || 0), 0) !== Number(m.good_quantity))) {
-          throw new Error(`Save batches totaling the approved quantity for ${m.material_name || m.item_code} before continuing.`);
-        }
-        if (batchesForLine && !isUuid(m.grn_line_id)) {
-          throw new Error(`Missing valid GRN line ID for ${m.material_name || m.item_code}`);
-        }
-        if (isUuid(m.grn_line_id) && batchesForLine) {
-          const savedBatches = await api.createGrnBatches(
-            m.grn_line_id as string,
-            batchesForLine.map((b) => ({
-              batch_quantity: Number(b.batch_quantity || 0),
-            })),
-          );
-          if (!Array.isArray(savedBatches) || savedBatches.length !== batchesForLine.length) {
-            throw new Error("Backend did not return all saved batch records.");
-          }
-          const persistedBatches = savedBatches.map((entry: any, batchIndex: number) => {
-            const draftBatch = batchesForLine[batchIndex] || {
-              batch_number: "",
-              batch_quantity: 0,
-            };
-            return {
-              batch_number:
-                entry?.batch?.batch_number || entry?.batch_number || draftBatch.batch_number,
-              batch_quantity: Number(
-                entry?.batch?.batch_quantity ?? entry?.batch_quantity ?? draftBatch.batch_quantity,
-              ),
-              batch_id: entry?.batch?.batch_id || entry?.batch_id,
-              qr_id: entry?.qr?.qr_id || entry?.qr_id,
-              qr_payload: entry?.qr?.qr_payload || entry?.qr_payload,
-            };
-          });
-          setMaterialBatches((prev) => ({ ...prev, [rowKey]: persistedBatches }));
-        }
-      }
-      const nextStep = 5;
-      setMaxCompletedStep((prev) => Math.max(prev, 4));
-      setSaveStatus("saved");
-      toast.success("Step 4 Auto-Saved: Batch allocations saved to database.");
-      setCurrentPage(nextStep);
-      const activeGrnId = grnId || localStorage.getItem("active_grn_id");
-      if (activeGrnId) {
-        localStorage.setItem("active_grn_id", activeGrnId);
-        void api
-          .updateGrnStep(activeGrnId, { current_step: nextStep, max_completed_step: 4 })
-          .catch(() => {});
-      }
-      navigate({
-        to: "/grn",
-        search: { tab: "wizard", page: nextStep, grn_id: activeGrnId || undefined },
+      // Update grnRecords state so it appears immediately on Dashboard & Records table
+      setGrnRecords((prev) => [
+        newRecord,
+        ...prev.filter(
+          (r) => r.grn_number !== grnNumber && r.grn_id !== newRecord.grn_id,
+        ),
+      ]);
+
+      toast.success(`GOODS RECEIVING PROCESS COMPLETED!`, {
+        description: `GRN ${grnNumber} saved with status: ${persistedStatus}. QC quantities are reconciled across accepted, rejected, damaged, and held categories.`,
       });
-    } catch (error) {
-      setSaveStatus("error");
-      toast.error(error instanceof Error ? error.message : "Failed to save batches.");
+
+      startNewGrn(false);
+      void loadRecords();
+      void loadWarehouseDocks();
+      window.dispatchEvent(new CustomEvent("notifications:refresh"));
+      setActiveTab("records");
+      navigate({ to: "/grn", search: { tab: "records", page: 1 } });
+      setSearchTerm("");
+    } catch (e: any) {
+      console.error("GRN Posting error:", e);
+      toast.error("Failed to post GRN", {
+        description:
+          e?.message || "An unexpected error occurred during GRN posting.",
+      });
     } finally {
+      setSaveStatus("idle");
       setBusyAction(false);
     }
-  }
-
-  async function handleProceedFromPage5() {
-    {
-      const asnDoc = uploadedDocuments.find(
-        (d) => isPersistedDocument(d) && d.category.toLowerCase().includes("asn"),
-      );
-      if (!asnDoc) {
-        toast.error("ASN document must be uploaded and saved before proceeding.");
-        return;
-      }
-    }
-    const nextStep = 6;
-    setMaxCompletedStep((prev) => Math.max(prev, 5));
-    setSaveStatus("saved");
-    toast.success("Step 5 Auto-Saved: Inbound documents verified.");
-    setCurrentPage(nextStep);
-    const activeGrnId = grnId || localStorage.getItem("active_grn_id");
-    if (activeGrnId) {
-      localStorage.setItem("active_grn_id", activeGrnId);
-      void api
-        .updateGrnStep(activeGrnId, { current_step: nextStep, max_completed_step: 5 })
-        .catch(() => {});
-    }
-    navigate({
-      to: "/grn",
-      search: { tab: "wizard", page: nextStep, grn_id: activeGrnId || undefined },
-    });
   }
 
   function isPersistedDocument(document: UploadedDocument) {
@@ -2977,7 +2999,7 @@ function GrnPageWorkflow() {
   }
 
   useEffect(() => {
-    if (currentPage !== 5 || !grnId) return;
+    if (currentPage !== 4 || !grnId) return;
     let cancelled = false;
     void api
       .getGrnDetail(grnId)
@@ -2985,8 +3007,8 @@ function GrnPageWorkflow() {
         if (cancelled || !Array.isArray(detail?.documents)) return;
         setUploadedDocuments(
           detail.documents.map((document: any) => ({
-            document_id: document.id || document.document_id,
-            grn_id: document.grn_id || grnId,
+            document_id: document.id || document.document_id || document.documentId,
+            grn_id: document.grn_id || document.grnId || grnId,
             category: document.document_type || document.category || "Document",
             file_name: document.file_name || document.name || "Attachment",
             file_path: document.file_path || document.filePath || "",
@@ -2999,156 +3021,8 @@ function GrnPageWorkflow() {
     };
   }, [currentPage, grnId]);
 
-  // Page 4 Validation Check
-  function getBatchValidation(item: GrnLineItem, index: number) {
-    const rowKey = grnMaterialKey(item, index);
-    const mat = item;
-    const appQty =
-      qualityApproved[rowKey] !== undefined ? qualityApproved[rowKey] : (mat?.good_quantity ?? 0);
-    const batches = materialBatches[rowKey] || materialBatches[item.item_code] || [];
-    const totalBatchQty = batches.reduce((acc, b) => acc + Number(b.batch_quantity || 0), 0);
-    const isValid =
-      totalBatchQty === appQty || (appQty === 0 && (totalBatchQty === 0 || batches.length === 0));
-    return { appQty, totalBatchQty, isValid };
-  }
-
-  const allBatchesValid = materials.every((m, idx) => getBatchValidation(m, idx).isValid);
-
-  type DamageQrEntry = {
-    damage_lot_id: string;
-    damage_lot_number: string;
-    item_code: string;
-    material_name: string;
-    damaged_quantity: number;
-    uom: string;
-    reason: string;
-    qa_status: string;
-    quarantine_location: string;
-    status: string;
-    exception_type?: "DAMAGED" | "REJECTED" | "QC_HOLD" | string;
-    quantity_label?: string;
-    qr_id: string;
-    qr_code: string;
-    qr_payload: string;
-    qr_data_url: string;
-  };
-
-  const [damageQrLabels, setDamageQrLabels] = useState<DamageQrEntry[]>([]);
-
-  function buildDamageQrPayload(
-    m: GrnLineItem,
-    reasonText: string,
-    exceptionType: "DAMAGED" | "REJECTED" | "QC_HOLD" = "DAMAGED",
-  ) {
-    const lotNum = `DMG-LOT-${header.grn_number || grnId || "GRN"}-${m.item_code}`;
-    const damagedQty = m.damaged_quantity || 0;
-    const variantInfo = getMaterialVariantInfo(m.item_code, m.variant_code);
-    const uom = m.uom || "BUNDLE";
-    const category = m.material_category || variantInfo.category || "Raw Materials";
-
-    return [
-      `GRN Number: ${header.grn_number || ""}`,
-      `Supplier: ${header.supplier_name || header.supplier_company_name || ""}`,
-      `Warehouse: ${header.warehouse_name || "Main Warehouse"}`,
-      `Quarantine Location: QUARANTINE-ZONE-A`,
-      `Material Code: ${m.item_code}`,
-      `Material Name: ${m.material_name || m.item_code}`,
-      `Material Category: ${category}`,
-      `Material Variant Code: ${variantInfo.variant_code}`,
-      `Damage Lot: ${lotNum}`,
-      `QA Status: ${exceptionType}`,
-      `Quantity Label: ${exceptionType === "REJECTED" ? "Rejected Qty" : exceptionType === "QC_HOLD" ? "Held Qty" : "Damaged Qty"}`,
-      `Size: ${variantInfo.size}`,
-      `Color: ${variantInfo.color}`,
-      `Grade: ${variantInfo.grade}`,
-      `UOM: ${uom}`,
-      `Inspection Status: ${exceptionType}`,
-      `${exceptionType === "REJECTED" ? "Rejected" : exceptionType === "QC_HOLD" ? "Held" : "Damaged"} Quantity: ${damagedQty} ${uom}`,
-      `${exceptionType === "REJECTED" ? "Rejection" : exceptionType === "QC_HOLD" ? "Hold" : "Damage"} Reason: ${reasonText}`,
-    ].join("\n");
-  }
-
-  function printSingleDamageQrLabel(entry: DamageQrEntry) {
-    const win = window.open("", "_blank", "width=500,height=550");
-    if (!win) {
-      toast.error("Please allow popups to print label");
-      return;
-    }
-    win.document.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>WMS Quarantine & Damage QR Label - ${entry.damage_lot_number}</title>
-          <style>
-            body { font-family: 'Courier New', monospace, sans-serif; padding: 20px; text-align: center; background: #fff; }
-            .card { border: 3px solid #be123c; border-radius: 16px; padding: 24px; max-width: 380px; margin: 0 auto; background: #ffffff; }
-            img { width: 260px; height: 260px; margin: 16px auto; display: block; }
-            h2 { margin: 8px 0 0; font-size: 18px; color: #9f1239; font-weight: 800; word-break: break-all; }
-            .header-tag { font-size: 11px; font-weight: 800; letter-spacing: 2px; text-transform: uppercase; color: #be123c; background: #ffe4e6; padding: 6px; border-radius: 8px; border: 1px solid #fecdd3; }
-            @media print { body { padding: 0; } .card { box-shadow: none; } }
-          </style>
-        </head>
-        <body>
-          <div class="card">
-            <div class="header-tag">⚠️ WMS QUARANTINE & DAMAGED GOODS LABEL</div>
-            <h2>${entry.damage_lot_number}</h2>
-            ${entry.qr_data_url ? `<img src="${entry.qr_data_url}" alt="Damage QR Code" />` : '<div style="height:260px;line-height:260px;font-weight:bold;">GENERATING QR...</div>'}
-          </div>
-          <script>
-            window.onload = () => { window.focus(); window.print(); };
-          </script>
-        </body>
-      </html>
-    `);
-    win.document.close();
-  }
-
-  function printAllDamageQrLabels() {
-    const win = window.open("", "_blank", "width=950,height=950");
-    if (!win) {
-      toast.error("Please allow popups to print labels");
-      return;
-    }
-
-    let labelsHtml = "";
-    for (const entry of damageQrLabels) {
-      labelsHtml += `
-        <div class="card">
-          <div class="header">⚠️ QUARANTINE & DAMAGED GOODS LABEL</div>
-          <h2>${entry.damage_lot_number}</h2>
-          ${entry.qr_data_url ? `<img src="${entry.qr_data_url}" alt="Damage QR Code" />` : `<div style="height:220px;line-height:220px;font-weight:bold;">QR CODE</div>`}
-        </div>
-      `;
-    }
-
-    win.document.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>WMS Damaged Goods QR Labels - ${header.grn_number}</title>
-          <style>
-            body { font-family: monospace, sans-serif; padding: 20px; background: #fff; text-align: center; }
-            .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
-            .card { border: 2px solid #be123c; border-radius: 12px; padding: 16px; break-inside: avoid; background: #fff; text-align: center; }
-            .header { font-size: 11px; font-weight: bold; text-transform: uppercase; color: #be123c; border-bottom: 1px solid #fda4af; padding-bottom: 4px; }
-            h2 { margin: 8px 0 4px; font-size: 16px; color: #9f1239; word-break: break-all; }
-            img { width: 220px; height: 220px; margin: 10px auto; display: block; }
-            @media print { body { padding: 0; } .card { margin-bottom: 12px; } }
-          </style>
-        </head>
-        <body>
-          <h3 style="margin-bottom: 15px; color: #be123c;">WMS DAMAGED / QUARANTINE GOODS QR LABELS (${header.grn_number})</h3>
-          <div class="grid">${labelsHtml}</div>
-          <script>
-            window.onload = () => { window.focus(); window.print(); };
-          </script>
-        </body>
-      </html>
-    `);
-    win.document.close();
-  }
-
-  async function handleViewGrnDetail(r: any) {
+  async function handleViewGrnDetail(r: any, trigger?: HTMLElement | null) {
+    grnDetailTriggerRef.current = trigger ?? null;
     const norm = normalizeGrnRecord(r);
     const targetId = norm?.grn_id || norm?.id || norm?.grn_number;
     if (targetId) {
@@ -3156,6 +3030,7 @@ function GrnPageWorkflow() {
         const fullDetail = await api.getGrnDetail(targetId);
         if (fullDetail) {
           setSelectedGrnDetail(normalizeGrnRecord(fullDetail));
+          setGrnDetailDialogOpen(true);
           return;
         }
       } catch (e) {
@@ -3163,6 +3038,7 @@ function GrnPageWorkflow() {
       }
     }
     setSelectedGrnDetail(norm);
+    setGrnDetailDialogOpen(true);
   }
 
   // Live dock bay release status and transport lookup for selected GRN detail
@@ -3374,7 +3250,7 @@ function GrnPageWorkflow() {
       rowsHtml += `
         <tr>
           <td>${idx + 1}</td>
-          <td><strong>${m.item_code || m.itemCode}</strong></td>
+          <td><strong>${displayMaterialCode(m.item_code || m.itemCode)}</strong></td>
           <td>${m.material_name || m.materialName || m.item_code}</td>
           <td>${m.ordered_quantity || m.po_quantity || 100} ${m.uom || "PCS"}</td>
           <td style="color:#047857;font-weight:bold;">${m.good_quantity ?? m.goodQuantity ?? 100} ${m.uom || "PCS"}</td>
@@ -3455,125 +3331,39 @@ function GrnPageWorkflow() {
     win.document.close();
   }
 
-  // Display the same batch QR labels from the GRN History record.
   async function viewGrnRecordBatchLabels(record: any) {
     try {
-      record = await loadGrnQrRecord(record, (id) => api.getGrnDetail(id));
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not load saved GRN batches.");
-      return;
-    }
-    const linesToRender = record.lines;
-
-    const grnNum = record.grn_number || header.grn_number || "";
-    const poNum = record.po_number || header.po_number || "";
-    const supplier = record.supplier_name || record.supplier_company_name || "";
-    const warehouse = record.warehouse_name || header.warehouse_name || "";
-
-    const labelsToPrint: Array<{
-      type: "BATCH" | "QUARANTINE" | "TEMPLATE";
-      title: string;
-      qrId: string;
-      dataUrl: string;
-      payload: string;
-      materialCode: string;
-      materialName: string;
-      category?: string;
-      quantity?: number | string;
-      uom?: string;
-      grnNumber?: string;
-      poNumber?: string;
-      supplierName?: string;
-    }> = [];
-
-    for (const m of linesToRender) {
-      const itemCode = m.item_code || m.itemCode || m.material_code || m.materialCode || "ITEM";
-      const matName = m.material_name || m.materialName || m.material_description || itemCode;
-      const cat = m.material_category || m.category || "Raw Materials";
-      const uom = m.uom || "PCS";
-      const batches =
-        m.batches && m.batches.length > 0
-          ? m.batches
-          : m.batch_number || m.batchNumber
-            ? [
-                {
-                  batch_number: m.batch_number || m.batchNumber,
-                  batch_quantity: m.batch_quantity ?? m.batchQuantity ?? 0,
-                },
-              ]
-            : [
-                {
-                  batch_number: `BATCH-${itemCode}-001`,
-                  batch_quantity: m.good_quantity ?? m.received_quantity ?? 0,
-                },
-              ];
-
-      for (const b of batches) {
-        const savedBatch = b.batch || b;
-        const batchNum =
-          savedBatch.batch_number ||
-          savedBatch.batchNumber ||
-          savedBatch.batch_no ||
-          savedBatch.batchNo ||
-          savedBatch.lot_number ||
-          savedBatch.lotNumber ||
-          `BATCH-${itemCode}-001`;
-        const batchQty =
-          savedBatch.batch_quantity !== undefined
-            ? savedBatch.batch_quantity
-            : savedBatch.batchQuantity !== undefined
-              ? savedBatch.batchQuantity
-              : (m.good_quantity ?? m.received_quantity ?? 0);
-        const qrId = `QR-${grnNum}-${itemCode}-${batchNum}`;
-        const payload = [
-          `GRN Number: ${grnNum}`,
-          `Material Code: ${itemCode}`,
-          `Material Name: ${matName}`,
-          `Batch: ${batchNum}`,
-          `Size: 25 mm × 3 m`,
-          `Color: Standard`,
-          `Warehouse: ${warehouse}`,
-          `Grade: ISI Standard`,
-          `UOM: ${uom}`,
-          `Inspection Status: COMPLETED`,
-          `Batch Quantity: ${batchQty} ${uom}`,
-        ].join("\n");
-
-        let dataUrl = "";
-        try {
-          dataUrl = await QRCode.toDataURL(payload, {
-            margin: 2,
-            width: 300,
-            errorCorrectionLevel: "M",
-          });
-        } catch {
-          dataUrl = "";
-        }
-
-        labelsToPrint.push({
-          type: "BATCH",
-          title: batchNum,
-          qrId,
-          dataUrl,
-          payload,
-          materialCode: itemCode,
-          materialName: matName,
-          category: cat,
-          quantity: batchQty,
-          uom,
-          grnNumber: grnNum,
-          poNumber: poNum,
-          supplierName: supplier,
-        });
+      const saved = await loadGrnQrRecord(record, (id) => api.getGrnDetail(id));
+      const labels = await api.getGrnMaterialLabels(saved.grn_id || saved.id);
+      if (!labels.length) {
+        toast.info("There are no saved material labels for this receipt.");
+        return;
       }
+      setHistoryQrLabels(await Promise.all(labels.map(async (label) => ({
+        type: label.type, title: label.title, qrId: label.qr_id, payload: label.payload,
+        materialCode: label.material_code, materialName: label.material_name || label.material_code,
+        quantity: label.quantity, uom: label.uom,
+        dataUrl: await QRCode.toDataURL(label.payload, { width: 320, margin: 4 }),
+      }))));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not load saved material labels.");
     }
+  }
 
-    if (labelsToPrint.length === 0) {
-      toast.info(`No batch allocations found for GRN ${grnNum}`);
-      return;
+  async function printStoredQr(payload: string) {
+    const win = window.open("", "_blank");
+    if (!win) { toast.error("Allow pop-ups to print the saved label."); return; }
+    win.opener = null;
+    try {
+      const image = await QRCode.toDataURL(payload, { width: 440, margin: 4 });
+      win.document.write(labelDocument([image]));
+      win.document.close();
+      await win.document.images[0]?.decode();
+      win.print();
+    } catch {
+      win.close();
+      toast.error("Could not print the saved QR label.");
     }
-
-    setHistoryQrLabels(labelsToPrint);
   }
 
   // Export GRN Records to CSV File
@@ -3596,353 +3386,12 @@ function GrnPageWorkflow() {
     link.href = url;
     link.setAttribute(
       "download",
-      `WMS_GRN_Records_Export_${new Date().toISOString().split("T")[0]}.csv`,
+      `WMS_GRN_Records_Export_${istDateKey()}.csv`,
     );
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     toast.success(`Exported ${listToExport.length} GRN records to CSV spreadsheet`);
-  }
-
-  function buildMaterialQrPayload(itemCode: string, batch?: BatchEntry, material?: GrnLineItem) {
-    const mat = material || materials.find((m) => m.item_code === itemCode);
-    const matIndex = mat ? materials.indexOf(mat) : -1;
-    const rowKey = mat && matIndex >= 0 ? grnMaterialKey(mat, matIndex) : itemCode;
-    const bList = materialBatches[rowKey] || materialBatches[itemCode] || [];
-    const b = batch ||
-      bList[0] || {
-        batch_number: `BATCH-${itemCode}-001`,
-        batch_quantity: mat?.good_quantity || 0,
-      };
-    const variantInfo = getMaterialVariantInfo(itemCode, mat?.variant_code);
-
-    const uom = mat?.uom || "BUNDLE";
-    const category = mat?.material_category || variantInfo.category || "Raw Materials";
-    const goodQty = mat?.good_quantity || b.batch_quantity || 0;
-    const dmgQty = mat?.damaged_quantity || 0;
-    const rejQty = mat?.rejected_quantity || 0;
-    const batchQty = b.batch_quantity !== undefined ? b.batch_quantity : goodQty;
-    const inspectionStatus = dmgQty > 0 || rejQty > 0 ? "PARTIAL" : "COMPLETED";
-
-    const contents = catalogSubMaterials(mat ? resolveGrnMaterialCode(mat) : itemCode).map((component) => {
-      if (typeof component === "string") return JSON.stringify({ name: component });
-      return JSON.stringify({
-        name: component.name,
-        code: component.code,
-        quantity_per_package: component.quantity,
-        uom: component.uom,
-      });
-    });
-    const basePayload = [
-      `GRN Number: ${header.grn_number || ""}`,
-      `Supplier: ${header.supplier_name || header.supplier_company_name || ""}`,
-      `Warehouse: ${header.warehouse_name || "Main Warehouse"}`,
-      `Dock: ${header.receiving_dock || "Not assigned"}`,
-      `Vehicle: ${header.vehicle_number || ""}`,
-      `Driver: ${header.driver_name || ""}`,
-      `Material Code: ${itemCode}`,
-      `Material Name: ${mat?.material_name || itemCode}`,
-      `Material Category: ${category}`,
-      `Material Variant Code: ${variantInfo.variant_code}`,
-      `Batch Number: ${b.batch_number}`,
-      `Size: ${variantInfo.size}`,
-      `Color: ${variantInfo.color}`,
-      `Grade: ${variantInfo.grade}`,
-      `UOM: ${uom}`,
-      `QA Status: ACCEPTED`,
-      `Inspection Status: ${inspectionStatus}`,
-      `Batch Quantity: ${batchQty} ${uom}`,
-    ].join("\n");
-    if (!contents.length) return basePayload;
-    const fullPayload = `${basePayload}\nSub-materials (per package):\n${contents.join("\n")}`;
-    // Large manifests need a lookup link so every batch still has a scannable QR.
-    if (new TextEncoder().encode(fullPayload).length <= 2200) return fullPayload;
-    if (grnId && typeof window !== "undefined") {
-      const url = new URL("/grn", window.location.origin);
-      url.search = new URLSearchParams({ tab: "wizard", page: "6", grn_id: grnId }).toString();
-      return url.toString();
-    }
-    return `${basePayload}\nSub-materials: see GRN batch label`;
-  }
-
-  // Page 6 QR Code Generation (Material-Wise) -> Encodes complete self-contained stock details
-  async function generateQrForMaterial(
-    itemCode: string,
-    batch?: BatchEntry,
-    material?: GrnLineItem,
-  ) {
-    const qrPayload = buildMaterialQrPayload(itemCode, batch, material);
-    try {
-      const url = await QRCode.toDataURL(qrPayload, {
-        margin: 2,
-        width: 500,
-        errorCorrectionLevel: "M",
-        color: {
-          dark: "#000000",
-          light: "#ffffff",
-        },
-      });
-      return url;
-    } catch (err) {
-      console.error("QR Code generation error:", err);
-      return "";
-    }
-  }
-
-  function printSingleQrLabel(
-    batchNumber: string,
-    itemCode: string,
-    qrId: string,
-    dataUrl: string,
-  ) {
-    const win = window.open("", "_blank", "width=500,height=550");
-    if (!win) {
-      toast.error("Please allow popups to print label");
-      return;
-    }
-    win.document.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>GRN Batch QR Label - ${batchNumber}</title>
-          <style>
-            body { font-family: 'Courier New', monospace, sans-serif; padding: 20px; text-align: center; background: #fff; }
-            .card { border: 2px solid #0f172a; border-radius: 16px; padding: 24px; max-width: 380px; margin: 0 auto; background: #ffffff; }
-            img { width: 260px; height: 260px; margin: 16px auto; display: block; }
-            h2 { margin: 8px 0 0; font-size: 20px; color: #0f172a; font-weight: 800; word-break: break-all; }
-            .header-tag { font-size: 10px; font-weight: 800; letter-spacing: 2px; text-transform: uppercase; color: #475569; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; }
-            @media print { body { padding: 0; } .card { box-shadow: none; } }
-          </style>
-        </head>
-        <body>
-          <div class="card">
-            <div class="header-tag">WMS GOODS RECEIVING BATCH LABEL</div>
-            <h2>${batchNumber}</h2>
-            ${dataUrl ? `<img src="${dataUrl}" alt="Material QR Code" />` : '<div style="height:260px;line-height:260px;font-weight:bold;">GENERATING QR...</div>'}
-          </div>
-          <script>
-            window.onload = () => { window.focus(); window.print(); };
-          </script>
-        </body>
-      </html>
-    `);
-    win.document.close();
-  }
-
-  function printAllPoQrLabels(targetItemCode?: string) {
-    const win = window.open("", "_blank", "width=950,height=950");
-    if (!win) {
-      toast.error("Please allow popups to print labels");
-      return;
-    }
-
-    const filteredMaterials = (
-      targetItemCode ? materials.filter((m) => m.item_code === targetItemCode) : materials
-    ).filter(
-      (m, index, list) => list.findIndex((item) => item.item_code === m.item_code) === index,
-    );
-
-    let labelsHtml = "";
-    for (const m of filteredMaterials) {
-      const materialIndex = materials.indexOf(m);
-      const rowKey = materialIndex >= 0 ? grnMaterialKey(m, materialIndex) : m.item_code;
-      const bList = materialBatches[rowKey] || materialBatches[m.item_code] || [];
-      const qrInfo = qrLabels[rowKey] || {
-        qr_id: `QR-MAT-${m.item_code}-${materialIndex + 1 || 1}`,
-        data_url: "",
-      };
-      const b = bList[0] || {
-        batch_number: `MATERIAL-${m.item_code}`,
-        batch_quantity: m.good_quantity,
-      };
-      {
-        labelsHtml += `
-          <div class="card">
-            <div class="header">WMS GOODS RECEIVING BATCH LABEL</div>
-            <h2>${b.batch_number}</h2>
-            ${qrInfo.data_url ? `<img src="${qrInfo.data_url}" alt="Material QR Code" />` : `<div style="height:220px;line-height:220px;font-weight:bold;">QR CODE</div>`}
-          </div>
-        `;
-      }
-    }
-
-    win.document.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>GRN Batch QR Labels - ${header.grn_number}</title>
-          <style>
-            body { font-family: monospace, sans-serif; padding: 20px; background: #fff; text-align: center; }
-            .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
-            .card { border: 2px solid #000; border-radius: 12px; padding: 16px; break-inside: avoid; background: #fff; text-align: center; }
-            .header { font-size: 11px; font-weight: bold; text-transform: uppercase; color: #555; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
-            h2 { margin: 8px 0 4px; font-size: 16px; color: #000; word-break: break-all; }
-            img { width: 220px; height: 220px; margin: 10px auto; display: block; }
-            @media print { body { padding: 0; } .card { margin-bottom: 12px; } }
-          </style>
-        </head>
-        <body>
-          <h3 style="margin-bottom: 15px;">WMS GOODS RECEIVING BATCH QR LABELS (${header.grn_number})</h3>
-          <div class="grid">${labelsHtml}</div>
-          <script>
-            window.onload = () => { window.focus(); window.print(); };
-          </script>
-        </body>
-      </html>
-    `);
-    win.document.close();
-  }
-
-  function printGenericQrLabel(label: {
-    type: "BATCH" | "QUARANTINE" | "TEMPLATE";
-    title: string;
-    qrId: string;
-    dataUrl: string;
-    materialCode: string;
-    materialName: string;
-    category?: string;
-    variantCode?: string;
-    size?: string;
-    color?: string;
-    grade?: string;
-    quantity?: number | string;
-    uom?: string;
-    grnNumber?: string;
-    poNumber?: string;
-    supplierName?: string;
-    warehouseName?: string;
-    statusText?: string;
-    damageReason?: string;
-  }) {
-    const win = window.open("", "_blank", "width=500,height=550");
-    if (!win) {
-      toast.error("Please allow popups to print label");
-      return;
-    }
-    const isQuarantine = label.type === "QUARANTINE";
-    const headerTag = isQuarantine
-      ? "WMS QUARANTINE DAMAGE LOT LABEL"
-      : label.type === "TEMPLATE"
-        ? "WMS MATERIAL MASTER TEMPLATE LABEL"
-        : "WMS GOODS RECEIVING BATCH LABEL";
-
-    win.document.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>${headerTag} - ${label.title}</title>
-          <style>
-            body { font-family: 'Courier New', monospace, sans-serif; padding: 20px; text-align: center; background: #fff; }
-            .card { border: 2px solid ${isQuarantine ? "#e11d48" : "#0f172a"}; border-radius: 16px; padding: 24px; max-width: 380px; margin: 0 auto; background: #ffffff; }
-            img { width: 260px; height: 260px; margin: 16px auto; display: block; }
-            h2 { margin: 8px 0 0; font-size: 20px; color: ${isQuarantine ? "#be123c" : "#0f172a"}; font-weight: 800; word-break: break-all; }
-            .header-tag { font-size: 10px; font-weight: 800; letter-spacing: 2px; text-transform: uppercase; color: #475569; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; }
-            @media print { body { padding: 0; } .card { box-shadow: none; } }
-          </style>
-        </head>
-        <body>
-          <div class="card">
-            <div class="header-tag">${headerTag}</div>
-            <h2>${label.title}</h2>
-            ${label.dataUrl ? `<img src="${label.dataUrl}" alt="Material QR Code" />` : '<div style="height:260px;line-height:260px;font-weight:bold;">GENERATING QR...</div>'}
-          </div>
-          <script>
-            window.onload = () => { window.focus(); window.print(); };
-          </script>
-        </body>
-      </html>
-    `);
-    win.document.close();
-  }
-
-  function printBulkQrLabels(
-    labels: Array<{
-      type: "BATCH" | "QUARANTINE" | "TEMPLATE";
-      title: string;
-      qrId: string;
-      dataUrl: string;
-      materialCode: string;
-      materialName: string;
-      category?: string;
-      quantity?: number | string;
-      uom?: string;
-      grnNumber?: string;
-      poNumber?: string;
-      supplierName?: string;
-    }>,
-  ) {
-    if (!labels || labels.length === 0) {
-      toast.info("No labels selected to print");
-      return;
-    }
-    const win = window.open("", "_blank", "width=950,height=950");
-    if (!win) {
-      toast.error("Please allow popups to print labels");
-      return;
-    }
-
-    let labelsHtml = "";
-    for (const label of labels) {
-      const isQuarantine = label.type === "QUARANTINE";
-      labelsHtml += `
-        <div class="card" style="${isQuarantine ? "border-color:#e11d48;" : ""}">
-          <div class="header" style="${isQuarantine ? "color:#e11d48;" : ""}">${isQuarantine ? "QUARANTINE DAMAGE LOT LABEL" : "WMS GOODS RECEIVING LABEL"}</div>
-          <h2>${label.title}</h2>
-          ${label.dataUrl ? `<img src="${label.dataUrl}" alt="Material QR Code" />` : `<div style="height:220px;line-height:220px;font-weight:bold;">QR CODE</div>`}
-        </div>
-      `;
-    }
-
-    win.document.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>WMS Bulk QR Labels Print (${labels.length} Labels)</title>
-          <style>
-            body { font-family: monospace, sans-serif; padding: 20px; background: #fff; text-align: center; }
-            .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
-            .card { border: 2px solid #000; border-radius: 12px; padding: 16px; break-inside: avoid; background: #fff; text-align: center; }
-            .header { font-size: 10px; font-weight: bold; text-transform: uppercase; color: #555; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
-            h2 { margin: 8px 0 4px; font-size: 16px; color: #000; word-break: break-all; }
-            img { width: 220px; height: 220px; margin: 10px auto; display: block; }
-            @media print { body { padding: 0; } .card { margin-bottom: 12px; } }
-          </style>
-        </head>
-        <body>
-          <h3 style="margin-bottom: 15px;">WMS QR LABELS DIRECTORY BATCH PRINT (${labels.length} LABELS)</h3>
-          <div class="grid">${labelsHtml}</div>
-          <script>
-            window.onload = () => { window.focus(); window.print(); };
-          </script>
-        </body>
-      </html>
-    `);
-    win.document.close();
-  }
-
-  function exportQrDirectoryCsv(qrItems: Array<any>) {
-    if (!qrItems || qrItems.length === 0) {
-      toast.info("No QR code labels found to export");
-      return;
-    }
-    let csv =
-      "Label Type,QR ID,Title / Batch / Lot,Material Code,Material Name,Category,Quantity,UOM,GRN Number,PO Number,Supplier,Warehouse,Status\n";
-    qrItems.forEach((r) => {
-      csv += `"${r.type || ""}","${r.qrId || ""}","${r.title || ""}","${r.materialCode || ""}","${r.materialName || ""}","${r.category || ""}","${r.quantity ?? ""}","${r.uom || ""}","${r.grnNumber || ""}","${r.poNumber || ""}","${r.supplierName || ""}","${r.warehouseName || ""}","${r.statusText || ""}"\n`;
-    });
-
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.setAttribute(
-      "download",
-      `WMS_QR_Labels_Directory_${new Date().toISOString().split("T")[0]}.csv`,
-    );
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    toast.success(`Exported ${qrItems.length} QR label records to CSV`);
   }
 
   function openDocumentInFullWindow(doc: UploadedDocument) {
@@ -3996,7 +3445,7 @@ function GrnPageWorkflow() {
         (m, idx) => `
       <tr>
         <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-family: monospace; text-align: center;">${idx + 1}</td>
-        <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 600;">${m.material_name} <span style="font-family: monospace; color: #64748b; font-size: 11px;">(${m.item_code})</span></td>
+        <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 600;">${m.material_name} <span style="font-family: monospace; color: #64748b; font-size: 11px;">(${displayMaterialCode(m.item_code)})</span></td>
         <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; text-align: right; font-family: monospace;">${m.po_quantity || m.good_quantity + m.damaged_quantity} ${m.uom}</td>
         <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #166534; font-weight: bold; font-family: monospace;">${m.good_quantity} ${m.uom}</td>
         <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; text-align: right; color: ${m.damaged_quantity > 0 ? "#991b1b" : "#64748b"}; font-weight: bold; font-family: monospace;">${m.damaged_quantity} ${m.uom}</td>
@@ -4063,7 +3512,7 @@ function GrnPageWorkflow() {
                 <div class="meta-row"><span class="meta-label">Warehouse:</span><span class="meta-val">${header.warehouse_name || "Main Warehouse"}</span></div>
                 <div class="meta-row"><span class="meta-label">Receiving Dock:</span><span class="meta-val">${header.receiving_dock || "Not assigned"}</span></div>
                 <div class="meta-row"><span class="meta-label">Vehicle No:</span><span class="meta-val">${header.vehicle_number || "KA-01-XX-0000"}</span></div>
-                <div class="meta-row"><span class="meta-label">Receipt Date:</span><span class="meta-val">${new Date().toLocaleDateString()}</span></div>
+                <div class="meta-row"><span class="meta-label">Receipt Date:</span><span class="meta-val">${formatIstDate(new Date())}</span></div>
               </div>
             </div>
 
@@ -4087,8 +3536,8 @@ function GrnPageWorkflow() {
             <div style="background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 12px 16px; font-size: 11px; margin-bottom: 20px; font-family: monospace; color: #475569;">
               <div><b>Attachment Name:</b> ${doc.file_name}</div>
               <div><b>Category:</b> ${doc.category}</div>
-              <div><b>Uploaded By:</b> ${loggedInUserName || "WMS Officer"} on ${new Date().toLocaleString()}</div>
-              <div><b>Digital Stamp:</b> WMS-VERIFIED-SECURE-DOC-${Math.random().toString(36).substring(2, 10).toUpperCase()}</div>
+              <div><b>Uploaded By:</b> ${loggedInUserName || "WMS Officer"} on ${formatIstDateTime(new Date())}</div>
+              <div><b>Digital Stamp:</b> WMS-VERIFIED-SECURE-DOC-${Math.random().toString().substring(2, 10).toUpperCase()}</div>
             </div>
 
             <div class="footer-signatures">
@@ -4115,335 +3564,61 @@ function GrnPageWorkflow() {
     win.document.close();
   }
 
-  // Scan / Read QR Code Handler -> Fetches from live DB & displays QRScanResultModal
   async function handleScanQrCode(scannedRaw: string) {
-    if (!scannedRaw || !scannedRaw.trim()) {
-      toast.error("Please provide or scan a QR code.");
-      return;
-    }
-    const cleanCode = scannedRaw.trim();
-    setScannedCodeValue(cleanCode);
+    if (!scannedRaw.trim()) { toast.error("Scan or enter an existing material QR."); return; }
+    setScannedCodeValue(scannedRaw);
     setIsScanningQr(true);
-
     try {
-      // 1. Live backend database lookup
-      const result = await api.lookupQrCode(cleanCode);
-      setScanResultData(result);
-      setIsScanResultModalOpen(true);
-      setEnlargedQr(null);
+      setScanResultData(await api.lookupQrCode(scannedRaw));
       setManualScanInputOpen(false);
-      toast.success("QR Code verified & stock details loaded.");
-    } catch (err: any) {
-      console.warn("Backend QR lookup fallback:", err);
-
-      // 2. Fallback to active wizard session if working on an unsaved draft in Page 6
-      const matchedWizardEntry = materials
-        .map((m, idx) => ({ material: m, idx, rowKey: grnMaterialKey(m, idx) }))
-        .find(
-          ({ material, rowKey }) =>
-            cleanCode.includes(material.item_code) ||
-            (qrLabels[rowKey] &&
-              (cleanCode.includes(qrLabels[rowKey].qr_id) ||
-                cleanCode.includes(material.item_code))),
-        );
-      const matchedDamageEntry = damageQrLabels.find(
-        (d) =>
-          cleanCode.includes(d.qr_code) ||
-          cleanCode.includes(d.damage_lot_number) ||
-          cleanCode.includes(d.item_code),
-      );
-
-      if (matchedDamageEntry) {
-        setScanResultData({
-          qr_id: matchedDamageEntry.qr_code,
-          grn_number: header.grn_number || "",
-          po_number: header.po_number || "",
-          material_code: matchedDamageEntry.item_code,
-          material_name: matchedDamageEntry.material_name,
-          variant_code: `${matchedDamageEntry.item_code}-V001`,
-          size: "Standard Specification",
-          color: "Standard",
-          grade: "Standard Industrial Grade",
-          uom: matchedDamageEntry.uom || "PCS",
-          supplier_code: "",
-          supplier_name: header.supplier_name || header.supplier_company_name || "",
-          receipt_date: new Date().toLocaleDateString("en-GB"),
-          warehouse_name: header.warehouse_name || "",
-          category: "Quarantine / Damaged Goods",
-          batch_number: matchedDamageEntry.damage_lot_number,
-          received_quantity: matchedDamageEntry.damaged_quantity,
-          accepted_quantity: 0,
-          damaged_quantity: matchedDamageEntry.damaged_quantity,
-          rejected_quantity: 0,
-          batch_quantity: matchedDamageEntry.damaged_quantity,
-          inspection_status: "PARTIAL",
-          stock_status: "QUARANTINED",
-          summary: `${matchedDamageEntry.damaged_quantity} ${matchedDamageEntry.uom} damaged and moved to quarantine.\nReason: ${matchedDamageEntry.reason}`,
-        });
-        setIsScanResultModalOpen(true);
-        setEnlargedQr(null);
-        setManualScanInputOpen(false);
-        toast.success("Quarantine QR Code verified & stock details loaded.");
-      } else if (matchedWizardEntry) {
-        const matchedWizardMaterial = matchedWizardEntry.material;
-        const bList =
-          materialBatches[matchedWizardEntry.rowKey] ||
-          materialBatches[matchedWizardMaterial.item_code] ||
-          [];
-        const b = bList[0] || {
-          batch_number: `BATCH-${matchedWizardMaterial.item_code}-001`,
-          batch_quantity: matchedWizardMaterial.good_quantity,
-        };
-        setScanResultData({
-          qr_id:
-            qrLabels[matchedWizardEntry.rowKey]?.qr_id ||
-            `QR-MAT-${matchedWizardMaterial.item_code}`,
-          grn_number: header.grn_number || "",
-          po_number: header.po_number || "",
-          material_code: matchedWizardMaterial.item_code,
-          material_name: matchedWizardMaterial.material_name,
-          variant_code: `${matchedWizardMaterial.item_code}-V001`,
-          size: "Standard Specification",
-          color: "Standard",
-          grade: "Standard Industrial Grade",
-          uom: matchedWizardMaterial.uom || "PCS",
-          supplier_code: "",
-          supplier_name: header.supplier_name || header.supplier_company_name || "",
-          receipt_date: new Date().toLocaleDateString("en-GB"),
-          warehouse_name: header.warehouse_name || "",
-          category: matchedWizardMaterial.material_category || "Raw Materials",
-          batch_number: b.batch_number,
-          received_quantity:
-            matchedWizardMaterial.po_quantity ||
-            matchedWizardMaterial.good_quantity + matchedWizardMaterial.damaged_quantity,
-          accepted_quantity: matchedWizardMaterial.good_quantity,
-          damaged_quantity: matchedWizardMaterial.damaged_quantity,
-          rejected_quantity: 0,
-          batch_quantity: b.batch_quantity,
-          inspection_status: matchedWizardMaterial.damaged_quantity > 0 ? "PARTIAL" : "COMPLETED",
-          stock_status: "AVAILABLE",
-          summary:
-            matchedWizardMaterial.damaged_quantity > 0
-              ? `${matchedWizardMaterial.good_quantity} ${matchedWizardMaterial.uom} accepted and moved to stock.\n${matchedWizardMaterial.damaged_quantity} ${matchedWizardMaterial.uom} damaged and moved to quarantine.`
-              : `${matchedWizardMaterial.good_quantity} ${matchedWizardMaterial.uom} accepted and moved to available stock.`,
-        });
-        setIsScanResultModalOpen(true);
-        setEnlargedQr(null);
-        setManualScanInputOpen(false);
-        toast.success("QR Code verified & stock details loaded.");
-      } else {
-        setEnlargedQr(null);
-        setManualScanInputOpen(false);
-        setQrNotFoundOpen(true);
-      }
+      setIsScanResultModalOpen(true);
+    } catch {
+      setManualScanInputOpen(false);
+      setQrNotFoundOpen(true);
     } finally {
       setIsScanningQr(false);
     }
   }
 
-  // Render QR Codes material-wise on Page 6 load & auto-sync when dependencies change
-  const [qrLabels, setQrLabels] = useState<
-    Record<string, { qr_id: string; data_url: string; payload: string }>
-  >({});
+  async function handleMaterialQrImageUpload(file?: File) {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      toast.error("Choose an image containing a Parent or Child QR.");
+      return;
+    }
+    try {
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      if (!context) throw new Error("Could not read the selected image.");
+      context.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+      const decoded = jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: "attemptBoth" });
+      if (!decoded?.data) throw new Error("No readable QR code found. Try a clearer, closer image.");
+      setManualScanText(decoded.data);
+      toast.success("QR image decoded. Select Verify & Scan to validate it.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to read the QR image.");
+    }
+  }
 
   useEffect(() => {
-    let active = true;
-
-    if (currentPage === 6 && grnId) {
-      void api
-        .getGrnDetail(grnId)
-        .then((detail: any) => {
-          if (!active || !Array.isArray(detail?.lines)) return;
-          setMaterialBatches((previous) => {
-            const next = { ...previous };
-            detail.lines.forEach((line: any, index: number) => {
-              const material = materials.find(
-                (item) =>
-                  item.grn_line_id === (line.grn_line_id || line.id) ||
-                  item.item_code === (line.item_code || line.material_code),
-              );
-              const key = material
-                ? grnMaterialKey(material, materials.indexOf(material))
-                : `${line.item_code || line.material_code}:${index}`;
-              const savedBatches = Array.isArray(line.batches) ? line.batches : [];
-              if (savedBatches.length > 0) {
-                next[key] = savedBatches.map((batch: any) => ({
-                  batch_id: batch.batch_id || batch.id,
-                  batch_number: batch.batch_number,
-                  batch_quantity: Number(batch.batch_quantity || 0),
-                }));
-              }
-            });
-            return JSON.stringify(next) === JSON.stringify(previous) ? previous : next;
-          });
-        })
-        .catch(() => undefined);
-    }
-
-    // Ensure EVERY material line item has batches compulsory
-    const effectiveBatches: Record<string, BatchEntry[]> = { ...materialBatches };
-    let updated = false;
-
-    materials.forEach((m, idx) => {
-      const rowKey = grnMaterialKey(m, idx);
-      const materialCode = resolveGrnMaterialCode(m) || "ITEM";
-      const appQty = Number(
-        qualityApproved[rowKey] !== undefined ? qualityApproved[rowKey] : (m.good_quantity ?? 0),
-      );
-      const existing = effectiveBatches[rowKey] || effectiveBatches[m.item_code] || effectiveBatches[materialCode];
-      if (!existing || existing.length === 0) {
-        effectiveBatches[rowKey] = [
-          { batch_number: `BATCH-${materialCode}-001`, batch_quantity: appQty },
-        ];
-        updated = true;
-      } else if (existing.some((batch) => String(batch.batch_number || "").includes("undefined"))) {
-        effectiveBatches[rowKey] = existing.map((batch, batchIndex) => ({
-          ...batch,
-          batch_number: `BATCH-${materialCode}-${String(batchIndex + 1).padStart(3, "0")}`,
-        }));
-        updated = true;
-      } else if (appQty === 0 && existing.length > 0 && (existing[0]?.batch_quantity ?? 0) > 0) {
-        effectiveBatches[rowKey] = existing.map((b) => ({ ...b, batch_quantity: 0 }));
-        updated = true;
+    if (currentPage !== 4) return;
+    setMaterialBatches((previous) => {
+      let next = previous;
+      for (const [index, material] of materials.entries()) {
+        const rowKey = grnMaterialKey(material, index);
+        const quantity = Number(qualityApproved[rowKey] ?? material.good_quantity ?? 0);
+        if (quantity > 0 && !next[rowKey] && !next[material.item_code]) {
+          next = { ...next, [rowKey]: [{ batch_number: "", batch_quantity: quantity }] };
+        }
       }
+      return next;
     });
-
-    if (updated) {
-      setMaterialBatches(effectiveBatches);
-    }
-
-    if (currentPage === 6 || active) {
-      void (async () => {
-        const generated: Record<string, { qr_id: string; data_url: string; payload: string }> = {};
-        for (const [idx, m] of materials.entries()) {
-          if (currentPage === 6 && !packageCatalogReady) continue;
-          if ((m.good_quantity || 0) <= 0) continue;
-          const rowKey = grnMaterialKey(m, idx);
-          const code = m.item_code;
-          if (generated[rowKey]) continue;
-
-          const bList = effectiveBatches[rowKey] || effectiveBatches[code] || [];
-          for (const b of bList) {
-            if (!b.batch_number || Number(b.batch_quantity || 0) <= 0) continue;
-            const batchKey = `${rowKey}:${b.batch_number}`;
-            const qrId = `QR-MAT-${code}-${b.batch_number}`;
-            const url = await generateQrForMaterial(code, b, m);
-            const payload = buildMaterialQrPayload(code, b, m);
-            generated[batchKey] = { qr_id: qrId, data_url: url, payload };
-          }
-        }
-
-        const damageGenerated: DamageQrEntry[] = [];
-        const damagedLines = materials.filter(
-          (m) => (m.damaged_quantity || 0) > 0 || (m.rejected_quantity || 0) > 0,
-        );
-
-        for (const m of damagedLines) {
-          const exceptionTypes = [
-            { key: "DAMAGED", quantity: Number(m.damaged_quantity || 0), reason: m.damage_reason },
-            {
-              key: "REJECTED",
-              quantity: Number(m.rejected_quantity || 0),
-              reason: m.rejected_reason,
-            },
-            { key: "QC_HOLD", quantity: Number(m.held_quantity || 0), reason: m.held_reason },
-          ].filter((entry) => entry.quantity > 0);
-          if (!grnId || ["undefined", "null"].includes(String(grnId).toLowerCase())) continue;
-          for (const entry of exceptionTypes) {
-            const exceptionMaterial = { ...m, damaged_quantity: entry.quantity };
-            const reasonText = entry.reason || "No reason recorded";
-            const lotKey = `${header.grn_number || grnId}-${m.item_code}-${entry.key}`;
-            const payload = buildDamageQrPayload(
-              exceptionMaterial,
-              reasonText,
-              entry.key as "DAMAGED" | "REJECTED" | "QC_HOLD",
-            );
-            const dataUrl = await QRCode.toDataURL(payload, {
-              margin: 2,
-              width: 500,
-              errorCorrectionLevel: "M",
-            });
-            damageGenerated.push({
-              damage_lot_id: `dmg_lot_${lotKey}`,
-              damage_lot_number: `DMG-LOT-${lotKey}`,
-              item_code: m.item_code,
-              material_name: m.material_name,
-              damaged_quantity: entry.quantity,
-              uom: m.uom || "PCS",
-              reason: reasonText,
-              qa_status: entry.key,
-              quarantine_location: "QUARANTINE-ZONE-A",
-              status: entry.key,
-              exception_type: entry.key,
-              quantity_label:
-                entry.key === "REJECTED"
-                  ? "Rejected Qty"
-                  : entry.key === "QC_HOLD"
-                    ? "Held Qty"
-                    : "Damaged Qty",
-              qr_id: `dmg_qr_${lotKey}`,
-              qr_code: `DMG-${lotKey}`,
-              qr_payload: payload,
-              qr_data_url: dataUrl,
-            });
-          }
-        }
-
-        if (grnId && !["undefined", "null"].includes(String(grnId).toLowerCase())) {
-          try {
-            const savedDamageLots = await api.generateDamageQrs(grnId);
-            if (false && Array.isArray(savedDamageLots) && savedDamageLots.length > 0) {
-              damageGenerated.splice(
-                0,
-                damageGenerated.length,
-                ...savedDamageLots.map((lot: any) => ({
-                  damage_lot_id: lot.damage_lot_id,
-                  damage_lot_number: lot.damage_lot_number,
-                  item_code: lot.qr?.item_code || lot.item_code,
-                  material_name:
-                    materials.find((item) => item.grn_line_id === lot.grn_line_id)?.material_name ||
-                    "Material",
-                  damaged_quantity: Number(lot.damaged_quantity || 0),
-                  uom: lot.uom || "PCS",
-                  reason: lot.reason || "",
-                  qa_status: lot.qa_status || "REJECTED / DAMAGED",
-                  quarantine_location: lot.quarantine_location || "",
-                  status: lot.status || "DAMAGED",
-                  qr_id: lot.qr?.qr_id || lot.damage_lot_id,
-                  qr_code: lot.qr?.qr_code || lot.damage_lot_number,
-                  qr_payload: lot.qr?.qr_payload || "",
-                  qr_data_url: "",
-                })),
-              );
-            }
-          } catch (error) {
-            console.warn("Could not refresh saved damage lots:", error);
-          }
-        }
-
-        if (active) {
-          setQrLabels(generated);
-          setDamageQrLabels(damageGenerated);
-        }
-      })();
-    }
-    return () => {
-      active = false;
-    };
-  }, [
-    currentPage,
-    materialBatches,
-    header.grn_number,
-    header.po_number,
-    header.supplier_name,
-    header.warehouse_name,
-    materials,
-    damagePhotos,
-    qualityApproved,
-    packageCatalog,
-    packageCatalogReady,
-    grnId,
-  ]);
+  }, [currentPage, materials, qualityApproved]);
 
   const selectedReconciliation = useMemo(() => {
     const lines = selectedGrnDetail?.lines?.length
@@ -4592,17 +3767,15 @@ function GrnPageWorkflow() {
           const healthPercent =
             totalLines > 0 ? Number(((inspectedLines / totalLines) * 100).toFixed(1)) : 100;
 
-          const dayKey = (date: Date) => `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
           const chartDays = Array.from({ length: 7 }, (_, index) => {
-            const date = new Date();
-            date.setDate(date.getDate() - 6 + index);
-            return { key: dayKey(date), label: date.toLocaleDateString([], { day: "numeric", month: "short" }) };
+            const date = shiftIstDay(new Date(), index - 6);
+            return { key: istDateKey(date), label: formatIstDate(date, { day: "numeric", month: "short" }) };
           });
           const chartFor = (weight: (record: any) => number) => chartDays.map((day) => ({
             label: day.label,
             value: grnRecords.reduce((count, record) => {
-              const date = new Date(record.receipt_date || record.created_at || "");
-              return !Number.isNaN(date.getTime()) && dayKey(date) === day.key ? count + weight(record) : count;
+              const date = parseWareHubDate(record.receipt_date || record.created_at);
+              return !Number.isNaN(date.getTime()) && istDateKey(date) === day.key ? count + weight(record) : count;
             }, 0),
           }));
           const grnKpiCharts = {
@@ -4766,8 +3939,8 @@ function GrnPageWorkflow() {
                                         size="sm"
                                         variant="outline"
                                         className="rounded-lg text-xs h-7 font-semibold shrink-0"
-                                        onClick={() => {
-                                          void handleViewGrnDetail(r);
+                                        onClick={(event) => {
+                                          void handleViewGrnDetail(r, event.currentTarget);
                                         }}
                                       >
                                         <FileText className="mr-1 size-3.5 text-primary" /> Details
@@ -5018,7 +4191,7 @@ function GrnPageWorkflow() {
                                 size="sm"
                                 variant="outline"
                                 className="rounded-xl text-xs font-semibold border-primary/40 text-primary hover:bg-primary-soft"
-                                onClick={() => void handleViewGrnDetail(r)}
+                                onClick={(event) => void handleViewGrnDetail(r, event.currentTarget)}
                               >
                                 <FileText className="mr-1.5 size-3.5" /> View all details
                               </Button>
@@ -5558,19 +4731,19 @@ function GrnPageWorkflow() {
                                         key={mat.code || mat.material_code}
                                         value={mat.code || mat.material_code}
                                       >
-                                        {mat.name || mat.material_name} (
-                                        {mat.code || mat.material_code})
+                                        {displayMaterialCode(mat.name || mat.material_name)} (
+                                        {displayMaterialCode(mat.code || mat.material_code)})
                                       </option>
                                     ))
                                   ) : (
                                     <option value={m.item_code}>
-                                      {m.material_name} ({m.item_code})
+                                      {displayMaterialCode(m.material_name)} ({displayMaterialCode(m.item_code)})
                                     </option>
                                   )}
                                 </select>
                               </td>
                               <td className="px-4 py-3 font-mono text-xs text-primary font-bold">
-                                {m.item_code}
+                                {displayMaterialCode(m.item_code)}
                               </td>
                               <td className="px-4 py-3 text-xs text-muted-foreground font-medium">
                                 {m.material_category || "Raw Materials"}
@@ -5666,11 +4839,11 @@ function GrnPageWorkflow() {
                           <tr key={grnMaterialKey(m, idx)} className="hover:bg-muted/20">
                             <td className="px-4 py-3 font-bold text-foreground">
                               <div className="text-base leading-relaxed">
-                                {m.item_code || m.material_code} —{" "}
-                                {m.material_name ||
+                                {displayMaterialCode(m.item_code || m.material_code)} —{" "}
+                                {displayMaterialCode(m.material_name ||
                                   m.materialName ||
                                   m.material_description ||
-                                  "Material"}
+                                  "Material")}
                               </div>
                               <span className="text-xs leading-relaxed text-emerald-600 font-medium block mt-1">
                                 Category: {m.material_category || "General"}
@@ -5937,7 +5110,7 @@ function GrnPageWorkflow() {
                         return (
                           <tr key={grnMaterialKey(m, idx)} className="hover:bg-muted/20">
                             <td className="px-4 py-3 font-bold text-foreground">
-                              <div>{m.material_name}</div>
+                              <div>{displayMaterialCode(m.material_name)}</div>
                               <span className="font-mono text-xs text-primary font-normal">
                                 {resolveGrnMaterialCode(m) || "—"}
                               </span>
@@ -6053,16 +5226,22 @@ function GrnPageWorkflow() {
                 if (!components.length) return null;
                 const key = grnMaterialKey(material, index);
                 const entries = packageRejections[key] ?? [];
+                const linkedEntries = entries.map((entry) => {
+                  const child = components.find((component) =>
+                    component.qr_payload === entry.qr_payload || component.name === entry.name,
+                  );
+                  return child ? { ...entry, code: child.code, qr_payload: child.qr_payload } : entry;
+                });
                 const count = Number(material.received_quantity);
                 return (
                   <fieldset key={key} disabled={busyAction} className="space-y-3 rounded-xl border p-4">
-                    <legend className="px-1 font-semibold">{material.material_name} — Sub-material acceptance checklist</legend>
+                    <legend className="px-1 font-semibold">{displayMaterialCode(material.material_name)} — Sub-material acceptance checklist</legend>
                     {Number.isSafeInteger(count) && count > 0 ? (
                       <>
                         <p className="text-sm text-muted-foreground">
-                          Select a package and leave accepted items checked. Uncheck any rejected item and add a remark and photo. A package with any rejected item counts as one damaged package.
+                          Select a package and leave accepted items checked. Uncheck a damaged component, then add its remark and photo. Damage is recorded against that Child QR; the received DG/AE package remains accepted for putaway.
                         </p>
-                        <PackageDamageChecklist count={count} components={components} entries={entries}
+                        <PackageDamageChecklist count={count} components={components} entries={linkedEntries}
                           onChange={(updated) => updatePackageChecklist(material, index, updated)}
                         />
                         {entries.length === 0 && (
@@ -6087,7 +5266,7 @@ function GrnPageWorkflow() {
                   return (packageRejections[rowKey] ?? []).map((entry) => (
                     <div key={`${rowKey}:${entry.package_number}:${entry.code}`} className="flex flex-wrap items-start justify-between gap-3 rounded-xl border p-3">
                       <div className="space-y-1 text-sm">
-                        <p className="font-semibold">{material.material_name} · Package {entry.package_number}</p>
+                        <p className="font-semibold">{displayMaterialCode(material.material_name)} · Package {entry.package_number}</p>
                         <p>{entry.name} ({entry.code})</p>
                         <p className="whitespace-pre-wrap text-muted-foreground">{entry.remark.trim() || "Remark required"}</p>
                       </div>
@@ -6128,10 +5307,10 @@ function GrnPageWorkflow() {
 
                             <td className="px-4 py-3 font-bold text-foreground">
                               {resolveGrnMaterialCode(m) || "—"} —{" "}
-                              {m.material_name ||
+                              {displayMaterialCode(m.material_name ||
                                 m.materialName ||
                                 m.material_description ||
-                                "Material"}
+                                "Material")}
                             </td>
 
                             <td className="px-4 py-3 text-right font-bold text-rose-600">
@@ -6216,7 +5395,8 @@ function GrnPageWorkflow() {
                     </thead>
                     <tbody className="divide-y">
                       {materials.flatMap((m, idx) => {
-                        const packageDamage = hasPackageChecklist(m, idx) && Number(m.damaged_quantity || 0) > 0;
+                        const componentDamageEntries = packageRejections[grnMaterialKey(m, idx)] ?? [];
+                        const packageDamage = hasPackageChecklist(m, idx) && componentDamageEntries.length > 0;
                         const rows = [
                           {
                             kind: "Damaged",
@@ -6236,11 +5416,11 @@ function GrnPageWorkflow() {
                         ].filter((row) => row.qty > 0);
                         const packageRow = packageDamage ? (
                           <tr key={`${grnMaterialKey(m, idx)}-package-damage`}>
-                            <td className="px-4 py-3 font-semibold">{m.material_name}</td>
-                            <td className="px-4 py-3 font-semibold">Damaged packages</td>
-                            <td className="px-4 py-3 text-right font-bold">{m.damaged_quantity}</td>
+                            <td className="px-4 py-3 font-semibold">{displayMaterialCode(m.material_name)}</td>
+                            <td className="px-4 py-3 font-semibold">Damaged components</td>
+                            <td className="px-4 py-3 text-right font-bold">{componentDamageEntries.length}</td>
                             <td className="px-4 py-3 whitespace-pre-wrap text-sm">
-                              {(packageRejections[grnMaterialKey(m, idx)] ?? []).map((entry) =>
+                              {componentDamageEntries.map((entry) =>
                                 `Package ${entry.package_number}, ${entry.name}: ${entry.remark.trim() || "Remark required"}`,
                               ).join("\n") || "Complete the sub-material checklist"}
                             </td>
@@ -6249,7 +5429,7 @@ function GrnPageWorkflow() {
                         return [packageRow, ...rows.map((row) => (
                           <tr key={`${grnMaterialKey(m, idx)}-${row.kind}`}>
                             <td className="px-4 py-3 font-semibold">
-                              {resolveGrnMaterialCode(m) || "—"} — {m.material_name}
+                              {resolveGrnMaterialCode(m) || "—"} — {displayMaterialCode(m.material_name)}
                             </td>
                             <td className="px-4 py-3 font-semibold">{row.kind}</td>
                             <td className="px-4 py-3 text-right font-bold">
@@ -6309,186 +5489,8 @@ function GrnPageWorkflow() {
             </Card>
           )}
 
-          {/* PAGE 4 – BATCH CREATION */}
+          {/* PAGE 4 ? DOCUMENTS */}
           {currentPage === 4 && (
-            <Card className="rounded-xl p-4 space-y-4 shadow-sm">
-              <div className="border-b pb-4">
-                <h3 className="font-bold text-foreground text-base">Lot & Batch Creation<InformationTooltip help="batch" /></h3>
-                <p className="text-xs text-muted-foreground">
-                  Divide Quality-Approved materials into batches.{" "}
-                  <b>Rule: Total Batch Quantity MUST equal Quality-Approved Quantity.</b>
-                </p>
-              </div>
-
-              {!allBatchesValid && (
-                <div className="rounded-xl border border-rose-300 bg-rose-50 p-4 text-xs text-rose-800 font-bold flex items-center gap-2">
-                  <AlertTriangle className="size-5 shrink-0" />
-                  <span>
-                    Batch Quantity Mismatch! The sum of batch quantities for each material must
-                    strictly match the Quality-Approved Quantity before proceeding.
-                  </span>
-                </div>
-              )}
-
-              <div className="space-y-5">
-                {materials.map((m, idx) => {
-                  const rowKey = grnMaterialKey(m, idx);
-                  const { appQty, totalBatchQty, isValid } = getBatchValidation(m, idx);
-                  const batches = materialBatches[rowKey] || materialBatches[m.item_code] || [];
-
-                  return (
-                    <Card
-                      key={grnMaterialKey(m, idx)}
-                      className={`rounded-xl p-4 border ${isValid ? "border-emerald-300 bg-emerald-50/20" : "border-rose-300 bg-rose-50/20"}`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-3 mb-3 border-b pb-2">
-                        <div className="flex items-center flex-wrap gap-4">
-                          <div>
-                            <span className="font-bold text-foreground">{m.material_name}</span>
-                            <span className="ml-2 font-mono text-xs text-primary font-bold">
-                              ({m.item_code})
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2 bg-background/50 px-3 py-1.5 rounded-lg border">
-                            <span className="text-xs font-semibold text-muted-foreground whitespace-nowrap">
-                              No. of Batches:
-                            </span>
-                            <Input
-                              type="number"
-                              min="1"
-                              placeholder="1"
-                              className="w-16 h-7 text-xs rounded border-border text-center font-bold"
-                              value={batches.length === 0 ? "" : batches.length}
-                              onChange={(e) => {
-                                const valStr = e.target.value;
-                                if (valStr === "") {
-                                  setMaterialBatches((prev) => ({ ...prev, [rowKey]: [] }));
-                                  return;
-                                }
-                                const num = parseInt(valStr, 10);
-                                if (!isNaN(num) && num > 0) {
-                                  const isFloat = appQty % 1 !== 0;
-                                  let newBatches = [];
-                                  if (isFloat) {
-                                    const baseQty = Number((appQty / num).toFixed(2));
-                                    let sum = 0;
-                                    for (let i = 0; i < num - 1; i++) {
-                                      newBatches.push({
-                                        batch_number: `BATCH-${m.item_code}-${(i + 1).toString().padStart(3, "0")}`,
-                                        batch_quantity: baseQty,
-                                      });
-                                      sum += baseQty;
-                                    }
-                                    newBatches.push({
-                                      batch_number: `BATCH-${m.item_code}-${num.toString().padStart(3, "0")}`,
-                                      batch_quantity: Number((appQty - sum).toFixed(2)),
-                                    });
-                                  } else {
-                                    const baseQty = Math.floor(appQty / num);
-                                    const remainder = appQty % num;
-                                    for (let i = 0; i < num; i++) {
-                                      newBatches.push({
-                                        batch_number: `BATCH-${m.item_code}-${(i + 1).toString().padStart(3, "0")}`,
-                                        batch_quantity:
-                                          i === num - 1 ? baseQty + remainder : baseQty,
-                                      });
-                                    }
-                                  }
-                                  setMaterialBatches((prev) => ({ ...prev, [rowKey]: newBatches }));
-                                }
-                              }}
-                            />
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-4 text-xs font-semibold">
-                          <span>
-                            Quality-Approved Qty: <b className="text-emerald-700">{appQty}</b>{" "}
-                            {m.uom}
-                          </span>
-                          <span>
-                            Total Batch Qty:{" "}
-                            <b className={isValid ? "text-emerald-700" : "text-rose-700"}>
-                              {totalBatchQty}
-                            </b>{" "}
-                            {m.uom}
-                          </span>
-                          <span
-                            className={`px-2 py-0.5 rounded text-[11px] font-bold ${isValid ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800"}`}
-                          >
-                            {isValid ? "VALID ✓" : "MISMATCH ✗"}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="space-y-2">
-                        {batches.map((b, bIdx) => (
-                          <div
-                            key={b.batch_number || `batch_${m.item_code}_${bIdx}`}
-                            className="flex items-center gap-3"
-                          >
-                            <span className="text-xs font-mono font-bold text-muted-foreground w-24">
-                              Batch #{bIdx + 1}
-                            </span>
-                            <Input
-                              placeholder="BATCH-001"
-                              value={b.batch_number}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setMaterialBatches((prev) => {
-                                  const list = [...(prev[rowKey] || prev[m.item_code] || [])];
-                                  if (list[bIdx]) {
-                                    list[bIdx] = { ...list[bIdx], batch_number: val };
-                                  }
-                                  return { ...prev, [rowKey]: list };
-                                });
-                              }}
-                              className="w-64 font-mono text-xs rounded-xl"
-                              title={b.batch_number}
-                            />
-                            <Input
-                              type="number"
-                              placeholder="0"
-                              value={b.batch_quantity === 0 ? "" : (b.batch_quantity ?? "")}
-                              onChange={(e) => {
-                                const val = e.target.value === "" ? 0 : Number(e.target.value);
-                                setMaterialBatches((prev) => {
-                                  const list = [...(prev[rowKey] || prev[m.item_code] || [])];
-                                  if (list[bIdx]) {
-                                    list[bIdx] = { ...list[bIdx], batch_quantity: val };
-                                  }
-                                  return { ...prev, [rowKey]: list };
-                                });
-                              }}
-                              className="w-32 text-right font-bold rounded-xl"
-                            />
-                            <span className="text-xs text-muted-foreground font-medium">
-                              {m.uom}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </Card>
-                  );
-                })}
-              </div>
-
-              <div className="flex justify-between pt-4 border-t">
-                <Button variant="outline" className="rounded-xl" onClick={() => handleStepClick(3)}>
-                  <ArrowLeft className="mr-2 size-4" /> Back
-                </Button>
-                <Button
-                  onClick={() => void handleProceedFromPage4()}
-                  disabled={!allBatchesValid || busyAction}
-                  className="rounded-xl font-bold px-6"
-                >
-                  Next <ArrowRight className="ml-2 size-4" />
-                </Button>
-              </div>
-            </Card>
-          )}
-
-          {/* PAGE 5 – DOCUMENT COMPLIANCE & ATTACHMENTS REPOSITORY */}
-          {currentPage === 5 && (
             <Card className="rounded-xl p-4 space-y-4 shadow-sm">
               <div className="flex flex-wrap items-center justify-between border-b pb-4 gap-3">
                 <div>
@@ -6502,6 +5504,8 @@ function GrnPageWorkflow() {
                   </p>
                 </div>
               </div>
+
+              {header.asn_number.trim() && <AsnDocuments reference={header.asn_number.trim()} />}
 
               {/* INLINE CUSTOM DOCUMENT CATEGORY CREATION FORM */}
               {false && showAddCustomTypeInput && (
@@ -6815,7 +5819,7 @@ function GrnPageWorkflow() {
               </div>
 
               <div className="flex justify-between pt-4 border-t">
-                <Button variant="outline" className="rounded-xl" onClick={() => handleStepClick(4)}>
+                <Button variant="outline" className="rounded-xl" onClick={() => handleStepClick(3)}>
                   <ArrowLeft className="mr-2 size-4" />Back
                 </Button>
                 <Button
@@ -6825,547 +5829,41 @@ function GrnPageWorkflow() {
                       (d) => isPersistedDocument(d) && d.category.toLowerCase().includes("asn"),
                     )
                   }
-                  onClick={() => void handleProceedFromPage5()}
+                  onClick={() => void handlePostGrn()}
                   className="rounded-xl font-bold px-6"
                 >
-                  Next <ArrowRight className="ml-2 size-4" />
+                  {busyAction ? "Posting GRN..." : "Complete & Post Goods Receiving"}
                 </Button>
               </div>
             </Card>
           )}
 
-          {/* PAGE 6 – QR CODE GENERATION */}
-          {currentPage === 6 && (
-            <Card className="rounded-xl p-4 space-y-4 shadow-sm">
-              <div className="border-b pb-4">
-                <h3 className="font-bold text-foreground text-base">
-                  Batch-wise QR Code Generation
-                <InformationTooltip help="batch" /></h3>
-              </div>
-
-              <div className="hidden flex flex-wrap items-center justify-between gap-3 bg-muted/20 p-4 rounded-xl border">
-                <div className="flex-1 min-w-[280px]">
-                  <label className="text-xs font-bold text-foreground mb-1 block">
-                    Filter Material / View Option
-                  </label>
-                  <select
-                    value={selectedQrMaterialCode}
-                    onChange={(e) => setSelectedQrMaterialCode(e.target.value)}
-                    className="w-full rounded-xl border bg-background px-3 py-2 text-sm font-bold text-primary"
-                  >
-                    <option value="ALL">
-                      📦 All Materials in PO ({materials.length} Materials)
-                    </option>
-                    {materials.map((m, idx) => (
-                      <option key={grnMaterialKey(m, idx)} value={m.item_code}>
-                        {m.item_code} – {m.material_name} ({m.material_category || "General"})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    onClick={() => printAllPoQrLabels()}
-                    className="rounded-xl font-bold bg-primary text-white shadow-sm"
-                  >
-                    <Printer className="mr-2 size-4" /> Print All PO Batch QR Labels
-                  </Button>
-                </div>
-              </div>
-
-              {/* Material-wise Batch QR Labels Grid (Good Stock) */}
-              <div className="space-y-8">
-                {(() => {
-                  const goodMaterials =
-                    selectedQrMaterialCode === "ALL"
-                      ? materials.filter(
-                          (m, index, list) =>
-                            (m.good_quantity || 0) > 0 &&
-                            list.findIndex((item) => item.item_code === m.item_code) === index,
-                        )
-                      : materials.filter(
-                          (m, index, list) =>
-                            m.item_code === selectedQrMaterialCode &&
-                            (m.good_quantity || 0) > 0 &&
-                            list.findIndex((item) => item.item_code === m.item_code) === index,
-                        );
-                  if (goodMaterials.length === 0) {
-                    return (
-                      <div className="p-4 rounded-xl border border-blue-200 bg-blue-50/50 text-center text-xs text-blue-800 font-medium">
-                        No Good Quantity stock recorded for QR generation (Good Quantity = 0).
-                      </div>
-                    );
-                  }
-                  return goodMaterials.map((mat, matIdx) => {
-                    const materialIndex = materials.indexOf(mat);
-                    const rowKey =
-                      materialIndex >= 0
-                        ? grnMaterialKey(mat, materialIndex)
-                        : grnMaterialKey(mat, matIdx);
-                    const matBatches = materialBatches[rowKey] || materialBatches[mat.item_code];
-                    const bList =
-                      matBatches && matBatches.length > 0
-                        ? matBatches.filter((b) => (b.batch_quantity || 0) > 0)
-                        : [];
-                    return (
-                      <div key={rowKey} className="space-y-4 rounded-2xl border p-4 bg-muted/10">
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="grid size-6 place-items-center rounded-full bg-primary text-primary-foreground font-mono text-xs font-bold">
-                                {matIdx + 1}
-                              </span>
-                              <h4 className="font-bold text-base text-foreground">
-                                {mat.material_name}{" "}
-                                <span className="font-mono text-xs text-primary bg-primary/10 px-2 py-0.5 rounded-full border border-primary/20">
-                                  {mat.item_code}
-                                </span>
-                              </h4>
-                            </div>
-                            <p className="text-xs text-muted-foreground mt-0.5">
-                              Category: <b>{mat.material_category || "General"}</b> | Total Batches:{" "}
-                              <b>{bList.length}</b> | UOM: <b>{mat.uom}</b> | Approved Qty:{" "}
-                              <b>
-                                {mat.good_quantity} {mat.uom}
-                              </b>
-                            </p>
-                          </div>
-                        </div>
-
-                        {bList.length === 0 ? (
-                          <p className="text-xs text-muted-foreground italic p-4 text-center">
-                            No batches created for this material yet.
-                          </p>
-                        ) : (
-                          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                            {bList.map((b, idx) => {
-                              const qrInfo = qrLabels[`${rowKey}:${b.batch_number}`] || {
-                                qr_id: `QR-MAT-${mat.item_code}-${b.batch_number}`,
-                                data_url: "",
-                                payload: buildMaterialQrPayload(mat.item_code, b, mat),
-                              };
-
-                              return (
-                                <Card
-                                  key={b.batch_number}
-                                  className="grn-batch-label rounded-xl p-5 border text-center gap-4 bg-white text-foreground shadow-sm relative overflow-hidden group"
-                                >
-                                  <div className="border-b pb-2 text-left">
-                                    <span className="text-[10px] font-bold uppercase tracking-widest text-gray-500">
-                                      GRN Batch Label
-                                    </span>
-                                    <h4 className="mt-1 break-words font-mono text-sm font-semibold leading-relaxed text-foreground">
-                                      {b.batch_number}
-                                    </h4>
-                                  </div>
-
-                                  <div className="relative flex justify-center py-1">
-                                    {qrInfo.data_url ? (
-                                      <div className="relative inline-block rounded-2xl border border-gray-200 bg-white p-2 shadow-sm">
-                                        <img
-                                          src={qrInfo.data_url}
-                                          alt="Material QR Code"
-                                          className="size-48 max-w-full object-contain mx-auto"
-                                        />
-                                      </div>
-                                    ) : (
-                                      <div className="grid size-48 place-items-center bg-gray-100 mx-auto rounded-2xl border border-dashed border-gray-300">
-                                        {!packageCatalogError && <Loader2 className="size-8 animate-spin text-primary" />}
-                                        <span className="text-xs text-gray-500">
-                                          {packageCatalogError ? "QR unavailable" : "Generating QR..."}
-                                        </span>
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  <dl className="grid grid-cols-[100px_minmax(0,1fr)] gap-x-3 gap-y-2 border-t pt-3 text-left text-xs leading-relaxed">
-                                    <dt className="text-muted-foreground">GRN number</dt><dd className="break-words font-mono font-semibold">{header.grn_number || "Assigning GRN number..."}</dd>
-                                    <dt className="text-muted-foreground">Material</dt><dd className="break-words font-medium">{mat.item_code} ({mat.material_name})</dd>
-                                    <dt className="text-muted-foreground">Category</dt><dd className="break-words">{mat.material_category || "General"}</dd>
-                                    <dt className="text-muted-foreground">Batch quantity</dt><dd className="font-semibold tabular-nums">{b.batch_quantity} {mat.uom}</dd>
-                                  </dl>
-
-                                  {catalogSubMaterials(resolveGrnMaterialCode(mat)).length > 0 && (
-                                    <div className="space-y-2 border-t pt-3 text-left text-xs">
-                                      <h5 className="font-semibold">Sub-materials per package</h5>
-                                      <ul className="divide-y rounded-lg border">
-                                        {catalogSubMaterials(resolveGrnMaterialCode(mat)).map((component) => {
-                                          const item = typeof component === "string" ? { name: component } : component;
-                                          return (
-                                            <li key={item.name} className="flex flex-wrap justify-between gap-x-2 gap-y-1 px-2 py-2">
-                                              <div className="min-w-0 break-words">
-                                                <p className="font-medium">{item.name}</p>
-                                                {"code" in item && item.code && <p className="font-mono text-muted-foreground">{item.code}</p>}
-                                              </div>
-                                              {"quantity" in item && item.quantity != null && (
-                                                <span className="font-semibold tabular-nums">{item.quantity} {item.uom}</span>
-                                              )}
-                                              {"uom" in item && item.quantity == null && item.uom && <span>{item.uom}</span>}
-                                            </li>
-                                          );
-                                        })}
-                                      </ul>
-                                    </div>
-                                  )}
-                                  {!packageCatalogReady && (
-                                    <p className="text-left text-xs text-muted-foreground">
-                                      {packageCatalogError || "Loading sub-material details…"}
-                                    </p>
-                                  )}
-                                  <div className="grid grid-cols-1 gap-2 border-t pt-3">
-                                    {qrInfo.data_url ? (
-                                      <a
-                                        href={qrInfo.data_url}
-                                        download={`${b.batch_number}-QR.png`}
-                                        className="inline-flex h-9 w-full items-center justify-center rounded-xl bg-emerald-600 text-xs font-bold text-white hover:bg-emerald-700"
-                                      >
-                                        <Download className="mr-1 size-3" /> Download QR
-                                      </a>
-                                    ) : (
-                                      <Button
-                                        disabled
-                                        className="w-full rounded-xl text-xs font-bold"
-                                      >
-                                        <Download className="mr-1 size-3" /> Download QR
-                                      </Button>
-                                    )}
-                                  </div>
-                                </Card>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  });
-                })()}
-              </div>
-
-              {/* ⚠️ DAMAGED & REJECTED GOODS QR LABELS (QUARANTINE) SECTION */}
-              <div className="hidden pt-6 border-t space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-rose-50/70 dark:bg-rose-950/30 p-4 rounded-2xl border border-rose-200 dark:border-rose-900">
-                  <div>
-                    <h4 className="font-bold text-base text-rose-900 dark:text-rose-200 flex items-center gap-2">
-                      <AlertTriangle className="size-5 text-rose-600 animate-pulse" />
-                      Quarantine QR Labels — Damaged, Rejected & QC Hold
-                    </h4>
-                    <p className="text-xs text-rose-700 dark:text-rose-300 mt-0.5">
-                      <b>
-                        Rule: Damaged/Rejected Goods → Damage Lot → Unique Damage QR → Quarantine
-                        Storage.
-                      </b>{" "}
-                      Damaged goods are excluded from available stock.
-                    </p>
-                  </div>
-                  {damageQrLabels.length > 0 && (
-                    <div className="flex items-center gap-2">
-                      <Button
-                        onClick={() => {
-                          setNotifyVendorEmail(header.supplier_email || "");
-                          setShowNotifyVendorModal(true);
-                        }}
-                        className="rounded-xl font-bold bg-amber-600 hover:bg-amber-700 text-white shadow-sm"
-                      >
-                        <Mail className="mr-2 size-4" /> Send Damage Return to Supplier App
-                      </Button>
-                      <Button
-                        onClick={() => printAllDamageQrLabels()}
-                        variant="outline"
-                        className="rounded-xl font-bold border-rose-300 text-rose-800 dark:text-rose-200 hover:bg-rose-100 shadow-sm"
-                      >
-                        <Printer className="mr-2 size-4" /> Print All Damage Labels (
-                        {damageQrLabels.length})
-                      </Button>
-                    </div>
-                  )}
-                </div>
-
-                {damageQrLabels.length === 0 ? (
-                  <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/50 text-center text-xs text-emerald-800 font-medium">
-                    ✓ No damaged or rejected goods recorded for this GRN. All received material
-                    lines are 100% sound.
-                  </div>
-                ) : (
-                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    {damageQrLabels.map((dEntry) => (
-                      <Card
-                        key={dEntry.damage_lot_number}
-                        className="rounded-2xl p-5 border-2 border-rose-300 dark:border-rose-800 text-center space-y-3 bg-rose-50/20 dark:bg-rose-950/20 text-foreground shadow-md relative overflow-hidden group"
-                      >
-                        <div className="border-b border-rose-200 dark:border-rose-900 pb-2 text-left">
-                          <span className="text-[10px] font-extrabold uppercase tracking-widest text-rose-700 dark:text-rose-400">
-                            {dEntry.exception_type === "REJECTED"
-                              ? "Rejected Lot QR"
-                              : dEntry.exception_type === "QC_HOLD"
-                                ? "QC Hold Lot QR"
-                                : "Damage Lot QR"}
-                          </span>
-                          <h4 className="font-mono text-sm font-bold text-rose-950 dark:text-rose-100">
-                            {dEntry.damage_lot_number}
-                          </h4>
-                        </div>
-
-                        <div
-                          className="relative group/qr cursor-pointer my-2"
-                          onClick={() =>
-                            setEnlargedQr({
-                              title: dEntry.damage_lot_number,
-                              qr_id: dEntry.qr_code,
-                              data_url: dEntry.qr_data_url,
-                              payload: dEntry.qr_payload,
-                              batch: {
-                                batch_number: dEntry.damage_lot_number,
-                                batch_quantity: dEntry.damaged_quantity,
-                              },
-                              itemCode: dEntry.item_code,
-                            })
-                          }
-                        >
-                          {dEntry.qr_data_url ? (
-                            <div className="relative inline-block p-2 bg-white rounded-2xl border border-rose-200 shadow-sm transition-transform group-hover/qr:scale-105">
-                              <img
-                                src={dEntry.qr_data_url}
-                                alt="Damage QR Code"
-                                className="size-44 mx-auto"
-                              />
-                              <div className="absolute inset-0 bg-rose-950/80 opacity-0 group-hover/qr:opacity-100 transition-opacity rounded-2xl flex flex-col items-center justify-center text-white text-xs font-bold gap-1 p-2">
-                                <Eye className="size-7 text-rose-300" />
-                                <span>Click to Enlarge / Scan</span>
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="grid size-44 place-items-center bg-rose-100 mx-auto rounded-2xl border border-dashed border-rose-300">
-                              <Loader2 className="size-8 animate-spin text-rose-600" />
-                              <span className="text-xs text-rose-700">Generating Damage QR...</span>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="text-xs text-left space-y-1 font-mono text-foreground border-t border-rose-200 dark:border-rose-900 pt-2">
-                          <p>
-                            <b>GRN Number:</b> {header.grn_number || "Assigning GRN number..."}
-                          </p>
-                          <p>
-                            <b>Material:</b> {dEntry.item_code} ({dEntry.material_name})
-                          </p>
-                          <p>
-                            <b>{dEntry.quantity_label || "Damaged Qty"}:</b>{" "}
-                            <b className="text-rose-600 dark:text-rose-400">
-                              {dEntry.damaged_quantity} {dEntry.uom}
-                            </b>
-                          </p>
-                          <p>
-                            <b>Reason:</b> {dEntry.reason}
-                          </p>
-                          <p>
-                            <b>QA Status:</b>{" "}
-                            <span className="bg-rose-100 dark:bg-rose-900 text-rose-800 dark:text-rose-200 px-1.5 py-0.5 rounded text-[10px] font-bold">
-                              {dEntry.exception_type || dEntry.qa_status || "DAMAGED"}
-                            </span>
-                          </p>
-                          <p>
-                            <b>Quarantine Location:</b>{" "}
-                            <span className="text-amber-700 dark:text-amber-400 font-bold">
-                              {dEntry.quarantine_location}
-                            </span>
-                          </p>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2 pt-1">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="w-full rounded-xl text-xs font-bold border-rose-200 hover:bg-rose-100"
-                            onClick={() =>
-                              setEnlargedQr({
-                                title: dEntry.damage_lot_number,
-                                qr_id: dEntry.qr_code,
-                                data_url: dEntry.qr_data_url,
-                                payload: dEntry.qr_payload,
-                                batch: {
-                                  batch_number: dEntry.damage_lot_number,
-                                  batch_quantity: dEntry.damaged_quantity,
-                                },
-                                itemCode: dEntry.item_code,
-                              })
-                            }
-                          >
-                            <Eye className="mr-1 size-3 text-rose-600" /> Preview
-                          </Button>
-                          <Button
-                            size="sm"
-                            className="w-full rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white"
-                            onClick={() => printSingleDamageQrLabel(dEntry)}
-                          >
-                            <Printer className="mr-1 size-3" /> Print Label
-                          </Button>
-                        </div>
-                      </Card>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="flex justify-between pt-6 border-t">
-                <Button variant="outline" className="rounded-xl" onClick={() => handleStepClick(5)}>
-                  <ArrowLeft className="mr-2 size-4" /> Back to Step 5
-                </Button>
-                <div className="flex items-center gap-2">
-                  <Button
-                  disabled={busyAction}
-                  onClick={async () => {
-                    setBusyAction(true);
-                    try {
-                      for (const [index, material] of materials.entries()) {
-                        const approved = Number(qualityApproved[grnMaterialKey(material, index)] ?? material.good_quantity ?? 0);
-                        if (approved <= 0) continue;
-                        const batches = materialBatches[grnMaterialKey(material, index)] || materialBatches[material.item_code] || [];
-                        const total = batches.reduce((sum, batch) => sum + Number(batch.batch_quantity || 0), 0);
-                        if (!batches.length || batches.some((batch) => !batch.batch_id) || total !== approved) {
-                          throw new Error(`Saved batches are missing or do not match ${approved} ${material.uom} for ${material.material_name}. Refresh the GRN or save Batch Creation before posting.`);
-                        }
-                      }
-                      // A GRN is complete only when every received quantity is
-                      // accounted for exactly once across all QC outcomes.
-                      const currentMaterials = materials;
-
-                      const processedMaterials = currentMaterials.map((m, idx) => {
-                        const rowKey = grnMaterialKey(m, idx);
-                        const good = Number(qualityApproved[rowKey] ?? m.good_quantity) || 0;
-                        const damaged = Number(m.damaged_quantity) || 0;
-                        const rejected = Number(m.rejected_quantity) || 0;
-                        const held = Number(m.held_quantity) || 0;
-                        const received = Number(m.received_quantity) || 0;
-                        const accounted = good + rejected + damaged + held;
-                        const balance = Math.max(0, received - accounted);
-                        return {
-                          ...m,
-                          good_quantity: good,
-                          damaged_quantity: damaged,
-                          rejected_quantity: rejected,
-                          held_quantity: held,
-                          combined_received: accounted,
-                          balance_quantity: balance,
-                          is_line_complete: received > 0 && accounted === received,
-                        };
-                      });
-
-                      const isAllFullyDelivered = processedMaterials.every(
-                        (m) => m.is_line_complete,
-                      );
-                      const computedStatus = isAllFullyDelivered
-                        ? "COMPLETED"
-                        : "PARTIALLY COMPLETED";
-
-                      const grnNumber =
-                        header.grn_number ||
-                        "";
-
-                      const newRecord = {
-                        grn_id: grnId || grnNumber,
-                        grn_number: grnNumber,
-                        po_number: header.po_number || "",
-                        supplier_name: header.supplier_name || header.supplier_company_name || "",
-                        supplier_company_name:
-                          header.supplier_company_name || header.supplier_name || "",
-                        supplier_email: header.supplier_email || "",
-                        vehicle_number: header.vehicle_number || "",
-                        driver_name: header.driver_name || "",
-                        dock_number: header.receiving_dock || "",
-                        status: computedStatus,
-                        receipt_date: new Date().toISOString().split("T")[0],
-                        created_at: new Date().toISOString(),
-                        received_by: loggedInUserName || "Warehouse Officer",
-                        allocation_id: allocatedDockInfo?.allocation_id || "",
-                        materials: processedMaterials,
-                      };
-
-                      let persistedStatus = computedStatus;
-                      if (grnId || grnNumber) {
-                        const postedGrn = await api.postGrn(
-                          grnId || grnNumber,
-                          `Status: ${computedStatus} - Posted from GRN Console`,
-                        );
-                        persistedStatus =
-                          postedGrn?.status || postedGrn?.grn?.status || computedStatus;
-                      }
-                      newRecord.status = persistedStatus;
-
-                      // Ask the GRN operator to release the dock after the
-                      // GRN has been successfully posted.
-                      if (allocatedDockInfo?.allocation_id) {
-                        setDockReleasePrompt(String(allocatedDockInfo.allocation_id));
-                      }
-
-                      // Update grnRecords state so it appears immediately on Dashboard & Records table
-                      setGrnRecords((prev) => [
-                        newRecord,
-                        ...prev.filter(
-                          (r) => r.grn_number !== grnNumber && r.grn_id !== newRecord.grn_id,
-                        ),
-                      ]);
-
-                      toast.success(`GOODS RECEIVING PROCESS COMPLETED!`, {
-                        description: `GRN ${grnNumber} saved with status: ${persistedStatus}. QC quantities are reconciled across accepted, rejected, damaged, and held categories.`,
-                      });
-
-                      startNewGrn(false);
-                      void loadRecords();
-                      void loadWarehouseDocks();
-                      window.dispatchEvent(new CustomEvent("notifications:refresh"));
-                      setActiveTab("records");
-                      navigate({ to: "/grn", search: { tab: "records", page: 1 } });
-                      setSearchTerm("");
-                    } catch (e: any) {
-                      console.error("GRN Posting error:", e);
-                      toast.error("Failed to post GRN", {
-                        description:
-                          e?.message || "An unexpected error occurred during GRN posting.",
-                      });
-                    } finally {
-                      setSaveStatus("idle");
-                      setBusyAction(false);
-                    }
-                  }}
-                  className="rounded-xl font-bold bg-emerald-600 hover:bg-emerald-700 text-white px-8 text-sm shadow-md flex items-center gap-2"
-                >
-                  {busyAction ? (
-                    <>
-                      <Loader2 className="size-5 animate-spin" /> Saving & Posting GRN...
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck className="size-5" /> COMPLETE & POST GOODS RECEIVING
-                    </>
-                  )}
-                  </Button>
-                </div>
-              </div>
-            </Card>
-          )}
         </div>
       )}
 
       {historyQrLabels && (
         <Dialog open={!!historyQrLabels} onOpenChange={() => setHistoryQrLabels(null)}>
-          <DialogContent className={`w-[calc(100vw-2rem)] ${historyQrLabels.length === 1 ? "sm:max-w-md" : "sm:max-w-4xl"} max-h-[90dvh] gap-0 rounded-2xl p-0 overflow-hidden`}>
-            <DialogHeader className="border-b px-5 py-4 pr-12 text-left">
+          <DialogContent className={`flex w-[calc(100vw-2rem)] flex-col ${historyQrLabels.length === 1 ? "sm:max-w-md" : "sm:max-w-4xl"} ${historyQrLabels.length > 3 ? "h-[90dvh]" : "h-fit"} max-h-[90dvh] gap-0 overflow-hidden rounded-2xl p-0`}>
+            <DialogHeader className="shrink-0 border-b px-5 py-4 pr-12 text-left">
               <DialogTitle className="flex items-center gap-2 text-lg font-bold">
-                <QrCode className="size-5 text-primary" /> Batch QR Labels ({historyQrLabels.length}
+                <QrCode className="size-5 text-primary" /> Saved Material Master QR Labels ({historyQrLabels.length}
                 )
               </DialogTitle>
               <DialogDescription>
-                {historyQrLabels.length} batch QR label{historyQrLabels.length === 1 ? "" : "s"}{" "}
-                generated for this GRN. Download any label when needed.
+                Original Parent QR and registered Child QRs from Material Master for this GRN.
               </DialogDescription>
             </DialogHeader>
-            <div className="min-h-0 overflow-y-auto p-5">
+            <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain p-5">
               <div className={`grid gap-4 ${historyQrLabels.length > 1 ? "sm:grid-cols-2 lg:grid-cols-3" : "grid-cols-1"}`}>
                 {historyQrLabels.map((label) => (
                   <Card key={label.qrId} className="rounded-xl border p-4 gap-4 text-center shadow-none">
                     <div className="border-b pb-3 text-left">
+                      <span className={`mb-2 inline-flex rounded-full px-2.5 py-1 text-[11px] font-bold ${label.type === "PARENT" ? "bg-blue-100 text-blue-800" : "bg-slate-100 text-slate-700"}`}>
+                        {label.type === "PARENT" ? "Parent QR · Main package" : label.type === "CHILD" ? "Child QR · Sub-material" : label.type}
+                      </span>
                       <p className="break-words text-sm font-semibold leading-relaxed text-foreground">{label.title}</p>
                       <p className="mt-1 text-xs text-muted-foreground">
-                        {label.materialCode} · {label.materialName}
+                        {displayMaterialCode(label.materialCode)} · {displayMaterialCode(label.materialName)}
                       </p>
                       <p className="text-xs text-muted-foreground">
                         Quantity: {label.quantity ?? 0} {label.uom || "PCS"}
@@ -7391,6 +5889,9 @@ function GrnPageWorkflow() {
                         Download QR
                       </a>
                     )}
+                    {label.dataUrl && <Button variant="outline" onClick={() => void printStoredQr(label.payload)}>
+                      <Printer className="size-4" /> Print existing QR
+                    </Button>}
                   </Card>
                 ))}
               </div>
@@ -7399,123 +5900,15 @@ function GrnPageWorkflow() {
         </Dialog>
       )}
 
-      {/* Enlarged QR Code Scanner Dialog */}
-      {enlargedQr && (
-        <Dialog open={!!enlargedQr} onOpenChange={() => setEnlargedQr(null)}>
-          <DialogContent className="w-[min(96vw,1120px)] max-w-none rounded-2xl p-0 overflow-hidden">
-            <div className="max-h-[92vh] overflow-y-auto">
-              <DialogHeader className="border-b bg-gradient-to-r from-primary/10 via-white to-sky-50 px-4 py-3 text-left sm:px-6">
-                <DialogTitle className="flex items-center gap-2 pr-8 text-base font-bold sm:text-lg">
-                  <QrCode className="size-5 text-primary" /> Batch QR Code – {enlargedQr.title}
-                </DialogTitle>
-                <DialogDescription className="text-xs text-muted-foreground">
-                  Point any smartphone camera or QR scanner at the high-definition QR code below to
-                  read batch details.
-                </DialogDescription>
-              </DialogHeader>
-
-              <div className="grid gap-4 p-4 sm:p-6 lg:grid-cols-[minmax(300px,420px)_1fr] lg:items-stretch">
-                <div className="flex items-center justify-center rounded-2xl border border-primary/20 bg-white p-3 shadow-md">
-                  <img
-                    src={enlargedQr.data_url}
-                    alt="Enlarged QR Code"
-                    className="aspect-square w-full max-w-[min(72vw,380px)] object-contain"
-                  />
-                </div>
-
-                <div className="flex min-w-0 flex-col gap-3">
-                  <div className="rounded-2xl border bg-muted/20 p-3 text-left sm:p-4">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                      📱 Scanned Mobile Reader Live Output
-                    </span>
-                    <div className="mt-2 min-h-[260px] max-h-[44vh] overflow-auto rounded-xl border bg-black p-3 font-mono text-xs leading-relaxed text-emerald-400 shadow-inner whitespace-pre-wrap break-words">
-                      {enlargedQr.payload}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <Button
-                      variant="outline"
-                      className="rounded-xl"
-                      onClick={() => setEnlargedQr(null)}
-                    >
-                      Close Preview
-                    </Button>
-                    <Button
-                      variant="outline"
-                      className="rounded-xl font-bold"
-                      onClick={() =>
-                        enlargedQr.qr_id.startsWith("DMG-") || enlargedQr.title.startsWith("DMG-")
-                          ? printSingleDamageQrLabel({
-                              damage_lot_id: `dmg_lot_${enlargedQr.itemCode}`,
-                              damage_lot_number: enlargedQr.title,
-                              item_code: enlargedQr.itemCode,
-                              material_name: enlargedQr.itemCode,
-                              damaged_quantity: enlargedQr.batch?.batch_quantity || 0,
-                              uom: "PCS",
-                              reason: "Damaged during receiving",
-                              qa_status: "REJECTED",
-                              quarantine_location: "QUARANTINE-ZONE-A",
-                              status: "DAMAGED",
-                              qr_id: enlargedQr.qr_id,
-                              qr_code: enlargedQr.qr_id,
-                              qr_payload: enlargedQr.payload,
-                              qr_data_url: enlargedQr.data_url,
-                            })
-                          : printSingleQrLabel(
-                              enlargedQr.title,
-                              enlargedQr.itemCode,
-                              enlargedQr.qr_id,
-                              enlargedQr.data_url,
-                            )
-                      }
-                    >
-                      <Printer className="mr-1.5 size-4" /> Print Label
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </DialogContent>
-        </Dialog>
-      )}
-
-      {/* 📦 QR SCAN RESULT MODAL (Matching Warehouse Color Variant modal UI) */}
       <QRScanResultModal
         isOpen={isScanResultModalOpen}
         onClose={() => setIsScanResultModalOpen(false)}
         data={scanResultData}
-        onPrint={(item) => {
-          if (item.stock_status === "QUARANTINED" || item.qr_id.startsWith("DMG-")) {
-            printSingleDamageQrLabel({
-              damage_lot_id: `dmg_lot_${item.material_code}`,
-              damage_lot_number:
-                item.batch_number || `DMG-LOT-${item.grn_number}-${item.material_code}`,
-              item_code: item.material_code,
-              material_name: item.material_name,
-              damaged_quantity: item.damaged_quantity,
-              uom: item.uom,
-              reason: "Quarantined for damage inspection",
-              qa_status: "REJECTED",
-              quarantine_location: "QUARANTINE-ZONE-A",
-              status: "DAMAGED",
-              qr_id: item.qr_id,
-              qr_code: item.qr_id,
-              qr_payload: "",
-              qr_data_url: "",
-            });
-          } else {
-            printSingleQrLabel(
-              item.batch_number || `BATCH-${item.material_code}-001`,
-              item.material_code,
-              item.qr_id,
-              "",
-            );
-          }
-        }}
+        onPrint={scanResultData?.qr_payload ? (item) => {
+          if (item.qr_payload) void printStoredQr(item.qr_payload);
+        } : undefined}
       />
 
-      {/* ⚠️ QR CODE NOT FOUND ERROR MODAL */}
       <QrNotFoundModal
         isOpen={qrNotFoundOpen}
         onClose={() => setQrNotFoundOpen(false)}
@@ -7540,12 +5933,30 @@ function GrnPageWorkflow() {
                 Material QR Data
               </label>
               <Textarea
-                placeholder="Paste material QR code or payload, for example QR-MAT-MAT-001-BATCH-01"
+                placeholder="Paste or scan the original Parent QR or a saved Child QR"
                 value={manualScanText}
                 onChange={(e) => setManualScanText(e.target.value)}
                 className="font-mono text-xs h-28 rounded-xl"
                 autoFocus
               />
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-dashed p-3">
+              <label htmlFor="material-qr-image-upload" className="text-xs font-bold text-muted-foreground uppercase tracking-wider block">
+                Or upload a QR image
+              </label>
+              <Input
+                id="material-qr-image-upload"
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={(event) => {
+                  void handleMaterialQrImageUpload(event.currentTarget.files?.[0]);
+                  event.currentTarget.value = "";
+                }}
+                className="h-auto cursor-pointer rounded-lg bg-white py-2 text-sm"
+              />
+              <p className="text-xs text-muted-foreground">Upload or photograph the original Parent QR or a saved Child QR. The decoded value will fill the field above.</p>
             </div>
 
             <div className="flex gap-2 pt-1">
@@ -7630,7 +6041,7 @@ function GrnPageWorkflow() {
                       return (
                         <tr key={grnMaterialKey(m, idx)} className="hover:bg-muted/20">
                           <td className="p-2.5 font-bold">
-                            {m.item_code} – {m.material_name}
+                            {displayMaterialCode(m.item_code)} – {displayMaterialCode(m.material_name)}
                           </td>
                           <td className="p-2.5 font-mono text-emerald-700 font-bold">
                             {m.good_quantity} {m.uom}
@@ -7755,9 +6166,7 @@ function GrnPageWorkflow() {
                           )
                         : damagedMaterials.length > 0
                           ? damagedMaterials
-                          : damageQrLabels.length > 0
-                            ? damageQrLabels
-                            : materials.filter(
+                          : materials.filter(
                                 (m: any) =>
                                   Number(m.damaged_quantity || m.rejected_quantity || 0) > 0,
                               );
@@ -7841,9 +6250,7 @@ function GrnPageWorkflow() {
                           )
                         : damagedMaterials.length > 0
                           ? damagedMaterials
-                          : damageQrLabels.length > 0
-                            ? damageQrLabels
-                            : materials.filter(
+                          : materials.filter(
                                 (m: any) =>
                                   Number(m.damaged_quantity || m.rejected_quantity || 0) > 0,
                               );
@@ -7962,8 +6369,21 @@ function GrnPageWorkflow() {
 
       {/* 📄 GRN RECORD QUICK DETAIL MODAL DRAWER */}
       {selectedGrnDetail && (
-        <Dialog open={!!selectedGrnDetail} onOpenChange={() => setSelectedGrnDetail(null)}>
-          <DialogContent id="grn-record-details-dialog" className="w-[calc(100vw-2rem)] sm:max-w-5xl max-h-[92dvh] overflow-y-auto rounded-2xl p-6 gap-4">
+        <Dialog open={grnDetailDialogOpen} onOpenChange={(open) => {
+          setGrnDetailDialogOpen(open);
+        }}>
+          <DialogContent
+            id="grn-record-details-dialog"
+            onCloseAutoFocus={(event) => {
+              if (grnDetailTriggerRef.current?.isConnected) {
+                event.preventDefault();
+                grnDetailTriggerRef.current.focus();
+              }
+              grnDetailTriggerRef.current = null;
+              setSelectedGrnDetail(null);
+            }}
+            className="w-[calc(100vw-2rem)] sm:max-w-5xl max-h-[92dvh] overflow-y-auto rounded-2xl p-6 gap-4"
+          >
             <DialogHeader className="border-b pb-3">
               <div className="flex flex-wrap items-center justify-between gap-3 pr-7">
                 <div className="flex flex-wrap items-center gap-2">
@@ -7998,7 +6418,7 @@ function GrnPageWorkflow() {
                   <span>
                     Receipt Date:{" "}
                     <b className="text-foreground">
-                      {new Date(selectedGrnDetail.receipt_date).toLocaleDateString("en-US", {
+                      {formatIstDate(selectedGrnDetail.receipt_date, {
                         year: "numeric",
                         month: "short",
                         day: "numeric",
@@ -8010,6 +6430,8 @@ function GrnPageWorkflow() {
                 )}
               </DialogDescription>
             </DialogHeader>
+
+            {selectedGrnDetail.asn_number && <AsnDocuments reference={selectedGrnDetail.asn_number} />}
 
             {/* QUANTITY RECONCILIATION SUMMARY ALERT & METRIC CHIPS */}
             <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border p-3.5 text-sm ${
@@ -8263,6 +6685,7 @@ function GrnPageWorkflow() {
                             0,
                         );
                         const damQty = Number(m.damaged_quantity ?? m.damagedQuantity ?? 0);
+                        const damagedComponents: PackageRejection[] = m.rejected_sub_materials ?? [];
                         const rejectedQty = Number(m.rejected_quantity ?? m.rejectedQuantity ?? 0);
                         const heldQty = Number(m.held_quantity ?? m.heldQuantity ?? 0);
                         const accounted = goodQty + damQty + rejectedQty + heldQty;
@@ -8271,8 +6694,8 @@ function GrnPageWorkflow() {
                         return (
                           <tr key={itemCode || `mat_detail_${i}`} className="hover:bg-muted/20">
                             <td className="p-2.5 font-sans font-bold">
-                              <span className="text-primary font-mono block text-xs">{itemCode}</span>
-                              <span className="text-foreground text-xs block">{materialName}</span>
+                              <span className="text-primary font-mono block text-xs">{displayMaterialCode(itemCode)}</span>
+                              <span className="text-foreground text-xs block">{displayMaterialCode(materialName)}</span>
                               {materialCategory && (
                                 <span className="text-muted-foreground text-[10px] font-normal block">
                                   {materialCategory}
@@ -8287,6 +6710,11 @@ function GrnPageWorkflow() {
                             </td>
                             <td className="p-2.5 text-right font-bold text-rose-600">
                               {damQty} {uom}
+                              {damagedComponents.length > 0 && (
+                                <span className="mt-1 block text-xs text-rose-800">
+                                  {damagedComponents.length} damaged {damagedComponents.length === 1 ? "sub-material" : "sub-materials"}
+                                </span>
+                              )}
                             </td>
                             <td className="p-2.5 text-right font-black text-indigo-600">
                               {accounted} {uom}
@@ -8313,14 +6741,17 @@ function GrnPageWorkflow() {
                 const entries: PackageRejection[] = line.rejected_sub_materials ?? [];
                 if (!entries.length) return null;
                 return (
-                  <section key={line.grn_line_id || line.item_code} className="space-y-2 rounded-xl border p-4">
-                    <h4 className="font-semibold">{line.material_name || line.item_code} — Rejected sub-materials</h4>
+                  <section key={line.grn_line_id || line.item_code} className="space-y-2 rounded-xl border border-rose-200 bg-rose-50/40 p-4">
+                    <h4 className="font-semibold text-rose-900">Damaged sub-materials · {displayMaterialCode(line.material_name || line.item_code)}</h4>
                     <ul className="divide-y text-sm">
                       {entries.map((entry) => {
                         const photo = line.damage_evidence?.find((item: any) => item.evidence_id === entry.evidence_id);
                         return (
                           <li key={entry.evidence_id} className="space-y-1 py-2">
-                            <p className="font-medium">Package {entry.package_number} · {entry.name} ({entry.code})</p>
+                            <p className="font-semibold">{entry.name} <span className="font-normal text-muted-foreground">· Package {entry.package_number}</span></p>
+                            {(entry.qr_payload || entry.code) && (
+                              <p className="break-all text-xs text-muted-foreground">Child QR <span className="font-mono text-foreground">{entry.qr_payload || entry.code}</span></p>
+                            )}
                             <p className="whitespace-pre-wrap">{entry.remark}</p>
                             {photo?.file_path && <a className="underline" href={resolveMediaUrl(photo.file_path)} target="_blank" rel="noreferrer">View photo</a>}
                           </li>
@@ -8403,7 +6834,7 @@ function GrnPageWorkflow() {
                 <Button
                   variant="secondary"
                   className="rounded-xl text-xs font-bold"
-                  onClick={() => setSelectedGrnDetail(null)}
+                  onClick={() => setGrnDetailDialogOpen(false)}
                 >
                   Close
                 </Button>
@@ -8551,6 +6982,9 @@ function GrnPageWorkflow() {
 
       {viewingDocumentModal &&
         (() => {
+          const isStored = Boolean(viewingDocumentModal.document_id && viewingDocumentModal.grn_id)
+            && !viewingDocumentModal.file_path.startsWith("blob:");
+          const preview = documentPreview?.document === viewingDocumentModal ? documentPreview : null;
           const isImg =
             (viewingDocumentModal.file_type &&
               viewingDocumentModal.file_type.startsWith("image/")) ||
@@ -8574,7 +7008,19 @@ function GrnPageWorkflow() {
                 </DialogHeader>
 
                 {/* EMBEDDED PREVIEW OR RICH OFFICIAL DOCUMENT SHEET */}
-                {isImg && viewingDocumentModal.file_path ? (
+                {isStored ? (
+                  !preview?.url ? (
+                    <p role="status">{preview?.error || "Loading GRN document…"}</p>
+                  ) : preview.mediaType?.startsWith("image/") ? (
+                    <img src={preview.url} alt={viewingDocumentModal.file_name}
+                      className="mx-auto max-h-[76vh] max-w-full object-contain" />
+                  ) : preview.mediaType === "application/pdf" ? (
+                    <iframe src={preview.url} title={viewingDocumentModal.file_name}
+                      className="h-[480px] w-full rounded-lg border bg-white" />
+                  ) : (
+                    <p>Preview is unavailable for this file type. Use Download to open it.</p>
+                  )
+                ) : isImg && viewingDocumentModal.file_path ? (
                   <div className="flex items-center justify-center overflow-hidden rounded-xl bg-background">
                     <img
                       src={resolveMediaUrl(viewingDocumentModal.file_path)}
@@ -8664,7 +7110,7 @@ function GrnPageWorkflow() {
                         <div className="flex justify-between">
                           <span className="text-muted-foreground">Receipt Date:</span>
                           <span className="font-bold text-foreground">
-                            {new Date().toLocaleDateString()}
+                            {formatIstDate(new Date())}
                           </span>
                         </div>
                       </div>
@@ -8695,10 +7141,10 @@ function GrnPageWorkflow() {
                                 </td>
                                 <td className="px-3 py-2">
                                   <span className="font-bold text-foreground block">
-                                    {m.material_name}
+                                    {displayMaterialCode(m.material_name)}
                                   </span>
                                   <span className="text-[10px] font-mono text-muted-foreground">
-                                    {m.item_code}
+                                    {displayMaterialCode(m.item_code)}
                                   </span>
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono">
@@ -8741,7 +7187,7 @@ function GrnPageWorkflow() {
                       </div>
                       <div>
                         <b>Uploaded By:</b> {loggedInUserName || "WMS Officer"} •{" "}
-                        {new Date().toLocaleString()}
+                        {formatIstDateTime(new Date())}
                       </div>
                       <div>
                         <b>Security Stamp:</b> SHA256-AUTHENTICATED-WMS-INBOUND
@@ -8752,6 +7198,11 @@ function GrnPageWorkflow() {
 
                 {/* ACTION FOOTER */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t">
+                  {isStored && preview?.url && (
+                    <Button asChild variant="outline">
+                      <a href={preview.url} download={viewingDocumentModal.file_name}>Download</a>
+                    </Button>
+                  )}
                   <Button
                     variant="outline"
                     className="rounded-xl text-xs font-bold"
@@ -8867,7 +7318,7 @@ function GrnPageWorkflow() {
               <b>PO Reference:</b> {header.po_number || "N/A"}
             </div>
             <div>
-              <b>Current Step:</b> Step {currentPage} of 6
+              <b>Current Step:</b> Step {currentPage} of {PAGES.length}
             </div>
           </div>
           <div className="flex justify-end gap-2 pt-2 border-t">

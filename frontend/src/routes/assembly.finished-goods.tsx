@@ -1,7 +1,13 @@
+import { displayMaterialCode, matchesMaterialDisplay } from "@/lib/material-code-display";
+import { formatIstDate, formatIstDateTime } from "@/lib/ist-date-time";
+import { SiteOperationFilters } from "@/components/wms/site-operation-filters";
+import { useSiteOperationFilters } from "@/lib/site-operation-filters";
 import { FgLoading, FgSections } from "@/components/wms/fg-sections";
+import { FinishedGoodsMainQrs, SectionGenealogy } from "@/components/wms/finished-goods-genealogy";
+import { FinishedGoodsQrDialog } from "@/components/wms/finished-goods-qr-dialog";
 import { InformationTooltip } from "@/components/ui/information-tooltip";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { Fragment, useCallback, useEffect, useMemo, useState, useRef } from "react";
+import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { AppShell } from "@/components/wms/app-shell";
 import { StatCard } from "@/components/wms/primitives";
 import { FgQrInput } from "@/components/wms/fg-qr-input";
@@ -53,6 +59,12 @@ export const Route = createFileRoute("/assembly/finished-goods")({
   head: () => ({ meta: [{ title: "Finished Goods · WareHub" }] }),
   component: AssemblyFinishedGoodsPage,
 });
+
+function finishedGoodHeading(fg: AssemblyFinishedGoodItem) {
+  return fg.source_package_codes?.length
+    ? fg.source_package_codes.map(displayMaterialCode).join(" + ")
+    : fg.main_fg_id || fg.serial_number || fg.batch_number || fg.order_number;
+}
 
 function TraceabilityInfo({
   label,
@@ -108,10 +120,13 @@ function TraceabilityStatus({ status }: { status: string }) {
 }
 
 function AssemblyFinishedGoodsPage() {
+  const siteFilters = useSiteOperationFilters();
+  const { matches: matchesSiteScope, active: siteFilterActive } = siteFilters;
+  const readOnly = siteFilters.role === "SITE_MANAGER";
   const navigate = useNavigate();
   const [items, setItems] = useState<AssemblyFinishedGoodItem[]>([]);
-  const [detailsFg, setDetailsFg] = useState<AssemblyFinishedGoodItem | null>(null);
   const [traceabilityFg, setTraceabilityFg] = useState<AssemblyFinishedGoodItem | null>(null);
+  const [loadingGenealogyFgId, setLoadingGenealogyFgId] = useState<string | null>(null);
   const [traceabilityData, setTraceabilityData] =
     useState<AssemblyFinishedGoodsTraceability | null>(null);
   const [traceabilityLoading, setTraceabilityLoading] = useState(false);
@@ -126,7 +141,6 @@ function AssemblyFinishedGoodsPage() {
   const [scannedQr, setScannedQr] = useState("");
   const [verifyingQr, setVerifyingQr] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
-  const [expandedBatches, setExpandedBatches] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [search, setSearch] = useState("");
@@ -223,9 +237,7 @@ function AssemblyFinishedGoodsPage() {
     if (isManual) setRefreshing(true);
     else if (!background) setLoading(true);
     try {
-      const res = await api.getAssemblyFinishedGoods({
-        group_by: "product",
-      } as any);
+      const res = await api.getAssemblyFinishedGoods();
       setItems(res || []);
     } catch (err: any) {
       if (!background)
@@ -252,12 +264,12 @@ function AssemblyFinishedGoodsPage() {
   const handleOpenPrintModal = async (item: AssemblyFinishedGoodItem) => {
     try {
       setLabelLoading(true);
+      setQrDataUrl("");
       const detail = await api.getAssemblyFinishedGoodsDetail(item.id);
       setSelectedFg(detail);
 
-      const qrText =
-        detail.qr_code || `FG|${detail.product_code}|${detail.order_number}|QTY:${detail.quantity}`;
-      const url = await QRCode.toDataURL(qrText, {
+      if (!detail.qr_code) return;
+      const url = await QRCode.toDataURL(detail.qr_code, {
         width: 256,
         margin: 1,
         color: {
@@ -321,26 +333,17 @@ function AssemblyFinishedGoodsPage() {
     link.click();
   };
 
-  // Filtered list
+  const scopedItems = useMemo(() => siteFilterActive
+    ? items.filter((item) => matchesSiteScope(item, item.inspected_by))
+    : items, [items, siteFilterActive, matchesSiteScope]);
   const filteredItems = useMemo(() => {
-    if (!search.trim()) return items;
-    const q = search.toLowerCase().trim();
-    return items.filter(
-      (fg: any) =>
-        fg.order_number?.toLowerCase().includes(q) ||
-        fg.product_name?.toLowerCase().includes(q) ||
-        fg.product_code?.toLowerCase().includes(q) ||
-        fg.main_fg_id?.toLowerCase().includes(q) ||
-        fg.serial_number?.toLowerCase().includes(q) ||
-        fg.batch_number?.toLowerCase().includes(q) ||
-        fg.location_code?.toLowerCase().includes(q) ||
-        fg.batches?.some((batch: any) =>
-          [batch.main_fg_id, batch.batch_number, batch.order_number, batch.serial_number, batch.location_code].some(
-            (value) => value?.toLowerCase().includes(q),
-          ),
-        ),
-    );
-  }, [items, search]);
+    const query = search.trim().toLowerCase();
+    if (!query) return scopedItems;
+    return scopedItems.filter((fg) => [
+      ...(fg.source_package_codes ?? []), fg.main_fg_id, fg.order_number, fg.product_name, fg.product_code,
+      fg.serial_number, fg.batch_number, fg.location_code, fg.assembly_unit_code,
+    ].some((value) => matchesMaterialDisplay(value, query)));
+  }, [scopedItems, search]);
   const [listPage, setListPage] = useState(1);
   const listPageCount = Math.max(1, Math.ceil(filteredItems.length / 10));
   const currentListPage = Math.min(listPage, listPageCount);
@@ -349,18 +352,6 @@ function AssemblyFinishedGoodsPage() {
   useEffect(() => { setListPage(1); }, [search]);
   useEffect(() => { setListPage(page => Math.min(page, listPageCount)); }, [listPageCount]);
 
-
-  const detailBatches = useMemo(() => {
-    const timestamp = (batch: AssemblyFinishedGoodItem) => {
-      const value = Date.parse(batch.posted_at || "");
-      return Number.isFinite(value) ? value : Infinity;
-    };
-    return detailsFg
-      ? [...((detailsFg as any).batches || [detailsFg])].sort(
-          (a, b) => timestamp(a) - timestamp(b) || a.id.localeCompare(b.id),
-        )
-      : [];
-  }, [detailsFg]);
 
   return (
     <AppShell
@@ -398,10 +389,11 @@ function AssemblyFinishedGoodsPage() {
       }
     >
       <div className="min-w-0 space-y-6">
+        <SiteOperationFilters filters={siteFilters} actors={items.map((item) => item.inspected_by)} actorLabel="Inspected by" />
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-          <StatCard compact label="Products" value={items.length.toLocaleString()} delta="Finished-good SKUs" icon={Layers3} tone="primary" />
-          <StatCard compact label="Produced" value={items.reduce((sum, item) => sum + Number((item as any).produced_quantity ?? item.quantity ?? 0), 0).toLocaleString()} delta="Total manufactured quantity" icon={Factory} tone="teal" />
-          <StatCard compact label="Available" value={items.reduce((sum, item) => sum + Number((item as any).available_quantity ?? item.quantity ?? 0), 0).toLocaleString()} delta="Ready for customer dispatch" icon={PackageCheck} tone="success" />
+          <StatCard compact label="Finished goods records" value={scopedItems.length.toLocaleString()} icon={Layers3} tone="primary" />
+          <StatCard compact label="Produced" value={scopedItems.reduce((sum, item) => sum + Number(item.produced_quantity ?? item.quantity), 0).toLocaleString()} icon={Factory} tone="teal" />
+          <StatCard compact label="Available" value={scopedItems.reduce((sum, item) => sum + Number(item.available_quantity ?? 0), 0).toLocaleString()} icon={PackageCheck} tone="success" />
         </div>
         {/* Main Work Center Table Card */}
         <div className="min-w-0 rounded-2xl border border-border/70 bg-card p-5 shadow-soft space-y-4">
@@ -411,7 +403,7 @@ function AssemblyFinishedGoodsPage() {
               <h2 className="flex items-center gap-2 text-lg font-semibold"><PackageCheck className="size-5 text-primary" />Finished goods inventory</h2>
               <p className="text-sm text-muted-foreground">
               Showing <strong className="text-foreground">{filteredItems.length}</strong> of{" "}
-              {items.length} products
+              {scopedItems.length} finished goods records
               </p>
             </div>
 
@@ -421,7 +413,7 @@ function AssemblyFinishedGoodsPage() {
               <input
                 type="text"
                 aria-label="Search finished goods"
-                placeholder="Search batch, product or order..."
+                placeholder="Search package, finished good, or order…"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className="h-11 w-full rounded-xl border border-border bg-card pl-9 pr-8 text-sm outline-none transition-colors placeholder:text-muted-foreground focus:border-primary focus:ring-1 focus:ring-primary/40"
@@ -477,7 +469,7 @@ function AssemblyFinishedGoodsPage() {
                 <thead className="bg-muted/50">
                   <tr className="border-b border-border/70 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     <th scope="col" className="py-3 px-4">
-                      Product
+                      Finished Good
                     </th>
                     <th scope="col" className="py-3 px-4 text-right">
                       Produced
@@ -499,25 +491,28 @@ function AssemblyFinishedGoodsPage() {
                 </thead>
                 <tbody className="divide-y divide-border/40">
                   {pagedRows.map((fg) => {
-                    const available = Number(fg.available_quantity ?? fg.quantity ?? 0);
-                    const productStatus =
-                      available > 0 ? "AVAILABLE" : "OUT OF STOCK";
+                    const available = Number(fg.available_quantity ?? 0);
+                    const productStatus = fg.dispatch_status === "FULLY_DISPATCHED" ? "DISPATCHED"
+                      : fg.dispatch_status === "PARTIALLY_DISPATCHED" ? "PARTIALLY DISPATCHED"
+                      : available > 0 ? "AVAILABLE"
+                      : Number(fg.reserved_quantity ?? 0) > 0 ? "RESERVED"
+                      : Number(fg.dispatched_quantity ?? 0) > 0 ? "DISPATCHED" : "OUT OF STOCK";
                     return (
                     <tr key={fg.id} className="group hover:bg-muted/40 transition-colors">
                       {/* Product */}
                       <td className="py-4 px-4">
                         <div className="font-semibold text-foreground">
-                          {fg.product_name}
+                          {finishedGoodHeading(fg)}
                         </div>
                         <div className="text-[11px] text-muted-foreground font-mono mt-0.5">
-                          Product code: {fg.product_code}
+                          {[fg.product_name, fg.main_fg_id && fg.main_fg_id !== finishedGoodHeading(fg) ? fg.main_fg_id : null, fg.assembly_unit_code].filter(Boolean).join(" · ")}
                         </div>
                       </td>
 
                       {[
-                        (fg as any).produced_quantity ?? fg.quantity,
-                        (fg as any).available_quantity ?? fg.quantity,
-                        (fg as any).dispatched_quantity ?? 0,
+                        fg.produced_quantity ?? fg.quantity,
+                        fg.available_quantity ?? 0,
+                        fg.dispatched_quantity ?? 0,
                       ].map((quantity, index) => (
                         <td
                           key={index}
@@ -533,7 +528,9 @@ function AssemblyFinishedGoodsPage() {
                         <span
                           className={cn(
                             "inline-flex items-center whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold",
-                            available > 0
+                            productStatus === "DISPATCHED" || productStatus === "PARTIALLY DISPATCHED" || productStatus === "RESERVED"
+                              ? "border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                              : available > 0
                               ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                               : "border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300",
                           )}
@@ -549,10 +546,7 @@ function AssemblyFinishedGoodsPage() {
                             variant="outline"
                             size="sm"
                             className="h-8 rounded-xl px-3 text-xs gap-1.5"
-                            onClick={() => {
-                              setExpandedBatches([]);
-                              setDetailsFg(fg);
-                            }}
+                            onClick={() => setTraceabilityFg(fg)}
                           >
                             <Eye className="size-3.5" /> View Details
                           </Button>
@@ -566,8 +560,8 @@ function AssemblyFinishedGoodsPage() {
             </div>
           )}
           {!loading && filteredItems.length > 0 && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t pt-4 text-sm">
-            <p className="text-muted-foreground">Showing {listStart + 1} to {Math.min(listStart + 10, filteredItems.length)} of {filteredItems.length} products</p>
-            <nav aria-label="Products pagination" className="flex items-center gap-3">
+            <p className="text-muted-foreground">Showing {listStart + 1} to {Math.min(listStart + 10, filteredItems.length)} of {filteredItems.length} finished goods records</p>
+            <nav aria-label="Finished goods pagination" className="flex items-center gap-3">
               <Button className="rounded-xl" size="sm" variant="outline" disabled={currentListPage === 1} onClick={() => setListPage(currentListPage - 1)}>Previous</Button>
               <span className="min-w-16 text-center text-xs font-medium">{currentListPage} / {listPageCount}</span>
               <Button className="rounded-xl" size="sm" variant="outline" disabled={currentListPage === listPageCount} onClick={() => setListPage(currentListPage + 1)}>Next</Button>
@@ -576,12 +570,13 @@ function AssemblyFinishedGoodsPage() {
         </div>
 
         <FgLoading
+          readOnly={readOnly}
+          onViewGenealogy={(visit) => setLoadingGenealogyFgId(visit.fg_id)}
           onVerifyFgQr={(visit) => {
             const visitIds = [visit.fg_id, visit.main_fg_id].filter(Boolean).map(String);
             const matchingBatch = items
-              .flatMap((item) => ((item as any).batches || [item]) as AssemblyFinishedGoodItem[])
               .find((batch) =>
-                [batch.id, (batch as any).main_fg_id]
+                [batch.id, batch.main_fg_id]
                   .filter(Boolean)
                   .map(String)
                   .some((id) => visitIds.includes(id)),
@@ -599,180 +594,10 @@ function AssemblyFinishedGoodsPage() {
           }}
         />
 
-        {/* ========================================================================= */}
-        <Dialog open={!!detailsFg} onOpenChange={(open) => !open && setDetailsFg(null)}>
-          <DialogContent className="flex w-[calc(100vw-2rem)] max-w-6xl max-h-[90dvh] flex-col gap-0 overflow-hidden rounded-2xl p-0">
-            <DialogHeader className="shrink-0 border-b border-border/60 bg-gradient-to-r from-primary/5 via-background to-background p-6 pr-12">
-              <DialogTitle className="flex items-center gap-2 text-xl"><PackageCheck className="size-5 text-primary" />Finished Goods Details</DialogTitle>
-              <DialogDescription className="text-xs">
-                {detailsFg?.product_name} ? Product code: {detailsFg?.product_code}
-              </DialogDescription>
-              <dl className="grid grid-cols-1 gap-3 pt-4 text-left text-xs sm:grid-cols-2">
-                {[
-                  ["Produced", (detailsFg as any)?.produced_quantity ?? detailsFg?.quantity],
-                  ["Available", (detailsFg as any)?.available_quantity],
-                ].map(([label, value]) => (
-                  <div key={String(label)} className="rounded-xl border border-border/60 bg-background/90 p-4 shadow-sm">
-                    <dt className="font-medium uppercase tracking-wide text-muted-foreground">{label}</dt>
-                    <dd className="mt-1 text-lg font-bold tabular-nums text-foreground">
-                      {value == null ? "Unavailable" : Number(value).toLocaleString()}{" "}
-                      {detailsFg?.uom}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            </DialogHeader>
-            <div className="min-h-0 flex-1 overflow-auto px-6 pb-5">
-              <p className="my-4 rounded-xl border border-blue-100 bg-blue-50/60 px-4 py-3 text-xs text-blue-900 dark:border-blue-900/50 dark:bg-blue-950/20 dark:text-blue-200">
-                FIFO: oldest stock received first, matching dispatch allocation. Zero available
-                stock cannot be newly allocated.
-              </p>
-              <div className="overflow-x-auto rounded-xl border border-border/70"><table className="w-full min-w-[980px] table-fixed text-left text-xs">
-                <colgroup><col className="w-[25%]" /><col className="w-[16%]" /><col className="w-[14%]" /><col className="w-[18%]" /><col className="w-[27%]" /></colgroup>
-                <thead className="sticky top-0 z-10 bg-muted text-[11px] uppercase text-muted-foreground">
-                  <tr>
-                    {[
-                      "Batch ID",
-                      "Manufacturing Date",
-                      "Available Qty",
-                      "Status",
-                      "QR Label",
-                    ].map((label) => (
-                      <th key={label} className="border-b px-3 py-3 last:text-right">
-                        {label}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/60">
-                  {detailBatches.map((batch) => {
-                    const expanded = expandedBatches.includes(batch.id);
-                    const available = Number(batch.available_quantity ?? batch.quantity);
-                    const reserved = Number(batch.reserved_quantity ?? 0);
-                    const batchStatus = reserved > 0
-                      ? available > 0 ? "Partially Reserved" : "Reserved for Dispatch"
-                      : available > 0 ? "Available" : "Out of stock";
-                    return (
-                      <Fragment key={batch.id}>
-                        <tr className="align-middle hover:bg-muted/20">
-                          <td className="px-4 py-4">
-                            <p className="break-all font-mono font-semibold leading-5">
-                              {batch.batch_number || batch.serial_number || batch.order_number}
-                            </p>
-                            <button
-                              type="button"
-                              className="mt-2 text-primary underline-offset-4 hover:underline focus-visible:outline focus-visible:outline-2"
-                              aria-expanded={expanded}
-                              aria-controls={`batch-details-${batch.id}`}
-                              onClick={() =>
-                                setExpandedBatches((rows) =>
-                                  expanded
-                                    ? rows.filter((id) => id !== batch.id)
-                                    : [...rows, batch.id],
-                                )
-                              }
-                            >
-                              {expanded ? "Hide details" : "Batch details"}
-                            </button>
-                          </td>
-                          <td className="px-3 py-3 whitespace-nowrap">
-                            {batch.manufacturing_date
-                              ? new Date(batch.manufacturing_date).toLocaleDateString()
-                              : "Unavailable"}
-                          </td>
-                          <td className="px-3 py-3 whitespace-nowrap tabular-nums font-semibold">
-                            {available.toLocaleString()} {batch.uom}
-                          </td>
-                          <td className="px-3 py-3">
-                            <span
-                              className={cn(
-                                "inline-flex whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                                reserved > 0
-                                  ? "border-blue-200 bg-blue-50 text-blue-700"
-                                  : available > 0
-                                    ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300"
-                                    : "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300",
-                              )}
-                            >
-                              {batchStatus}
-                            </span>
-                          </td>
-                          <td className="px-4 py-4">
-                            <div className="ml-auto grid max-w-56 gap-2">
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                className="h-8 w-full justify-start rounded-xl text-xs gap-1.5"
-                                onClick={() => {
-                                  setDetailsFg(null);
-                                  void handleOpenPrintModal(batch);
-                                }}
-                              >
-                                <QrCode className="size-3.5" />
-                                View/Print QR
-                              </Button>
-                            </div>
-                          </td>
-                        </tr>
-                        {expanded && (
-                          <tr id={`batch-details-${batch.id}`} className="bg-muted/20">
-                            <td colSpan={5} className="p-4">
-                              <FgSections sections={(batch as any).sections} />
-                              <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-                                {[
-                                  ["Order Number", batch.order_number],
-                                  ["QC Inspector", batch.inspected_by || "Unavailable"],
-                                  [
-                                    "QC Status",
-                                    (batch.qc_status || batch.status).replaceAll("_", " "),
-                                  ],
-                                  [
-                                    "Inspection Date",
-                                    batch.inspected_at
-                                      ? new Date(batch.inspected_at).toLocaleString()
-                                      : "Unavailable",
-                                  ],
-                                  ["Floor Location", batch.location_code || "Unavailable"],
-                                  [
-                                    "Stock Recorded",
-                                    batch.posted_at
-                                      ? new Date(batch.posted_at).toLocaleString()
-                                      : "Unavailable",
-                                  ],
-                                  [
-                                    "Produced",
-                                    `${batch.produced_quantity ?? batch.quantity} ${batch.uom}`,
-                                  ],
-                                  ["Dispatched", `${batch.dispatched_quantity ?? 0} ${batch.uom}`],
-                                ].map(([label, value]) => (
-                                  <div key={label} className="min-w-0 space-y-1">
-                                    <dt className="text-muted-foreground">{label}</dt>
-                                    <dd className="break-words font-medium">{value}</dd>
-                                  </div>
-                                ))}
-                              </dl>
-                            </td>
-                          </tr>
-                        )}
-                      </Fragment>
-                    );
-                  })}
-                </tbody>
-              </table></div>
-            </div>
-            <DialogFooter className="shrink-0 border-t border-border/60 px-5 py-3">
-              <Button
-                variant="outline"
-                size="sm"
-                className="rounded-xl"
-                onClick={() => setDetailsFg(null)}
-              >
-                Close
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        {loadingGenealogyFgId && <FinishedGoodsQrDialog key={loadingGenealogyFgId}
+          fgId={loadingGenealogyFgId} onClose={() => setLoadingGenealogyFgId(null)} />}
 
+        {/* ========================================================================= */}
         <Dialog
           open={!!scanFg}
           onOpenChange={(open) => {
@@ -828,14 +653,26 @@ function AssemblyFinishedGoodsPage() {
           <DialogContent className="flex w-[calc(100vw-2rem)] max-w-6xl max-h-[88dvh] flex-col gap-0 overflow-hidden rounded-2xl p-0">
             <DialogHeader className="shrink-0 border-b border-border/60 p-5 pr-10">
               <DialogTitle className="flex items-center gap-2 text-foreground">
-                <Layers3 className="size-5 text-primary" /> Material Traceability
+                <Layers3 className="size-5 text-primary" /> {traceabilityFg ? finishedGoodHeading(traceabilityFg) : "Finished Goods Details"}
               </DialogTitle>
               <DialogDescription className="text-xs">
-                Original GRN material batches consumed to manufacture this finished-goods batch.
+                {[traceabilityFg?.product_name, traceabilityFg?.main_fg_id, traceabilityFg?.order_number].filter(Boolean).join(" · ")}
               </DialogDescription>
             </DialogHeader>
 
             <div className="min-h-0 flex-1 overflow-auto p-5 space-y-5">
+              {traceabilityFg && (
+                <dl className="grid grid-cols-2 gap-3 rounded-xl border p-4 text-sm sm:grid-cols-4">
+                  <TraceabilityInfo label="Assembly Unit" value={traceabilityFg.assembly_unit_code} mono />
+                  <TraceabilityInfo label="Storage Location" value={traceabilityFg.location_code} />
+                  <TraceabilityInfo label="Available" value={traceabilityFg.available_quantity == null ? null : `${traceabilityFg.available_quantity} ${traceabilityFg.uom}`} />
+                  <TraceabilityInfo label="Dispatched" value={traceabilityFg.dispatched_quantity == null ? null : `${traceabilityFg.dispatched_quantity} ${traceabilityFg.uom}`} />
+                  <TraceabilityInfo label="Finished Goods Batch" value={traceabilityFg.batch_number} mono />
+                  <TraceabilityInfo label="Serial Number" value={traceabilityFg.serial_number} mono />
+                  <TraceabilityInfo label="QC Status" value={traceabilityFg.qc_status?.replaceAll("_", " ")} />
+                  <TraceabilityInfo label="Manufactured" value={traceabilityFg.manufacturing_date ? formatIstDate(traceabilityFg.manufacturing_date) : null} />
+                </dl>
+              )}
               {traceabilityLoading && (
                 <div
                   role="status"
@@ -863,39 +700,26 @@ function AssemblyFinishedGoodsPage() {
                 </div>
               )}
 
-              <FgSections sections={(traceabilityData?.finished_goods as any)?.sections} />
               {traceabilityData && !traceabilityLoading && (
                 <>
+                  <FinishedGoodsMainQrs data={traceabilityData} />
                   <section aria-labelledby="fg-traceability-info-heading" className="space-y-2">
                     <h3 id="fg-traceability-info-heading" className="text-sm font-semibold">
                       Finished Goods Information
                     </h3>
                     <dl className="grid grid-cols-2 gap-3 rounded-xl border border-border/70 bg-white p-4 text-xs sm:grid-cols-4">
                       <TraceabilityInfo
-                        label="Finished Goods Batch"
-                        value={traceabilityData.finished_goods.fg_batch_number}
-                      />
-                      <TraceabilityInfo
                         label="Product Name"
                         value={traceabilityData.finished_goods.product_name}
                       />
                       <TraceabilityInfo
                         label="Product Code"
-                        value={traceabilityData.finished_goods.product_code}
-                        mono
-                      />
-                      <TraceabilityInfo
-                        label="Serial Number"
-                        value={traceabilityData.finished_goods.serial_number}
+                        value={displayMaterialCode(traceabilityData.finished_goods.product_code)}
                         mono
                       />
                       <TraceabilityInfo
                         label="Finished Quantity"
                         value={`${traceabilityData.finished_goods.finished_quantity} ${traceabilityData.finished_goods.uom}`}
-                      />
-                      <TraceabilityInfo
-                        label="QC Status"
-                        value={traceabilityData.finished_goods.qc_status}
                       />
                       <TraceabilityInfo
                         label="Assembly Order"
@@ -956,9 +780,38 @@ function AssemblyFinishedGoodsPage() {
                     )}
                   </section>
 
+                  <section aria-labelledby="fg-required-materials-heading" className="space-y-2">
+                    <h3 id="fg-required-materials-heading" className="text-sm font-semibold">Required sub-materials</h3>
+                    {(traceabilityData.assembly.serialized_unit_count ?? 0) > 1 && (
+                      <p className="text-xs text-muted-foreground">Requirements and consumption are recorded for the assembly order shared by these finished units.</p>
+                    )}
+                    {traceabilityData.required_materials?.length ? (
+                      <div className="overflow-x-auto rounded-xl border">
+                        <table className="w-full min-w-[460px] text-left text-xs">
+                          <thead className="bg-muted/50 text-xs text-muted-foreground">
+                            <tr>
+                              <th scope="col" className="px-3 py-2">Sub-material / Child QR</th>
+                              <th scope="col" className="px-3 py-2 text-right">Required</th>
+                              <th scope="col" className="px-3 py-2 text-right">Verified used</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y">
+                            {traceabilityData.required_materials.map((material) => (
+                              <tr key={`${material.material_code}:${material.uom}`}>
+                                <td className="px-3 py-2"><p className="font-medium">{displayMaterialCode(material.material_name)}</p><p className="break-all font-mono text-muted-foreground">{displayMaterialCode(material.material_code)}</p></td>
+                                <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">{material.required_quantity == null ? "Unavailable" : `${traceabilityQuantity(material.required_quantity)} ${material.uom}`}</td>
+                                <td className="whitespace-nowrap px-3 py-2 text-right font-semibold tabular-nums">{traceabilityQuantity(material.verified_quantity)} {material.uom}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : <p className="rounded-xl border p-4 text-sm text-muted-foreground">No material requirements were recorded for this order.</p>}
+                  </section>
+
                   <section aria-labelledby="fg-consumed-materials-heading" className="space-y-2">
                     <h3 id="fg-consumed-materials-heading" className="text-sm font-semibold">
-                      Consumed Materials
+                      Sub-materials used
                     </h3>
                     <PrintAllMaterialQrs
                       key={traceabilityData.finished_goods.fg_id}
@@ -992,13 +845,16 @@ function AssemblyFinishedGoodsPage() {
                           <tbody className="divide-y divide-border/60">
                             {traceabilityData.consumed_materials.map((material) => (
                               <tr
-                                key={`${material.material_code}-${material.grn_batch_id}-${material.original_qr_identity}`}
+                                key={`${material.material_code}-${material.component_putaway_id ?? material.grn_batch_id}-${material.original_qr_identity}`}
                                 className="align-top"
                               >
-                                <td className="px-3 py-3 font-medium">{material.material_name}</td>
-                                <td className="px-3 py-3 font-mono">{material.material_code}</td>
+                                <td className="px-3 py-3 font-medium">{displayMaterialCode(material.material_name)}</td>
+                                <td className="px-3 py-3 font-mono">{displayMaterialCode(material.material_code)}</td>
                                 <td className="px-3 py-3 font-mono">
                                   {material.batch_number || "Unavailable"}
+                                  {material.grn_reference.grn_number && material.grn_reference.grn_number !== material.batch_number && (
+                                    <p className="mt-1 text-muted-foreground">{material.grn_reference.grn_number}</p>
+                                  )}
                                 </td>
                                 <td className="px-3 py-3 text-right tabular-nums font-semibold">
                                   {traceabilityQuantity(material.quantity_consumed)}
@@ -1029,7 +885,7 @@ function AssemblyFinishedGoodsPage() {
                                       className="h-7 whitespace-nowrap text-[11px]"
                                       onClick={() => setQrMaterial(material)}
                                     >
-                                      View Original QR
+                                      View QR & Genealogy
                                     </Button>
                                   </div>
                                 </td>
@@ -1075,7 +931,7 @@ function AssemblyFinishedGoodsPage() {
                                 }
                                 className="align-top"
                               >
-                                <td className="px-3 py-3 font-mono">{record.material_code}</td>
+                                <td className="px-3 py-3 font-mono">{displayMaterialCode(record.material_code)}</td>
                                 <td className="px-3 py-3 font-mono">
                                   {record.batch_number || "Unverified"}
                                 </td>
@@ -1097,11 +953,22 @@ function AssemblyFinishedGoodsPage() {
                       </div>
                     </section>
                   )}
+                  <FgSections sections={traceabilityData.finished_goods.sections}
+                    renderGenealogy={(section) => <SectionGenealogy section={section} data={traceabilityData} />} />
                 </>
               )}
             </div>
 
             <DialogFooter className="shrink-0 border-t border-border/60 px-5 py-3">
+              {traceabilityFg && (
+                <Button variant="outline" size="sm" onClick={() => {
+                  const fg = traceabilityFg;
+                  setTraceabilityFg(null);
+                  void handleOpenPrintModal(fg);
+                }}>
+                  <QrCode className="size-4" /> View / Print QR
+                </Button>
+              )}
               <Button variant="outline" size="sm" onClick={() => setTraceabilityFg(null)}>
                 Close
               </Button>
@@ -1111,8 +978,9 @@ function AssemblyFinishedGoodsPage() {
 
         {qrMaterial && (
           <OriginalMaterialQrPreview
-            key={`${qrMaterial.grn_batch_id}-${qrMaterial.original_qr_identity}`}
+            key={`${qrMaterial.component_putaway_id ?? qrMaterial.grn_batch_id}-${qrMaterial.original_qr_identity}`}
             material={qrMaterial}
+            data={traceabilityData}
             onClose={() => setQrMaterial(null)}
           />
         )}
@@ -1137,7 +1005,7 @@ function AssemblyFinishedGoodsPage() {
                     />
                     <TraceabilityInfo
                       label="Material Code"
-                      value={selectedMaterial.material_code}
+                      value={displayMaterialCode(selectedMaterial.material_code)}
                       mono
                     />
                     <TraceabilityInfo
@@ -1205,7 +1073,7 @@ function AssemblyFinishedGoodsPage() {
                               <span className="break-all font-mono">{eventId}</span>
                               <span className="whitespace-nowrap tabular-nums">
                                 {event
-                                  ? `${traceabilityQuantity(event.quantity_consumed)} ${event.uom} · ${new Date(event.consumed_at).toLocaleString()}`
+                                  ? `${traceabilityQuantity(event.quantity_consumed)} ${event.uom} · ${formatIstDateTime(event.consumed_at)}`
                                   : "Event details unavailable"}
                               </span>
                             </div>
@@ -1288,7 +1156,7 @@ function AssemblyFinishedGoodsPage() {
                     <div className="flex justify-between border-b border-border/40 pb-1">
                       <span className="text-muted-foreground">Item SKU:</span>
                       <span className="font-mono font-bold text-foreground">
-                        {selectedFg.product_code}
+                        {displayMaterialCode(selectedFg.product_code)}
                       </span>
                     </div>
                     <div className="flex justify-between border-b border-border/40 pb-1">
@@ -1317,7 +1185,7 @@ function AssemblyFinishedGoodsPage() {
                       <span className="text-muted-foreground">Certified:</span>
                       <span className="text-foreground">
                         {selectedFg.posted_at
-                          ? new Date(selectedFg.posted_at).toLocaleDateString()
+                          ? formatIstDate(selectedFg.posted_at)
                           : "Today"}
                       </span>
                     </div>

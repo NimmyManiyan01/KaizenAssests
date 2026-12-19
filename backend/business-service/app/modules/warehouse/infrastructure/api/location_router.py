@@ -394,7 +394,7 @@ async def create_warehouse_zone(
     zone = WarehouseZoneModel(
         warehouse_ref_id=warehouse.id,
         zone_code=code,
-        zone_name=code,
+        zone_name=payload.zone_name,
         description=payload.description,
         status="ACTIVE",
     )

@@ -1,6 +1,7 @@
-import { AsnJourneyPanel } from "@/components/wms/asn-journey-panel";
+import { formatIstDate, formatIstDateTime, istDateKey, parseWareHubDate } from "@/lib/ist-date-time";
+import { displayMaterialCode } from "@/lib/material-code-display";
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   ArrowDownToLine,
@@ -12,7 +13,6 @@ import {
   Loader2,
   RefreshCw,
   Search,
-  ShieldCheck,
 } from "lucide-react";
 import { AppShell, StatusBadge } from "@/components/wms/app-shell";
 import { Button } from "@/components/ui/button";
@@ -29,7 +29,7 @@ import { toast } from "sonner";
 
 export const Route = createFileRoute("/reports")({
   beforeLoad: () => requireAuth(),
-  component: ReportsPage,
+  component: () => <ReportsPage />,
 });
 type Bucket = "PENDING" | "IN_PROGRESS" | "DONE" | "ATTENTION" | "CANCELLED" | "OTHER";
 type Definition = {
@@ -48,7 +48,6 @@ type ReportSummary = Definition & {
   statuses: { status: string; count: number }[];
 };
 type Catalog = {
-  journey_access: boolean;
   modules: { key: string; label: string }[];
   reports: Definition[];
   scope: string;
@@ -62,7 +61,7 @@ type Summary = {
   note: string;
 };
 type Row = Record<string, unknown> & { id: string; lifecycle: Bucket };
-const DASHBOARD_BUCKETS: Bucket[] = ["PENDING", "IN_PROGRESS", "DONE"];
+const DASHBOARD_BUCKETS: Bucket[] = ["PENDING", "IN_PROGRESS", "DONE", "ATTENTION", "CANCELLED", "OTHER"];
 const COLORS: Record<Bucket, string> = {
   PENDING: "#8A5100",
   IN_PROGRESS: "#16479C",
@@ -81,27 +80,17 @@ function display(value: unknown, key = ""): string {
   if (typeof value === "object") return JSON.stringify(value);
   if (/(?:_at|_date)$/.test(key) || key === "expected_arrival") {
     const raw = String(value);
-    if (!Number.isNaN(Date.parse(raw))) {
-      const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(raw);
-      const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/.test(raw);
-      const date = new Date(dateOnly ? raw + "T00:00:00" : raw);
-      const formatted = date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
-      return dateOnly || (!zoned && date.getHours() === 0 && date.getMinutes() === 0)
-        ? formatted : formatted + ", " + date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+    if (!Number.isNaN(parseWareHubDate(raw).getTime())) {
+      return /^\d{4}-\d{2}-\d{2}$/.test(raw)
+        ? formatIstDate(raw, { dateStyle: "medium" })
+        : formatIstDateTime(raw, { dateStyle: "medium", timeStyle: "short" });
     }
   }
   if (key === "status" || key.endsWith("_type")) return label(String(value)).toLowerCase().replace(/^./, (c) => c.toUpperCase());
-  return String(value);
+  return /^(?:material|item|product|package|master|parent_material|source_package)(?:_code|_name)?$/.test(key)
+    ? displayMaterialCode(String(value))
+    : String(value);
 }
-const moduleDescriptions: Record<string, string> = {
-  supplier: "Shipment notices and finished-goods pickup requests for your supplier operation.",
-  gate: "Inbound arrivals, active vehicles, and completed gate movements.",
-  grn: "Review goods receipt notes and received quantities.",
-  warehouse: "Storage stock, putaway, material picking, and issue transactions.",
-  assembly: "Review production orders, quality inspections, and finished goods.",
-  dispatch: "Dispatch orders and outbound delivery progress.",
-};
-
 const moduleReportKeys: Record<string, string[]> = {
   gate: ["gate_entries", "gate_pickups"],
   supplier: ["asns", "fg_requests"],
@@ -110,6 +99,38 @@ const moduleReportKeys: Record<string, string[]> = {
   assembly: ["orders", "inspections", "finished_goods"],
   dispatch: ["dispatches"],
 };
+
+const facilityModules = [
+  { key: "supplier", label: "Supplier & ASN", reports: ["asns"] },
+  { key: "gate", label: "Gate Entry / Exit", reports: ["gate_entries"] },
+  { key: "dock", label: "Dock Allocation", reports: ["docks"] },
+  { key: "grn", label: "GRN & Receiving", reports: ["receipts"] },
+  { key: "damage", label: "Damage Claims", reports: ["claims", "returns", "replacement_shipments"] },
+  { key: "warehouse", label: "Warehouse & Inventory", reports: ["stock", "putaways", "issues"] },
+  { key: "picking", label: "Material Requisition & Picking", reports: ["requisitions", "material_requests", "picks", "pickup_batches"] },
+  { key: "assembly", label: "Projects & Assembly", reports: ["orders"] },
+  { key: "quality", label: "Quality Management", reports: ["inspections"] },
+  { key: "dispatch", label: "Finished Goods & Dispatch", reports: ["finished_goods", "fg_requests", "dispatches", "gate_pickups"] },
+];
+
+const generalReport = { key: "", label: "General Report — All Modules" };
+
+function lifecycleCounts(reports: ReportSummary[]) {
+  const counts: Record<Bucket, number> = { PENDING: 0, IN_PROGRESS: 0, DONE: 0, ATTENTION: 0, CANCELLED: 0, OTHER: 0 };
+  for (const row of reports) {
+    for (const key of Object.keys(counts) as Bucket[]) counts[key] += row.counts[key];
+  }
+  return counts;
+}
+
+function downloadCsv(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 type KpiDefinition = { title: string; value: number; help: string; tone: string };
 
@@ -197,7 +218,15 @@ function Breakdown({ counts, total }: { counts: Record<Bucket, number>; total: n
     </div>
   );
 }
-function ReportsPage() {
+export type BusinessReportView = {
+  title: string;
+  description: string;
+  keys?: readonly string[];
+  facility?: boolean;
+  pending?: string;
+};
+
+export function ReportsPage({ view, children }: { view?: BusinessReportView; children?: ReactNode }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [summary, setSummary] = useState<Summary>();
   const [records, setRecords] = useState<{
@@ -207,7 +236,6 @@ function ReportsPage() {
     quantity_totals: Record<string, number | string>[];
   }>();
   const [module, setModule] = useState("");
-  const [section, setSection] = useState<"analytics" | "journey">("analytics");
   const [report, setReport] = useState("");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
@@ -231,12 +259,19 @@ function ReportsPage() {
   const [detailError, setDetailError] = useState("");
   const detailRequest = useRef(0);
   const invalidDates = !!start && !!end && start > end;
-  const reports = useMemo(
-    () => (catalog?.reports || []).filter((r) =>
-      r.module === module && (moduleReportKeys[module] || []).includes(r.key),
-    ),
-    [catalog, module],
-  );
+  const facility = view?.facility === true;
+  const isGeneral = facility && !module;
+  const selectedModule = facilityModules.find((item) => item.key === module);
+  const summaryModule = facility ? "" : module;
+  const available = useMemo(() => (catalog?.reports || []).filter((r) =>
+    view ? !view.keys || view.keys.includes(r.key) : (moduleReportKeys[r.module] || []).includes(r.key),
+  ), [catalog, view]);
+  const reports = available.filter((r) => facility
+    ? isGeneral || selectedModule?.reports.includes(r.key)
+    : r.module === module);
+  const modules = facility
+    ? [generalReport, ...facilityModules.filter((m) => available.some((r) => m.reports.includes(r.key)))]
+    : catalog?.modules.filter((m) => available.some((r) => r.module === m.key));
   const definition = reports.find((r) => r.key === report);
   const selectedSummary = summary?.reports.find((r) => r.key === report);
   useEffect(() => {
@@ -255,13 +290,23 @@ function ReportsPage() {
           setCatalog(data);
           const roles = getUserInfo()?.roles || [];
           const preferred = roles.includes("SUPPLIER") ? "supplier" : roles.includes("ASSEMBLY_MANAGER") ? "assembly" : roles.includes("DISPATCH_MANAGER") ? "dispatch" : roles.includes("GRN") ? "grn" : roles.includes("GATE_SECURITY") ? "gate" : roles.some((role) => role.startsWith("WAREHOUSE")) ? "warehouse" : "";
-          const initialModule = data.modules.some((item) => item.key === preferred)
+          const eligible = data.reports.filter((item) => view
+            ? !view.keys || view.keys.includes(item.key)
+            : (moduleReportKeys[item.module] || []).includes(item.key));
+          if (view?.facility) {
+            setModule("");
+            setReport(eligible.find((item) => item.key === "asns")?.key || eligible[0]?.key || "");
+            return;
+          }
+          const initialModule = eligible.some((item) => item.module === preferred)
             ? preferred
-            : data.modules[0]?.key || "";
+            : view?.keys ? eligible.find((item) => item.key === view.keys?.[0])?.module || eligible[0]?.module || ""
+            : data.modules.find((item) => eligible.some((row) => row.module === item.key))?.key || "";
           setModule(initialModule);
-          setReport((current) => current || data.reports.find((item) =>
-            item.module === initialModule && (moduleReportKeys[initialModule] || []).includes(item.key)
-          )?.key || "");
+          const firstReport = view?.keys?.find((key) =>
+            eligible.some((item) => item.module === initialModule && item.key === key),
+          );
+          setReport(firstReport || eligible.find((item) => item.module === initialModule)?.key || "");
         }
       })
       .catch((e: Error) => {
@@ -273,14 +318,14 @@ function ReportsPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [view]);
   useEffect(() => {
     if (!catalog || invalidDates) return;
     let active = true;
     setLoading(true);
     setError("");
     api
-      .getOperationalReport("summary", { module, start, end })
+      .getOperationalReport("summary", { module: summaryModule, start, end })
       .then((data: Summary) => {
         if (active) setSummary(data);
       })
@@ -296,7 +341,7 @@ function ReportsPage() {
     return () => {
       active = false;
     };
-  }, [catalog, module, start, end, refresh, invalidDates]);
+  }, [catalog, summaryModule, start, end, refresh, invalidDates]);
   useEffect(() => {
     if (!report || invalidDates) return;
     let active = true;
@@ -339,18 +384,36 @@ function ReportsPage() {
   };
   const chooseModule = (key: string) => {
     setModule(key);
-    chooseReport(catalog?.reports.find((r) =>
-      r.module === key && (moduleReportKeys[key] || []).includes(r.key)
-    )?.key || "");
+    if (facility) {
+      const group = facilityModules.find((item) => item.key === key);
+      const first = group?.reports.find((item) => available.some((r) => r.key === item));
+      chooseReport(first || (key === "" ? available.find((r) => r.key === "asns")?.key || available[0]?.key : "") || "");
+      return;
+    }
+    chooseReport(available.find((r) => r.module === key)?.key || "");
   };
-  const dashboardKpis = summary && module ? moduleKpis(module, summary) : [];
   const dashboardReports = summary?.reports.filter((item) =>
-    item.module === module && (moduleReportKeys[module] || []).includes(item.key),
+    reports.some((r) => r.key === item.key),
   ) || [];
-  const dashboardCounts = DASHBOARD_BUCKETS.reduce((counts, key) => {
-    counts[key] = dashboardReports.reduce((sum, item) => sum + (item.counts[key] || 0), 0);
-    return counts;
-  }, { PENDING: 0, IN_PROGRESS: 0, DONE: 0, ATTENTION: 0, CANCELLED: 0, OTHER: 0 } as Record<Bucket, number>);
+  const dashboardCounts = lifecycleCounts(dashboardReports);
+  const modulePerformance = facilityModules.filter((group) => modules?.some((item) => item.key === group.key)).map((group) => {
+    const rows = dashboardReports.filter((r) => group.reports.includes(r.key));
+    return { ...group, total: rows.reduce((sum, row) => sum + row.total, 0), counts: lifecycleCounts(rows) };
+  });
+  const workload = isGeneral ? modulePerformance : dashboardReports;
+  const maxWorkload = Math.max(1, ...workload.map((item) => item.total));
+  const reportTotal = dashboardReports.reduce((sum, item) => sum + item.total, 0);
+  const dashboardKpis = !summary ? [] : facility ? [
+    { title: "Business records", value: reportTotal, help: "Records in the selected period", tone: "text-blue-700" },
+    { title: "In progress", value: dashboardCounts.IN_PROGRESS, help: "Records with an active lifecycle status", tone: "text-violet-700" },
+    { title: "Completed", value: dashboardCounts.DONE, help: "Records with a completed lifecycle status", tone: "text-emerald-700" },
+    { title: "Needs attention", value: dashboardCounts.ATTENTION, help: "Records with an exception status", tone: "text-amber-700" },
+    ...(isGeneral ? ["asns", "receipts", "orders", "dispatches"].flatMap((key) =>
+      dashboardReports.filter((row) => row.key === key),
+    ) : dashboardReports).map((row) => ({
+      title: row.label, value: row.total, help: row.date_basis, tone: "text-blue-700",
+    })),
+  ] : module && !view?.keys ? moduleKpis(module, summary) : [];
   const dashboardLifecycleTotal = DASHBOARD_BUCKETS.reduce((sum, key) => sum + dashboardCounts[key], 0);
   const openDetail = async (row: Row) => {
     const version = ++detailRequest.current;
@@ -381,18 +444,25 @@ function ReportsPage() {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.detail || "Export failed");
       }
-      const url = URL.createObjectURL(await response.blob());
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = report + "-" + new Date().toISOString().slice(0, 10) + ".csv";
-      a.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadCsv(await response.blob(), report + "-" + istDateKey() + ".csv");
       toast.success("Filtered report exported");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Unable to export report");
     } finally {
       setExporting(false);
     }
+  };
+  const exportSummary = () => {
+    const groups = isGeneral ? modulePerformance : modulePerformance.filter((group) => group.key === module);
+    const rows = [
+      ["Module", "Workflow", "From", "Through", "Records", "Pending", "In progress", "Done", "Needs attention", "Cancelled", "Other"],
+      ...groups.flatMap((group) => dashboardReports.filter((row) => group.reports.includes(row.key)).map((row) => [
+        group.label, row.label, start, end, row.total, row.counts.PENDING, row.counts.IN_PROGRESS,
+        row.counts.DONE, row.counts.ATTENTION, row.counts.CANCELLED, row.counts.OTHER,
+      ])),
+    ];
+    const csv = rows.map((row) => row.map((cell) => '"' + String(cell).replaceAll('"', '""') + '"').join(",")).join("\r\n");
+    downloadCsv(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }), `${module || "general-report"}-summary.csv`);
   };
   const columns = definition
     ? Array.from(
@@ -404,6 +474,9 @@ function ReportsPage() {
               "grn_number",
               "vehicle_number",
               "material_name",
+              "location_code",
+              "destination_bin_code",
+              "batch_number",
               "product_name",
               "customer_name",
               "quantity",
@@ -433,10 +506,10 @@ function ReportsPage() {
           <span className="supplier-page-title-icon inline-flex size-11 shrink-0 items-center justify-center rounded-xl border border-white/30 bg-white/15 text-white">
             <BarChart3 className="size-5" aria-hidden="true" />
           </span>
-          Reports &amp; Analytics
+          {view?.title ?? "Reports & Analytics"}
         </span>
       }
-      subtitle="Operational progress, shipment history, and workflow status."
+      subtitle={view?.description ?? "Operational progress, shipment history, and workflow status."}
       actions={
         <Button
           data-refresh-control="true"
@@ -453,76 +526,8 @@ function ReportsPage() {
       }
     >
       <div className="reports-workspace space-y-5 pb-8">
-        <section className="reports-overview rounded-2xl border border-blue-200 p-5 shadow-sm">
-          <div className="reports-overview-layout">
-            <div>
-              <p className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.12em] text-primary">
-                <BarChart3 className="size-4" />
-                Operational intelligence
-              </p>
-              <h2
-                className="mt-3 text-2xl font-semibold tracking-tight sm:text-3xl"
-                style={{ color: "#10213A", fontSize: "22px" }}
-              >
-                {module
-                  ? catalog?.modules.find((m) => m.key === module)?.label
-                  : "Your operational overview"}
-              </h2>
-              <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-                {moduleDescriptions[module] || "Review authorized operational records. Select a module to focus its workflows and source records."}
-              </p>
-            </div>
-            <div className="reports-scope rounded-xl border border-blue-200 bg-white/40 p-4 text-xs leading-6">
-              <div className="flex items-start gap-2 font-semibold text-primary">
-                <ShieldCheck className="mt-1 size-4 shrink-0" />
-                {catalog?.scope || "Checking reporting access"}
-              </div>
-              <p>
-                {summary
-                  ? "Updated " + new Date(summary.generated_at).toLocaleString()
-                  : "Read-only operational reports"}
-              </p>
-            </div>
-          </div>
-        </section>
-        {catalog?.journey_access && (
-          <div
-            className="reports-tabs flex flex-wrap gap-2 rounded-xl border bg-white p-2"
-            role="tablist"
-            aria-label="Report sections"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={section === "analytics"}
-              className={
-                "rounded-xl px-5 py-2.5 text-sm font-semibold " +
-                (section === "analytics"
-                  ? "bg-blue-700 text-white"
-                  : "text-slate-600 hover:bg-slate-50")
-              }
-              onClick={() => setSection("analytics")}
-            >
-              Analytics & records
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={section === "journey"}
-              className={
-                "rounded-xl px-5 py-2.5 text-sm font-semibold " +
-                (section === "journey"
-                  ? "bg-blue-700 text-white"
-                  : "text-slate-600 hover:bg-slate-50")
-              }
-              onClick={() => {
-                setSection("journey");
-              }}
-            >
-              ASN journey
-            </button>
-          </div>
-        )}
+        {view?.pending && <p className="rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm text-slate-700">{view.pending}</p>}
+        {children}
         <section
           className="reports-filters rounded-2xl border bg-white p-5 shadow-sm"
           aria-label="Report filters"
@@ -530,13 +535,12 @@ function ReportsPage() {
           <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
             Module
             <select
-              disabled={section === "journey"}
               aria-label="Report module"
               className={controls}
               value={module}
               onChange={(e) => chooseModule(e.target.value)}
             >
-              {catalog?.modules.map((m) => (
+              {modules?.map((m) => (
                 <option key={m.key} value={m.key}>
                   {m.label}
                 </option>
@@ -594,20 +598,22 @@ function ReportsPage() {
             {invalidDates ? "Choose an end date on or after the start date." : error}
           </div>
         )}
-        {section === "journey" && catalog?.journey_access && (
-          <AsnJourneyPanel start={start} end={end} refreshKey={refresh} />
-        )}
-        <div className={section === "analytics" ? "reports-analytics-content" : "hidden"}>
-          {loading && !summary && !error ? (
+        <div className="reports-analytics-content">
+          {loading && !error && !invalidDates ? (
             <div className="flex h-40 items-center justify-center gap-3 text-muted-foreground">
               <Loader2 className="size-5 animate-spin" />
               Loading analytics...
             </div>
           ) : (
             summary &&
-            !invalidDates && (
+            !invalidDates && !loading && (
               <>
-                <section className="reports-kpis grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="Activity summary">
+                {facility && <div className="flex justify-end">
+                  <Button variant="outline" onClick={exportSummary} className="rounded-xl">
+                    <ArrowDownToLine className="size-4" /> Export summary CSV
+                  </Button>
+                </div>}
+                {dashboardKpis.length > 0 && <section className="reports-kpis grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="Activity summary">
                   {dashboardKpis.map((k, index) => {
                     const KpiIcon = [Activity, Clock3, RefreshCw, CheckCircle2][index] || Activity;
                     return (
@@ -623,16 +629,15 @@ function ReportsPage() {
                       </div>
                     );
                   })}
-                </section>
+                </section>}
                 <section className="reports-chart-grid grid gap-5 lg:grid-cols-[1.4fr_1fr]" aria-label="Activity charts">
                   <div className="rounded-2xl border bg-white p-5 shadow-sm">
                     <h3 className="font-semibold">Module workload</h3>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Record volume for the workflows that matter to this module.
+                      {isGeneral ? "Record volume by business module." : "Record volume by workflow."}
                     </p>
                     <div className="mt-5 space-y-5">
-                      {dashboardReports.map((item) => {
-                        const maximum = Math.max(...dashboardReports.map((entry) => entry.total), 1);
+                      {workload.map((item) => {
                         return (
                           <div key={item.key}>
                             <div className="mb-2 flex items-center justify-between gap-4 text-sm">
@@ -640,7 +645,7 @@ function ReportsPage() {
                               <span className="font-semibold tabular-nums text-slate-900">{number(item.total)}</span>
                             </div>
                             <div className="h-2.5 overflow-hidden rounded-full bg-slate-100">
-                              <div className="h-full rounded-full bg-blue-700" style={{ width: `${Math.max((item.total / maximum) * 100, item.total ? 5 : 0)}%` }} />
+                              <div className="h-full rounded-full bg-blue-700" style={{ width: `${(item.total / maxWorkload) * 100}%` }} />
                             </div>
                           </div>
                         );
@@ -678,6 +683,18 @@ function ReportsPage() {
                     </div>
                   </div>
                 </section>
+                {isGeneral && <section className="overflow-x-auto rounded-2xl border bg-white p-5 shadow-sm">
+                  <h3 className="mb-3 font-semibold">Module performance</h3>
+                  <table className="w-full min-w-[560px] text-left text-sm">
+                    <thead className="bg-blue-50"><tr>{["Module", "Records", "Pending", "In progress", "Completed", "Needs attention"].map((heading) =>
+                      <th className="p-3" scope="col" key={heading}>{heading}</th>)}</tr></thead>
+                    <tbody>{modulePerformance.map((row) => <tr className="border-b" key={row.key}>
+                      <th className="p-3" scope="row"><Button variant="link" className="h-auto p-0" onClick={() => chooseModule(row.key)}>{row.label}</Button></th>
+                      {[row.total, row.counts.PENDING, row.counts.IN_PROGRESS, row.counts.DONE, row.counts.ATTENTION].map((value, index) =>
+                        <td key={index} className="p-3 tabular-nums">{number(value)}</td>)}
+                    </tr>)}</tbody>
+                  </table>
+                </section>}
                 <section className="reports-workflows rounded-2xl border bg-white p-5 shadow-sm">
                   <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="font-semibold">Workflow performance</h3>

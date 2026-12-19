@@ -39,15 +39,6 @@ test.describe('Module 03: Admin Management & System Governance', () => {
     await expect(tableOrList).toBeVisible({ timeout: 10000 });
   });
 
-  test('TC-ADM-003: Supplier Management screen loads vendor directory', async ({ page }) => {
-    await loginAsAdmin(page);
-    await page.goto('/admin/suppliers');
-    await page.waitForLoadState('networkidle');
-
-    expect(page.url()).toContain('/admin/suppliers');
-    await expect(page.getByText(/supplier|vendor/i).first()).toBeVisible();
-  });
-
   test('TC-ADM-004: Security Audit Trail loads with system activity records', async ({ page }) => {
     await loginAsAdmin(page);
     await page.goto('/admin/audit');
