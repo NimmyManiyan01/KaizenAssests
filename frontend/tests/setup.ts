@@ -23,3 +23,6 @@ class MemoryStorage implements Storage {
 (globalThis as any).window = globalThis;
 (globalThis as any).sessionStorage = new MemoryStorage();
 (globalThis as any).localStorage = new MemoryStorage();
+if (!(globalThis as any).location) {
+  (globalThis as any).location = new URL("http://localhost/");
+}
