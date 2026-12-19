@@ -61,7 +61,7 @@ jobs:
 
       - name: Run Backend Unit Tests
         env:
-          DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          DATABASE_URL: "sqlite+aiosqlite:///./test_ci.db"
         run: |
           pytest -v --maxfail=5
 

@@ -8,7 +8,8 @@ export default defineConfig({
     maxWorkers: 1,
     environment: "node",
     setupFiles: ["./tests/setup.ts"],
-    include: ["tests/**/*.test.tsx"],
+    include: ["tests/**/*.test.tsx", "tests/**/*.test.ts"],
+    exclude: ["tests/e2e/**", "node_modules/**"],
     clearMocks: true,
     server: {
       deps: {
