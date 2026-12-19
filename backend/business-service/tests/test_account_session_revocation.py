@@ -9,6 +9,7 @@ import pytest_asyncio
 from fastapi import Depends, FastAPI
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 from app.common.persistence.models import SupplierModel, SupplierUserModel
 from app.config.settings import Settings
@@ -45,7 +46,7 @@ async def fixture(monkeypatch):
     settings = Settings(environment="test", staff_refresh_enabled=True)
     monkeypatch.setattr(auth, "get_settings", lambda: settings)
     monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(database, "AsyncSessionFactory", factory)
 
