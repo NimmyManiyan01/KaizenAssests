@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   test: {
-    pool: "forks",
-    maxWorkers: 1,
+    pool: "threads",
+    fileParallelism: false,
     environment: "node",
     setupFiles: ["./tests/setup.ts"],
     include: ["tests/**/*.test.tsx", "tests/**/*.test.ts"],
