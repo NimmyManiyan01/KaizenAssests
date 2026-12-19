@@ -7,7 +7,7 @@ import type { HseDefinition, HseEquipmentCategory, HseMasterData, HseMasterKind,
  */
 
 function resolveBusinessApiUrl(): string {
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && window.location?.hostname) {
     if (window.location.hostname.includes("azurecontainerapps.io")) {
       return "https://kaizen-wms-backend.graybeach-6b6c99c3.centralindia.azurecontainerapps.io";
     }
@@ -16,10 +16,10 @@ function resolveBusinessApiUrl(): string {
     (typeof import.meta !== "undefined" &&
       (import.meta.env?.VITE_BUSINESS_API_URL || import.meta.env?.VITE_BUSINESS_SERVICE_URL)) ||
     "";
-  if (envUrl && !(typeof window !== "undefined" && window.location.protocol === "https:" && envUrl.includes("localhost"))) {
+  if (envUrl && !(typeof window !== "undefined" && window.location?.protocol === "https:" && envUrl.includes("localhost"))) {
     return envUrl;
   }
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && window.location?.hostname) {
     if (window.location.hostname.includes("loca.lt")) {
       return "https://wms-mobile-backend-8000.loca.lt";
     }
