@@ -597,14 +597,13 @@ function AssemblyProductionPage() {
                         <td className="py-3.5 px-3 text-center align-middle">
                           <div className="flex flex-col items-center justify-center gap-2 [&_button]:h-auto [&_button]:min-h-7 [&_button]:max-w-full [&_button]:whitespace-normal [&_button]:py-1">
                             {(readOnly || (order.traceability_required && order.can_complete)) && (
-                              <Button size="sm" variant="outline" onClick={() => void handleOpenConsumption(order)}
-<<<<<<< HEAD
-                                className="h-8 whitespace-nowrap px-3 text-xs font-semibold gap-1.5 rounded-lg">
-                                <Package className="size-3.5 shrink-0" /> Record Material Consumption
-=======
-                                className="h-7 px-3 text-xs font-semibold gap-1.5 rounded-lg">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => void handleOpenConsumption(order)}
+                                className="h-7 px-3 text-xs font-semibold gap-1.5 rounded-lg"
+                              >
                                 <Package className="size-3.5 shrink-0" /> {readOnly ? "View Consumption History" : "Record Material Consumption"}
->>>>>>> origin/Version-1
                               </Button>
                             )}
                             {/* Action: Start Production */}
