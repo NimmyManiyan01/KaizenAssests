@@ -2,6 +2,12 @@ import { defineConfig } from "@lovable.dev/vite-tanstack-config";
 
 export default (defineConfig as any)({
   vite: {
+    build: {
+      target: "node20",
+    },
+    ssr: {
+      noExternal: true,
+    },
     server: {
       port: 5173,
       strictPort: true,
