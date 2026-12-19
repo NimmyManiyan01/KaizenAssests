@@ -1,3 +1,17 @@
+import zlib from "node:zlib";
+
+if (typeof zlib !== "undefined") {
+  if (typeof (zlib as any).createBrotliDecompress === "undefined") {
+    (zlib as any).createBrotliDecompress = zlib.createUnzip || (() => ({}));
+  }
+  if (typeof (zlib as any).createGunzip === "undefined") {
+    (zlib as any).createGunzip = zlib.createUnzip || (() => ({}));
+  }
+  if (typeof (zlib as any).createInflate === "undefined") {
+    (zlib as any).createInflate = zlib.createUnzip || (() => ({}));
+  }
+}
+
 class MemoryStorage implements Storage {
   private store = new Map<string, string>();
   get length() {
