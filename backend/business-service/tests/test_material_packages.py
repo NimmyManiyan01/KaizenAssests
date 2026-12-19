@@ -53,9 +53,11 @@ def supplier(user, code):
     )
 
 
+from sqlalchemy.pool import StaticPool
+
 @pytest_asyncio.fixture
 async def setup():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
 
     @event.listens_for(engine.sync_engine, "connect")
     def enable_foreign_keys(connection, _):
