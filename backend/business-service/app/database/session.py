@@ -13,18 +13,19 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from app.config.settings import get_settings
 
 _settings = get_settings()
 
-# Configure connection pooling for PostgreSQL (NullPool only for SQLite fallbacks)
+# Configure connection pooling for PostgreSQL (StaticPool for SQLite test/in-memory, NullPool for file fallbacks)
 if _settings.database_url.startswith('sqlite'):
+    _pool = StaticPool if (":memory:" in _settings.database_url or "memdb" in _settings.database_url or "test" in _settings.database_url or "file:" in _settings.database_url) else NullPool
     engine = create_async_engine(
         _settings.database_url,
         echo=_settings.database_echo,
-        poolclass=NullPool,
+        poolclass=_pool,
     )
 else:
     engine = create_async_engine(

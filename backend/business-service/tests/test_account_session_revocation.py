@@ -36,6 +36,7 @@ from app.security.passwords import hash_password
 class SessionFixture:
     client: httpx.AsyncClient
     db: async_sessionmaker
+    engine: any
     staff_id: UUID
     supplier_directory_id: UUID
     supplier_user_id: UUID
@@ -98,7 +99,7 @@ async def fixture(monkeypatch):
             db.add_all([staff, directory, supplier])
             await db.commit()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            yield SessionFixture(client, factory, staff.id, directory.id, supplier.id)
+            yield SessionFixture(client, factory, engine, staff.id, directory.id, supplier.id)
     finally:
         await engine.dispose()
 
@@ -106,12 +107,15 @@ async def fixture(monkeypatch):
 ADMIN_HEADERS = {"X-User-Role": "ADMIN", "X-User-Id": "synthetic-admin"}
 
 
+from app.modules.assembly.infrastructure.api.preassembly_qc import inspections
+
 @pytest.mark.asyncio
 async def test_site_manager_and_engineer_operate_with_persisted_sessions(fixture):
-    async with fixture.db() as db:
-        connection = await db.connection()
+    async with fixture.engine.begin() as connection:
         for model in (AssemblyProjectModel, AssemblyUnitModel, SiteEngineerUnitAssignmentModel, AssemblyOrderModel):
             await connection.run_sync(model.__table__.create)
+        await connection.run_sync(inspections.create)
+    async with fixture.db() as db:
         manager = await db.get(UserAccountModel, fixture.staff_id)
         manager.role = "SITE_MANAGER"
         await db.commit()
@@ -147,9 +151,16 @@ async def test_site_manager_and_engineer_operate_with_persisted_sessions(fixture
 
     async with fixture.db() as db:
         for index, unit in enumerate(units):
-            db.add(AssemblyOrderModel(order_number=f"TEST-{index}", product_name="Test product",
+            order = AssemblyOrderModel(order_number=f"TEST-{index}", product_name="Test product",
                                      status="MATERIAL_READY", traceability_required=True,
-                                     created_by="fixture", assembly_unit_code=unit["code"]))
+                                     created_by="fixture", assembly_unit_code=unit["code"])
+            db.add(order)
+            await db.flush()
+            await db.execute(inspections.insert().values(
+                id=str(uuid4()), request_id=str(uuid4()), issue_id=str(uuid4()),
+                order_id=str(order.id), status="PASSED", inspector="fixture", inspector_id=str(uuid4()),
+                created_at=datetime.now(timezone.utc), project_unit=unit["code"], results=[],
+            ))
         await db.commit()
 
     first_headers = await login("engineer-one")
