@@ -20,23 +20,15 @@ class MemoryStorage implements Storage {
   }
 }
 
-const locationMock = {
-  href: "http://localhost/",
-  protocol: "http:",
-  host: "localhost",
-  hostname: "localhost",
-  port: "",
-  pathname: "/",
-  search: "",
-  hash: "",
-  origin: "http://localhost",
-  assign: () => {},
-  replace: () => {},
-  reload: () => {},
-  toString: () => "http://localhost/",
-};
-
-(globalThis as any).window = globalThis;
-(globalThis as any).sessionStorage = new MemoryStorage();
-(globalThis as any).localStorage = new MemoryStorage();
-(globalThis as any).location = locationMock;
+if (typeof window !== "undefined") {
+  Object.defineProperty(window, "sessionStorage", {
+    value: new MemoryStorage(),
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(window, "localStorage", {
+    value: new MemoryStorage(),
+    writable: true,
+    configurable: true,
+  });
+}

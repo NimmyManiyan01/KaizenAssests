@@ -6,7 +6,7 @@ export default defineConfig({
   test: {
     pool: "threads",
     fileParallelism: false,
-    environment: "node",
+    environment: "jsdom",
     setupFiles: ["./tests/setup.ts"],
     include: ["tests/**/*.test.tsx", "tests/**/*.test.ts"],
     exclude: ["tests/e2e/**", "node_modules/**"],
