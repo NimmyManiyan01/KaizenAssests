@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   test: {
-    pool: "threads",
+    pool: "forks",
     fileParallelism: false,
     environment: "jsdom",
     setupFiles: ["./tests/setup.ts"],
@@ -13,7 +13,7 @@ export default defineConfig({
     clearMocks: true,
     server: {
       deps: {
-        inline: [/html-encoding-sniffer/, /@exodus\/bytes/],
+        inline: [/undici/, /html-encoding-sniffer/, /@exodus\/bytes/],
       },
     },
   },
