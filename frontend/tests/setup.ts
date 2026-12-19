@@ -32,3 +32,7 @@ if (typeof window !== "undefined") {
     configurable: true,
   });
 }
+
+if (typeof HTMLCanvasElement !== "undefined") {
+  HTMLCanvasElement.prototype.getContext = (() => null) as any;
+}
