@@ -22,6 +22,7 @@ ENV NODE_OPTIONS="--experimental-require-module"
 
 # Remove local .env overrides and ensure production API URL is baked into Vite client bundle
 RUN rm -f .env .env.local && \
+    rm -rf node_modules/.nitro .output dist && \
     echo "VITE_BUSINESS_API_URL=$VITE_BUSINESS_API_URL" > .env.production && \
     echo "VITE_BUSINESS_SERVICE_URL=$VITE_BUSINESS_API_URL" >> .env.production
 

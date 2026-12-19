@@ -70,6 +70,19 @@ async def _run_dev_startup_schema_compatibility(connection, tables: list[str]) -
     """
     from sqlalchemy import inspect, text
 
+    if "user_account" in tables:
+        try:
+            ua_cols = await connection.run_sync(
+                lambda conn: {c["name"] for c in inspect(conn).get_columns("user_account")}
+            )
+            if "created_by_account_id" not in ua_cols:
+                await connection.execute(
+                    text('ALTER TABLE user_account ADD COLUMN created_by_account_id UUID REFERENCES user_account(id) ON DELETE SET NULL')
+                )
+                await connection.commit()
+        except Exception as e:
+            logger.debug("Note aligning user_account columns: %s", e)
+
     if "grn_batch_qr" in tables:
         try:
             await connection.execute(
