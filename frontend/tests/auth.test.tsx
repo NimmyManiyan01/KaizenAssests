@@ -9,9 +9,8 @@ import { formatToIST } from "@/lib/utils";
 describe("Frontend Authentication Utils", () => {
   beforeEach(() => {
     clearAuthSession();
-    vi.stubGlobal("location", new URL("http://localhost/"));
+    (globalThis as any).location = new URL("http://localhost/");
   });
-  afterEach(() => vi.unstubAllGlobals());
 
   it("lands a dedicated Safety Engineer session in HSE and rejects WMS navigation", () => {
     const user = { token: "safety-engineer-db-fixture", username: "fixture", roles: ["SAFETY_ENGINEER"] };
