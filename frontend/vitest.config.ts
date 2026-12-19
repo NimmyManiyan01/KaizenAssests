@@ -13,7 +13,8 @@ export default defineConfig({
     clearMocks: true,
     server: {
       deps: {
-        inline: [/undici/, /html-encoding-sniffer/, /@exodus\/bytes/],
+        external: ["undici"],
+        inline: [/html-encoding-sniffer/, /@exodus\/bytes/],
       },
     },
   },
