@@ -1,10 +1,20 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { headAdminPages, resolveHeadAdminTab } from "@/lib/head-admin-navigation";
 import {
   getAuthToken, storeAuthSession, clearAuthSession, getUserInfo, hasRole,
   getDefaultRouteForUser, requireRouteAccess, isAuthenticated, getHseRedirect, type UserInfo,
 } from "@/lib/auth-utils";
 import { formatToIST } from "@/lib/utils";
+
+function expectRouteDenied(fn: () => void) {
+  let thrown = false;
+  try {
+    fn();
+  } catch {
+    thrown = true;
+  }
+  expect(thrown).toBe(true);
+}
 
 describe("Frontend Authentication Utils", () => {
   beforeEach(() => {
@@ -18,7 +28,7 @@ describe("Frontend Authentication Utils", () => {
     expect(isAuthenticated()).toBe(true);
     expect(getDefaultRouteForUser()).toBe("/hse");
     expect(() => requireRouteAccess("/hse")).not.toThrow();
-    expect(() => requireRouteAccess("/inventory")).toThrow();
+    expectRouteDenied(() => requireRouteAccess("/inventory"));
     storeAuthSession({ ...user, token: "mock-jwt-db-user-fixture" }, false);
     expect(isAuthenticated()).toBe(false);
   });
@@ -29,11 +39,11 @@ describe("Frontend Authentication Utils", () => {
     expect(() => requireRouteAccess("/hse", "?tab=assigned")).not.toThrow();
     expect(getHseRedirect("?tab=assigned")).toBeNull();
     for (const search of ["", "?tab=permits", "?tab=incidents"]) {
-      expect(() => requireRouteAccess("/hse", search)).toThrow();
+      expectRouteDenied(() => requireRouteAccess("/hse", search));
       expect(getHseRedirect(search)).toBe(getDefaultRouteForUser());
     }
     storeAuthSession({ token, username: "fixture", roles: ["SUPPLIER"] }, false);
-    expect(() => requireRouteAccess("/hse", "?tab=assigned")).toThrow();
+    expectRouteDenied(() => requireRouteAccess("/hse", "?tab=assigned"));
     expect(getHseRedirect("?tab=assigned")).not.toBeNull();
     clearAuthSession();
     expect(getHseRedirect("?tab=assigned")).toBe("/login?redirect=%2Fhse%3Ftab%3Dassigned");
@@ -84,7 +94,6 @@ describe("Frontend Authentication Utils", () => {
 
   describe("formatToIST", () => {
     it("formats UTC timestamp strings to IST standards (UTC+5:30)", () => {
-      // 04:31:47 UTC should become 10:01:47 am IST
       const result = formatToIST("2026-11-16T04:31:47.559407Z");
       expect(result).toMatch(/16\/11\/2026,\s*10:01:47\s*am/i);
     });
@@ -108,8 +117,8 @@ describe("Frontend Authentication Utils", () => {
       storeAuthSession(user, false);
       expect(hasRole("ADMIN")).toBe(false);
       expect(getDefaultRouteForUser(user)).toBe("/login");
-      expect(() => requireRouteAccess("/admin/audit")).toThrow();
-      expect(() => requireRouteAccess("/inventory")).toThrow();
+      expectRouteDenied(() => requireRouteAccess("/admin/audit"));
+      expectRouteDenied(() => requireRouteAccess("/inventory"));
     },
   );
 
@@ -126,8 +135,8 @@ describe("Frontend Authentication Utils", () => {
     }
     expect(new Set(headAdminPages.map(({ tab }) => tab)).size).toBe(headAdminPages.length);
     expect(resolveHeadAdminTab("operations")).toBe("inbound");
-    expect(() => requireRouteAccess("/admin/audit")).toThrow();
-    expect(() => requireRouteAccess("/inventory")).toThrow();
+    expectRouteDenied(() => requireRouteAccess("/admin/audit"));
+    expectRouteDenied(() => requireRouteAccess("/inventory"));
     expect(getDefaultRouteForUser({ ...user, token: "mock-jwt-db-user-head" })).toBe("/login");
   });
 
@@ -136,7 +145,7 @@ describe("Frontend Authentication Utils", () => {
     storeAuthSession(user, false);
     expect(getDefaultRouteForUser(user)).toBe("/inventory?tab=dashboard");
     expect(() => requireRouteAccess("/inventory", "?tab=dashboard")).not.toThrow();
-    expect(() => requireRouteAccess("/admin/users")).toThrow();
+    expectRouteDenied(() => requireRouteAccess("/admin/users"));
   });
 
   it.each([
@@ -158,9 +167,9 @@ describe("Frontend Authentication Utils", () => {
     if (accountRole === "SITE_MANAGER") {
       expect(() => requireRouteAccess("/assembly/production")).not.toThrow();
     } else {
-      expect(() => requireRouteAccess("/assembly/production")).toThrow();
+      expectRouteDenied(() => requireRouteAccess("/assembly/production"));
     }
-    expect(() => requireRouteAccess(otherHome)).toThrow();
+    expectRouteDenied(() => requireRouteAccess(otherHome));
   });
 
   it("limits managed supplier navigation to explicit page grants", () => {
@@ -172,7 +181,7 @@ describe("Frontend Authentication Utils", () => {
     expect(getDefaultRouteForUser(user)).toBe("/supplier-materials");
     expect(() => requireRouteAccess("/supplier-materials")).not.toThrow();
     for (const path of ["/supplier/team", "/damage-claims", "/reports", "/admin", "/inventory", "/supplier/asns/new"]) {
-      expect(() => requireRouteAccess(path)).toThrow();
+      expectRouteDenied(() => requireRouteAccess(path));
     }
     storeAuthSession({ ...user, supplierRole: "SUPPLIER_ADMIN" }, false);
     expect(() => requireRouteAccess("/supplier/team")).not.toThrow();
@@ -186,7 +195,7 @@ describe("Frontend Authentication Utils", () => {
     expect(hasRole("ADMIN")).toBe(false);
     expect(() => requireRouteAccess("/admin", "?tab=head-admins")).not.toThrow();
     for (const path of ["/admin/users", "/inventory", "/reports", "/assembly/production"]) {
-      expect(() => requireRouteAccess(path)).toThrow();
+      expectRouteDenied(() => requireRouteAccess(path));
     }
   });
 });
