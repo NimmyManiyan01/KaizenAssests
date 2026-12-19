@@ -85,7 +85,7 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          npm ci
+          npm ci --include=optional
 
       - name: ESLint Code Quality Check
         run: |

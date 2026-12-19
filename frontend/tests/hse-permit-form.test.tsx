@@ -1,18 +1,11 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { JSDOM } from "jsdom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { ListSelect, useHseList } from "../src/components/hse/hse-fields";
 import { maxPermitHours, permitWindowError, shiftPermitTime } from "../src/lib/hse";
 
 vi.mock("@/lib/api-client", () => ({ api: {} }));
 
-let dom: JSDOM;
-beforeEach(() => {
-  dom = new JSDOM();
-  vi.stubGlobal("window", dom.window);
-  vi.stubGlobal("document", dom.window.document);
-});
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); });
 
 test("permits start from now and stay live for at most nine hours", () => {
   const now = Date.parse("2026-12-18T09:00:00+05:30");
