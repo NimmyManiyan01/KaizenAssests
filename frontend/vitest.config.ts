@@ -6,15 +6,10 @@ export default defineConfig({
   test: {
     pool: "forks",
     fileParallelism: false,
-    environment: "jsdom",
+    environment: "happy-dom",
     setupFiles: ["./tests/setup.ts"],
     include: ["tests/**/*.test.tsx", "tests/**/*.test.ts"],
     exclude: ["tests/e2e/**", "node_modules/**"],
     clearMocks: true,
-    server: {
-      deps: {
-        inline: [/html-encoding-sniffer/, /@exodus\/bytes/],
-      },
-    },
   },
 });
