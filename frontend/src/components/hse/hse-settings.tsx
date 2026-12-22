@@ -33,6 +33,7 @@ export function HseSettings() {
   const [busy, setBusy] = useState(false);
   const master = useHseList(api.getHseMasterData);
   const documents = useHseList(api.getHseSiteDocuments);
+  const templates = useHseList(api.getHseTemplates);
   const writer = Boolean(user) && isSafetyEngineer(user);
   const entries = master.data?.[kind] ?? [];
 
@@ -69,8 +70,8 @@ export function HseSettings() {
             link.href = url; link.download = "hse-site-documents.zip"; link.click();
             window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
           }, "Site documents downloaded")}><Download /> Download All ({documents.data?.count ?? "–"})</Button>
-          <Button variant="outline" disabled={master.busy || documents.busy}
-            onClick={() => void Promise.all([master.reload(), documents.reload()])}><RefreshCw /> Update Lists</Button>
+          <Button variant="outline" disabled={master.busy || documents.busy || templates.busy}
+            onClick={() => void Promise.all([master.reload(), documents.reload(), templates.reload()])}><RefreshCw /> Update Lists</Button>
         </div>
       </Section>
       <Section title="Permit lists">
@@ -90,6 +91,17 @@ export function HseSettings() {
           : <p className="text-sm text-muted-foreground">{master.busy ? "Loading…" : "Nothing in this list yet."}</p>}
       </Section>
       <Section title="Equipment categories"><EquipmentCategories admin={Boolean(user) && isHeadAdmin(user)} /></Section>
+      <Section title="Permit checklists">
+        {templates.error && <p role="alert" className="text-sm text-destructive">{templates.error}</p>}
+        <ul className="divide-y text-sm">{(templates.data ?? []).map(template => <li key={template.code} className="flex flex-wrap items-center justify-between gap-2 py-2">
+          <span><span className="block font-semibold">{template.name}</span><span className="text-muted-foreground">Version {template.version} · {template.checks.length} items · {
+            template.demo_only ? "Demonstration only" : `Approved by ${template.approved_by}`}</span></span>
+          {template.can_approve && <Button size="sm" variant="outline" disabled={busy} onClick={() => {
+            if (window.confirm(`Approve ${template.name} version ${template.version} for real work? New permits of this type can then be issued.`)) {
+              void run(() => api.approveHseTemplate(template.code, template.version), "Checklist approved").then(done => { if (done) void templates.reload(); });
+            }
+          }}>Approve for real work</Button>}</li>)}</ul>
+      </Section>
     </div>
   </AppShell>;
 }
