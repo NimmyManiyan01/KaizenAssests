@@ -49,7 +49,7 @@ import { isDashboardSearchVisible } from "@/lib/dashboard-search";
 import { searchModule } from "@/lib/module-search";
 import logoUrl from "@/assets/Logo.png";
 import { toast } from "sonner";
-import { canOpenAssignedHseActions, getStaffPageAccess, getUserInfo, isHeadAdmin, isManagedSupplier, isSafetyEngineer, isSiteMonitoringPage, isSystemAdmin, managedSupplierPageAccess, type UserInfo } from "@/lib/auth-utils";
+import { getStaffPageAccess, getUserInfo, isHeadAdmin, isManagedSupplier, isSafetyEngineer, isSiteMonitoringPage, isSystemAdmin, managedSupplierPageAccess, type UserInfo } from "@/lib/auth-utils";
 import { headAdminPages } from "@/lib/head-admin-navigation";
 import { hseModules } from "@/lib/hse";
 import { SecureAssistant } from "@/components/wms/secure-assistant";
@@ -533,6 +533,7 @@ export function AppShell({
       user?.roles?.includes("ASSEMBLY_OPERATOR"));
   const isSiteDashboard = path === "/site-manager" || path === "/site-engineer";
   const hasAssemblyHero = path === "/assembly-dashboard" || isSiteDashboard;
+  const hasHseHero = path === "/hse" && !new URLSearchParams(searchStr).get("tab");
   const isAssemblyRoute =
     path === "/assembly-dashboard" ||
     path === "/dispatch-picking-packing" ||
@@ -628,12 +629,10 @@ export function AppShell({
       .filter((item) => managedSupplierPageAccess(user, item.to))
     : navigationPending
     ? []
-    : [...resolvedNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 } as NavItem,
-        { label: "Assigned HSE Actions", to: "/hse?tab=assigned", icon: ShieldAlert } as NavItem]
+    : [...resolvedNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 } as NavItem]
       .filter((item, index, items) => items.findIndex((candidate) => candidate.to === item.to) === index)
       .filter((item) => {
       const [itemPath = "", itemSearch = ""] = item.to.split("?");
-      if (itemPath === "/hse") return canOpenAssignedHseActions(user);
       if (hasUserRole(user, "SUPPLIER") && itemPath === "/damage-claims") return true;
       return getStaffPageAccess(user, itemPath, itemSearch) !== null;
     });
@@ -1116,7 +1115,7 @@ export function AppShell({
         <main className={cn("page-enter flex-1 px-4 py-6 lg:px-7", isWarehouseWorkspace && "px-5 py-5 lg:px-8 lg:py-6")}>
           <div className={cn("mx-auto w-full max-w-[1360px]", isWarehouseWorkspace && "max-w-[1680px]")}>
             {(title || subtitle || actions) && (
-              <div className={cn("mb-6 flex flex-wrap items-end justify-between gap-4", !hasAssemblyHero && !["/supplier-dashboard", "/warehouse-dashboard", "/gate-dashboard", "/admin"].includes(path) && !(path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") === "dashboard") && "app-page-heading", ["/assembly/material-requests", "/assembly/production", "/assembly/quality", "/assembly/finished-goods", "/assembly/dispatch"].includes(path) && "material-requests-header", path === "/supplier-dashboard" && "supplier-heading-image", path === "/supplier-materials" && "material-master-header", ["/supplier/asns/new", "/supplier/dispatch", "/damage-claims", "/supplier-materials"].includes(path) && "supplier-module-header", ["/vehicle-queue", "/gate/finished-goods-pickup", "/gate/finished-goods-pickup-exit"].includes(path) && "gate-entry-header", path === "/notifications" && "notifications-header", path.startsWith("/admin") && "px-0 py-1", hasAssemblyHero && "assembly-dashboard-hero", path === "/gate-dashboard" && "gate-dashboard-hero", path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") === "dashboard" && "grn-dashboard-hero", path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") !== "dashboard" && "grn-form-header")}>
+              <div className={cn("mb-6 flex flex-wrap items-end justify-between gap-4", !hasAssemblyHero && !hasHseHero && !["/supplier-dashboard", "/warehouse-dashboard", "/gate-dashboard", "/admin"].includes(path) && !(path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") === "dashboard") && "app-page-heading", ["/assembly/material-requests", "/assembly/production", "/assembly/quality", "/assembly/finished-goods", "/assembly/dispatch"].includes(path) && "material-requests-header", path === "/supplier-dashboard" && "supplier-heading-image", path === "/supplier-materials" && "material-master-header", ["/supplier/asns/new", "/supplier/dispatch", "/damage-claims", "/supplier-materials"].includes(path) && "supplier-module-header", ["/vehicle-queue", "/gate/finished-goods-pickup", "/gate/finished-goods-pickup-exit"].includes(path) && "gate-entry-header", path === "/notifications" && "notifications-header", path.startsWith("/admin") && "px-0 py-1", hasAssemblyHero && "assembly-dashboard-hero", hasHseHero && "grn-dashboard-hero hse-dashboard-hero", path === "/gate-dashboard" && "gate-dashboard-hero", path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") === "dashboard" && "grn-dashboard-hero", path === "/grn" && (new URLSearchParams(searchStr).get("tab") || "dashboard") !== "dashboard" && "grn-form-header")}>
                 <div>
                   {title && <h1 className="text-2xl font-semibold tracking-tight lg:text-[28px]">
                     {typeof title === "string" && !hasAssemblyHero && !title.toLowerCase().includes("dashboard") ? (
