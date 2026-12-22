@@ -148,7 +148,6 @@ function PermitDetails({ record, close }: { record: PermitDetail; close: () => v
         <DialogTitle>{record.number}</DialogTitle><DialogDescription>{record.template_name}</DialogDescription>
       </DialogHeader>
       <div className="min-h-0 space-y-4 overflow-y-auto px-6 py-5">
-        {record.demo_only && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">{demoNotice}</p>}
         <StatusBadge status={record.status} />
         {["Submitted", "Under Review", "Pending Approval"].includes(record.status) && !record.actions.length &&
           <p className="text-sm text-muted-foreground">Awaiting another Safety Engineer with permit approval authority.</p>}
@@ -330,11 +329,10 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
         <Input className="pl-9" placeholder="Search permits" aria-label="Search permits" maxLength={180}
           value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
       </div>}
-      {(templates.some((template) => template.demo_only) || result && !result.can_write) &&
+      {result && !result.can_write &&
         <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
           <ShieldCheck className="mt-0.5 size-5 shrink-0" />
-          <span>{templates.some((template) => template.demo_only) && "Some permit checklists are pending HSE approval. Their permits are demonstration only and cannot authorize work."}
-            {result && !result.can_write && " Head Admin monitoring is read-only."}</span>
+          <span>Head Admin monitoring is read-only.</span>
         </div>}
       {permitsPage && <PermitTypeList templates={templates} search={search} canWrite={Boolean(result?.can_write)} start={setForm} />}
       {templateError && <p role="alert" className="text-sm text-destructive">{templateError}</p>}

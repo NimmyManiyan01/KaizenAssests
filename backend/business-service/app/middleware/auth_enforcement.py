@@ -6,6 +6,7 @@ closing the unauthenticated API attack surface (VAL-SEC-006).
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Set, Tuple
 
@@ -27,7 +28,9 @@ from app.security.system_admin_scope import (
 
 logger = get_logger(__name__)
 
-# Exact whitelisted routes that require zero authentication
+# Exact whitelisted routes that require zero authentication. Every other route needs a
+# verified, active session. The /api entries are pinned by
+# tests/test_api_authentication_coverage.py, so a change here must be made there too.
 PUBLIC_EXACT_ROUTES: Set[str] = {
     "/",
     "/health",
@@ -38,14 +41,25 @@ PUBLIC_EXACT_ROUTES: Set[str] = {
     "/redoc",
     "/openapi.json",
     "/favicon.ico",
-    "/api/v1/notifications/webhook",
+    # Authenticated by its HMAC signature, not by a session
+    "/webhooks/events",
     "/api/v1/assistant/chat/anonymous",
-    "/api/debug-assembly",
+    # Sign-in and session renewal: the caller has no valid access token yet
+    "/api/v1/auth/login",
+    "/api/v1/auth/dev-login",
+    "/api/v1/auth/supplier-login",
+    "/api/v1/auth/refresh",
+    # Verifies the old password itself
+    "/api/v1/auth/change-password",
+    # The emailed one-time token is the credential
+    "/api/v1/auth/magic-login",
+    "/api/v1/auth/verify-magic-token",
 }
 
-# Prefix whitelisted routes (authentication life-cycle, static media, short-links)
+PUBLIC_OIDC_ROUTE = re.compile(r"/api/v1/auth/oidc/[^/]+/(?:start|callback)")
+
+# Prefix whitelisted routes (static media, short-links)
 PUBLIC_PREFIX_ROUTES: Tuple[str, ...] = (
-    "/api/v1/auth/",
     "/media",
     "/static",
     "/q/",
@@ -59,6 +73,9 @@ def is_public_route(path: str) -> bool:
     clean_path = path.rstrip("/") if len(path) > 1 else path
 
     if clean_path in PUBLIC_EXACT_ROUTES or path in PUBLIC_EXACT_ROUTES:
+        return True
+
+    if PUBLIC_OIDC_ROUTE.fullmatch(clean_path):
         return True
 
     for prefix in PUBLIC_PREFIX_ROUTES:
@@ -91,10 +108,27 @@ def _cors_headers(headers: Headers) -> dict[str, str]:
     }
 
 
+async def _reject_unverified_session(
+    scope: Scope, receive: Receive, headers: Headers, token: str,
+) -> JSONResponse | None:
+    """Return the response to send when the token has no verified, active session."""
+    try:
+        await get_current_user(
+            Request(scope, receive), HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
+        )
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=_cors_headers(headers))
+    return None
+
+
 class AuthenticationEnforcementMiddleware:
     """
     ASGI middleware ensuring that any request targeting non-public routes
     must present valid authentication credentials (Bearer token or test bypass header).
+
+    The token is resolved to an active session here, so a route that forgets its own
+    user dependency is still closed. Route dependencies continue to decide what the
+    user may do.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -122,16 +156,14 @@ class AuthenticationEnforcementMiddleware:
                 headers=_cors_headers(headers),
             )(scope, receive, send)
             return
+        session_verified = False
         if auth_hdr.lower().startswith("bearer ") and auth_hdr[7:].strip().startswith(MANAGED_SUPPLIER_TOKEN_PREFIX):
-            try:
-                await get_current_user(Request(scope, receive), HTTPAuthorizationCredentials(
-                    scheme="Bearer", credentials=auth_hdr[7:].strip(),
-                ))
-            except HTTPException as exc:
-                await JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=_cors_headers(headers))(
-                    scope, receive, send,
-                )
+            # Checked on public routes too: managed suppliers have a request scope.
+            rejection = await _reject_unverified_session(scope, receive, headers, auth_hdr[7:].strip())
+            if rejection is not None:
+                await rejection(scope, receive, send)
                 return
+            session_verified = True
         if (
             auth_hdr.lower().startswith("bearer ")
             and auth_hdr[7:].strip().startswith(HEAD_ADMIN_TOKEN_PREFIX)
@@ -159,9 +191,13 @@ class AuthenticationEnforcementMiddleware:
 
         settings = get_settings()
 
-        # 1. Check for standard Authorization: Bearer <token>
-        auth_hdr = headers.get("authorization") or headers.get("Authorization")
-        if auth_hdr and auth_hdr.strip().lower().startswith("bearer ") and len(auth_hdr.strip()) > 7:
+        # 1. Authorization: Bearer <token> must resolve to a verified, active session
+        if auth_hdr.lower().startswith("bearer "):
+            if not session_verified:
+                rejection = await _reject_unverified_session(scope, receive, headers, auth_hdr[7:].strip())
+                if rejection is not None:
+                    await rejection(scope, receive, send)
+                    return
             await self.app(scope, receive, send)
             return
 

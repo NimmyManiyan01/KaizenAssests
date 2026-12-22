@@ -203,7 +203,7 @@ export function HseDashboard() {
           <label className="min-w-36 flex-1 text-sm" key={label}>{label}
             <Input className="mt-1" value={value} placeholder="All" onChange={event => change(event.target.value)} /></label>)}
         <p className="pb-2 text-xs text-muted-foreground">{updated
-          ? `Updated ${updated.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" })} IST · refreshes every minute` : "Loading…"}</p>
+          ? `Updated ${updated.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" })} IST ` : "Loading…"}</p>
       </section>
       {error && <p role="alert" className="rounded-lg border border-destructive bg-card p-3 text-sm text-destructive">
         {data ? `Showing the last loaded data. ${error}` : error}</p>}

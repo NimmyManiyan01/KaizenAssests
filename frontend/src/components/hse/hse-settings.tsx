@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api-client";
 import { getUserInfo, isHeadAdmin, isSafetyEngineer, type UserInfo } from "@/lib/auth-utils";
 import { type HseMasterKind } from "@/lib/hse";
-import { photoQualities, uploadModes, useHsePreferences, type HsePreferences } from "@/lib/hse-preferences";
+import { useHsePreferences } from "@/lib/hse-preferences";
 import { ListSelect, useHseList } from "./hse-fields";
 import { EquipmentCategories } from "./hse-equipment-categories";
 
@@ -22,18 +22,7 @@ const kinds: { kind: HseMasterKind; label: string }[] = [{ kind: "contractor", l
   { kind: "area", label: "Areas" }, { kind: "high_risk_activity", label: "High Risk Activities" }, { kind: "site", label: "Sites" }];
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
-  return <Card className="space-y-4 p-5"><h2 className="font-semibold">{title}</h2>{children}</Card>;
-}
-
-function Choice<K extends "uploading" | "photoQuality">({ label, name, options, preferences, update, note }: {
-  label: string; name: K; options: readonly HsePreferences[K][]; preferences: HsePreferences;
-  update: (change: Partial<HsePreferences>) => void; note?: string;
-}) {
-  return <label className="grid content-start gap-1.5 text-sm font-semibold">{label}
-    <select className="h-10 rounded-lg border border-input bg-background px-3 text-sm" value={preferences[name]}
-      onChange={event => update({ [name]: event.target.value } as Partial<HsePreferences>)}>
-      {options.map(option => <option key={option}>{option}</option>)}</select>
-    {note && <span className="text-xs font-normal text-muted-foreground">{note}</span>}</label>;
+  return <Card className="min-w-0 space-y-4 p-5"><h2 className="font-semibold">{title}</h2>{children}</Card>;
 }
 
 export function HseSettings() {
@@ -44,7 +33,6 @@ export function HseSettings() {
   const [busy, setBusy] = useState(false);
   const master = useHseList(api.getHseMasterData);
   const documents = useHseList(api.getHseSiteDocuments);
-  const templates = useHseList(api.getHseTemplates);
   const writer = Boolean(user) && isSafetyEngineer(user);
   const entries = master.data?.[kind] ?? [];
 
@@ -64,8 +52,8 @@ export function HseSettings() {
     }
   }
 
-  return <AppShell title="HSE Settings" subtitle="Saved on this device for your account">
-    <div className="mx-auto max-w-3xl space-y-5">
+  return <AppShell title="HSE Settings" subtitle="Site, permit lists and equipment categories">
+    <div className="grid gap-5 xl:grid-cols-2">
       <Section title="Account"><dl className="grid grid-cols-2 gap-3 text-sm">
         <div><dt className="text-muted-foreground">User ID</dt><dd className="font-semibold">{user?.employee_id || user?.username}</dd></div>
         <div><dt className="text-muted-foreground">Name</dt><dd className="font-semibold">{user?.full_name || user?.username}</dd></div></dl>
@@ -81,17 +69,10 @@ export function HseSettings() {
             link.href = url; link.download = "hse-site-documents.zip"; link.click();
             window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
           }, "Site documents downloaded")}><Download /> Download All ({documents.data?.count ?? "–"})</Button>
-          <Button variant="outline" disabled={master.busy || documents.busy || templates.busy}
-            onClick={() => void Promise.all([master.reload(), documents.reload(), templates.reload()])}><RefreshCw /> Update Lists</Button>
+          <Button variant="outline" disabled={master.busy || documents.busy}
+            onClick={() => void Promise.all([master.reload(), documents.reload()])}><RefreshCw /> Update Lists</Button>
         </div>
       </Section>
-      <Section title="Preferences"><div className="grid gap-4 sm:grid-cols-2">
-        {["App Language", "Template Language"].map(label => <label key={label} className="grid gap-1.5 text-sm font-semibold">{label}
-          <select className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option>English</option></select></label>)}
-        <Choice label="Uploading Preferences" name="uploading" options={uploadModes} preferences={preferences} update={update}
-          note="Wi-Fi only works in browsers that report the connection type, such as Chrome on Android." />
-        <Choice label="Photo Quality" name="photoQuality" options={Object.keys(photoQualities) as (keyof typeof photoQualities)[]} preferences={preferences} update={update} />
-      </div></Section>
       <Section title="Permit lists">
         <div className="flex flex-wrap gap-2" role="group" aria-label="List to manage">{kinds.map(item => <Button key={item.kind} size="sm"
           variant={kind === item.kind ? "default" : "outline"} aria-pressed={kind === item.kind} onClick={() => setKind(item.kind)}>{item.label}</Button>)}</div>
@@ -109,17 +90,6 @@ export function HseSettings() {
           : <p className="text-sm text-muted-foreground">{master.busy ? "Loading…" : "Nothing in this list yet."}</p>}
       </Section>
       <Section title="Equipment categories"><EquipmentCategories admin={Boolean(user) && isHeadAdmin(user)} /></Section>
-      <Section title="Permit checklists">
-        {templates.error && <p role="alert" className="text-sm text-destructive">{templates.error}</p>}
-        <ul className="divide-y text-sm">{(templates.data ?? []).map(template => <li key={template.code} className="flex flex-wrap items-center justify-between gap-2 py-2">
-          <span><span className="block font-semibold">{template.name}</span><span className="text-muted-foreground">Version {template.version} · {template.checks.length} items · {
-            template.demo_only ? "Demonstration only" : `Approved by ${template.approved_by}`}</span></span>
-          {template.can_approve && <Button size="sm" variant="outline" disabled={busy} onClick={() => {
-            if (window.confirm(`Approve ${template.name} version ${template.version} for real work? New permits of this type can then be issued.`)) {
-              void run(() => api.approveHseTemplate(template.code, template.version), "Checklist approved").then(done => { if (done) void templates.reload(); });
-            }
-          }}>Approve for real work</Button>}</li>)}</ul>
-      </Section>
     </div>
   </AppShell>;
 }

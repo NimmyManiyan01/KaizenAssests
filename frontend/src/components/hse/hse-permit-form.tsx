@@ -125,8 +125,6 @@ export function PermitForm({ templates, record: initial, type: initialType, phot
       </DialogHeader>
       <form onSubmit={save} className="flex min-h-0 flex-col">
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5"><fieldset disabled={busy} className="min-w-0 space-y-5">
-          {selected?.demo_only && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
-            This checklist is awaiting HSE approval. Its permits are demonstration only and cannot authorize work.</p>}
           <label className={field}>Permit type *
             <select className="h-10 w-full rounded-lg border border-input bg-background px-3 text-sm" aria-label="Permit type" required value={type}
               onChange={event => {
