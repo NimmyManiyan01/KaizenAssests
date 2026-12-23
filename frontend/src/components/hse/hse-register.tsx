@@ -134,9 +134,6 @@ function RecordForm({ module, spec, record, revision, close, saved }: {
           const inputType = number ? "number" : ["date","time"].includes(field.kind) ? field.kind : "text";
           return <label key={field.key} className={`space-y-1 text-sm ${long ? "sm:col-span-2" : ""}`}>
             {field.label}{field.required ? " *" : ""}
-            {field.key === "assignee_username" && <span className="block text-xs text-muted-foreground">
-              Type a name to find staff. Send them the page address /hse?tab=assigned to submit evidence.
-            </span>}
             {field.kind === "select" ? <select className={selectClass} name={field.key} required={field.required} defaultValue={value ?? ""}>
               <option value="">Select</option>{[...field.options, ...(field.retired_options ?? []).filter(option => option === value)].map(option =>
                 <option key={option}>{option}</option>)}

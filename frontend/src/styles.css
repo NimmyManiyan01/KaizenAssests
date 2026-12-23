@@ -1539,11 +1539,19 @@ body:has(.grn-visual-workspace) [role="dialog"] [class*="font-black"] { font-wei
 }
 
 /* The HSE dashboard reuses the hero above with a site safety photo (Burst, CC0). */
+.hse-dashboard-hero { background: linear-gradient(90deg,#C9DCF1 0%,#D6E4F4 45%,#E4EDF8 100%); }
 .hse-dashboard-hero::before {
   inset: 0; background: url("./assets/hse-dashboard-hero.jpg") right center / cover no-repeat;
-  mask-image: linear-gradient(90deg,transparent 0%,#000 45%);
+  opacity: 1; mask-image: linear-gradient(90deg,rgb(0 0 0 / .45) 0%,rgb(0 0 0 / .7) 25%,#000 45%);
 }
-@media (max-width: 639px) { .hse-dashboard-hero::before { background-position-x: 53%; } }
+/* A deeper theme-blue scrim keeps the title readable without washing the left side out. */
+.hse-dashboard-hero::after {
+  background: linear-gradient(90deg,#C9DCF1E0 0%,#C9DCF1C2 22%,#C9DCF170 40%,#C9DCF100 62%);
+}
+@media (max-width: 639px) {
+  .hse-dashboard-hero::before { background-position-x: 53%; }
+  .hse-dashboard-hero::after { background: linear-gradient(90deg,#C9DCF1EB,#C9DCF199); }
+}
 /* The refresh icon spins while loading, so the button stays solid over the photo. */
 body.app-typography main .hse-dashboard-hero button:disabled { opacity: 1; }
 
