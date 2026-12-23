@@ -37,6 +37,7 @@ import { Route as SupplierMaterialsRouteImport } from './routes/supplier-materia
 import { Route as VehicleExitRouteImport } from './routes/vehicle-exit'
 import { Route as VehicleQueueRouteImport } from './routes/vehicle-queue'
 import { Route as WarehouseDashboardRouteImport } from './routes/warehouse-dashboard'
+import { Route as WorkPermitsRouteImport } from './routes/work-permits'
 import { Route as AdminAuditRouteImport } from './routes/admin_.audit'
 import { Route as AdminOperationsRouteImport } from './routes/admin_.operations'
 import { Route as AdminUsersRouteImport } from './routes/admin_.users'
@@ -201,6 +202,11 @@ const WarehouseDashboardRoute = WarehouseDashboardRouteImport.update({
   path: '/warehouse-dashboard',
   getParentRoute: () => rootRouteImport,
 } as any)
+const WorkPermitsRoute = WorkPermitsRouteImport.update({
+  id: '/work-permits',
+  path: '/work-permits',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AdminAuditRoute = AdminAuditRouteImport.update({
   id: '/admin_/audit',
   path: '/admin/audit',
@@ -351,6 +357,7 @@ export interface FileRoutesByFullPath {
   '/vehicle-exit': typeof VehicleExitRoute
   '/vehicle-queue': typeof VehicleQueueRoute
   '/warehouse-dashboard': typeof WarehouseDashboardRoute
+  '/work-permits': typeof WorkPermitsRoute
   '/admin/audit': typeof AdminAuditRoute
   '/admin/operations': typeof AdminOperationsRoute
   '/admin/users': typeof AdminUsersRoute
@@ -404,6 +411,7 @@ export interface FileRoutesByTo {
   '/vehicle-exit': typeof VehicleExitRoute
   '/vehicle-queue': typeof VehicleQueueRoute
   '/warehouse-dashboard': typeof WarehouseDashboardRoute
+  '/work-permits': typeof WorkPermitsRoute
   '/admin/audit': typeof AdminAuditRoute
   '/admin/operations': typeof AdminOperationsRoute
   '/admin/users': typeof AdminUsersRoute
@@ -458,6 +466,7 @@ export interface FileRoutesById {
   '/vehicle-exit': typeof VehicleExitRoute
   '/vehicle-queue': typeof VehicleQueueRoute
   '/warehouse-dashboard': typeof WarehouseDashboardRoute
+  '/work-permits': typeof WorkPermitsRoute
   '/admin_/audit': typeof AdminAuditRoute
   '/admin_/operations': typeof AdminOperationsRoute
   '/admin_/users': typeof AdminUsersRoute
@@ -513,6 +522,7 @@ export interface FileRouteTypes {
     | '/vehicle-exit'
     | '/vehicle-queue'
     | '/warehouse-dashboard'
+    | '/work-permits'
     | '/admin/audit'
     | '/admin/operations'
     | '/admin/users'
@@ -566,6 +576,7 @@ export interface FileRouteTypes {
     | '/vehicle-exit'
     | '/vehicle-queue'
     | '/warehouse-dashboard'
+    | '/work-permits'
     | '/admin/audit'
     | '/admin/operations'
     | '/admin/users'
@@ -619,6 +630,7 @@ export interface FileRouteTypes {
     | '/vehicle-exit'
     | '/vehicle-queue'
     | '/warehouse-dashboard'
+    | '/work-permits'
     | '/admin_/audit'
     | '/admin_/operations'
     | '/admin_/users'
@@ -673,6 +685,7 @@ export interface RootRouteChildren {
   VehicleExitRoute: typeof VehicleExitRoute
   VehicleQueueRoute: typeof VehicleQueueRoute
   WarehouseDashboardRoute: typeof WarehouseDashboardRoute
+  WorkPermitsRoute: typeof WorkPermitsRoute
   AdminAuditRoute: typeof AdminAuditRoute
   AdminOperationsRoute: typeof AdminOperationsRoute
   AdminUsersRoute: typeof AdminUsersRoute
@@ -895,6 +908,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WarehouseDashboardRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/work-permits': {
+      id: '/work-permits'
+      path: '/work-permits'
+      fullPath: '/work-permits'
+      preLoaderRoute: typeof WorkPermitsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/admin_/audit': {
       id: '/admin_/audit'
       path: '/admin/audit'
@@ -1100,6 +1120,7 @@ const rootRouteChildren: RootRouteChildren = {
   VehicleExitRoute: VehicleExitRoute,
   VehicleQueueRoute: VehicleQueueRoute,
   WarehouseDashboardRoute: WarehouseDashboardRoute,
+  WorkPermitsRoute: WorkPermitsRoute,
   AdminAuditRoute: AdminAuditRoute,
   AdminOperationsRoute: AdminOperationsRoute,
   AdminUsersRoute: AdminUsersRoute,

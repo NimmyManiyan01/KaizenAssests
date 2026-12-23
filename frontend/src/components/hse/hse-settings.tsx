@@ -95,7 +95,7 @@ export function HseSettings() {
         {templates.error && <p role="alert" className="text-sm text-destructive">{templates.error}</p>}
         <ul className="divide-y text-sm">{(templates.data ?? []).map(template => <li key={template.code} className="flex flex-wrap items-center justify-between gap-2 py-2">
           <span><span className="block font-semibold">{template.name}</span><span className="text-muted-foreground">Version {template.version} · {template.checks.length} items · {
-            template.demo_only ? "Demonstration only" : `Approved by ${template.approved_by}`}</span></span>
+            template.demo_only ? "Demonstration only" : template.approved_by ? `Approved by ${template.approved_by}` : "In use"}</span></span>
           {template.can_approve && <Button size="sm" variant="outline" disabled={busy} onClick={() => {
             if (window.confirm(`Approve ${template.name} version ${template.version} for real work? New permits of this type can then be issued.`)) {
               void run(() => api.approveHseTemplate(template.code, template.version), "Checklist approved").then(done => { if (done) void templates.reload(); });

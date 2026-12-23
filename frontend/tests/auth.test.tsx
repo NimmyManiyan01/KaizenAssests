@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { headAdminPages, resolveHeadAdminTab } from "@/lib/head-admin-navigation";
 import {
   getAuthToken, storeAuthSession, clearAuthSession, getUserInfo, hasRole,
-  getDefaultRouteForUser, requireRouteAccess, isAuthenticated, getHseRedirect, type UserInfo,
+  getDefaultRouteForUser, requireRouteAccess, isAuthenticated, getHseRedirect, canOpenWorkPermits, type UserInfo,
 } from "@/lib/auth-utils";
 import { formatToIST } from "@/lib/utils";
 
@@ -31,6 +31,32 @@ describe("Frontend Authentication Utils", () => {
     expectRouteDenied(() => requireRouteAccess("/inventory"));
     storeAuthSession({ ...user, token: "mock-jwt-db-user-fixture" }, false);
     expect(isAuthenticated()).toBe(false);
+  });
+
+  it("opens work permits to the site, Head Admin and Supplier Admins, but not the Safety Engineer", () => {
+    const allowed: UserInfo[] = [
+      { token: "staff-db-token-fixture", username: "engineer", roles: ["ASSEMBLY"], accountRole: "SITE_ENGINEER" },
+      { token: "staff-db-token-fixture", username: "manager", roles: ["ASSEMBLY_MANAGER"], accountRole: "SITE_MANAGER" },
+      { token: "head-admin-db-fixture", username: "head", roles: ["HEAD_ADMIN"] },
+      { token: "supplier-team-db-fixture", username: "supplier", roles: ["SUPPLIER"], supplierId: "S-1", supplierRole: "SUPPLIER_ADMIN" },
+    ];
+    for (const user of allowed) {
+      storeAuthSession(user, false);
+      expect(canOpenWorkPermits()).toBe(true);
+      expect(() => requireRouteAccess("/work-permits")).not.toThrow();
+    }
+    const denied: UserInfo[] = [
+      { token: "safety-engineer-db-fixture", username: "safety", roles: ["SAFETY_ENGINEER"] },
+      { token: "supplier-team-db-fixture", username: "member", roles: ["SUPPLIER"], supplierId: "S-1", supplierRole: "SUPPLIER_USER" },
+      { token: "staff-db-token-fixture", username: "operator", roles: ["WAREHOUSE_OPERATOR"] },
+      // The site role must match the session role.
+      { token: "staff-db-token-fixture", username: "spoof", roles: ["ASSEMBLY"], accountRole: "SITE_MANAGER" },
+    ];
+    for (const user of denied) {
+      storeAuthSession(user, false);
+      expect(canOpenWorkPermits()).toBe(false);
+      expectRouteDenied(() => requireRouteAccess("/work-permits"));
+    }
   });
 
   it("opens only assigned HSE actions for staff outside the HSE roles", () => {

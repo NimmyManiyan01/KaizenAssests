@@ -24,9 +24,9 @@ function savedAnswers(record?: PermitDetail): Record<string, PermitAnswer> {
     [id, typeof response === "string" ? { answer: response } : response]));
 }
 
-export type PermitFormStart = { record?: PermitDetail; type?: string; photo?: File; assign?: boolean };
+export type PermitFormStart = { record?: PermitDetail; type?: string; photo?: File };
 
-export function PermitForm({ templates, record: initial, type: initialType, photo, assign, close, saved }: PermitFormStart & {
+export function PermitForm({ templates, record: initial, type: initialType, photo, close, saved }: PermitFormStart & {
   templates: PermitTemplate[]; close: () => void; saved: (record: PermitDetail) => void;
 }) {
   // Once the first save succeeds, a retry edits that permit and never creates a second one.
@@ -35,7 +35,6 @@ export function PermitForm({ templates, record: initial, type: initialType, phot
   const [answers, setAnswers] = useState(() => savedAnswers(initial));
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(() =>
     Object.fromEntries((initial?.field_values ?? []).map(({ id, value }) => [id, value])));
-  const [actioner, setActioner] = useState(initial?.actioner_id ?? "");
   const [contractor, setContractor] = useState(initial?.contractor_company ?? "");
   const [site, setSite] = useState(() => initial ? initial.plant ?? "" : readHsePreferences().site);
   const [zone, setZone] = useState(initial?.zone ?? "");
@@ -53,7 +52,6 @@ export function PermitForm({ templates, record: initial, type: initialType, phot
   const [error, setError] = useState("");
   const camera = useRef<HTMLInputElement>(null);
   const master = useHseList(api.getHseMasterData);
-  const actioners = useHseList(api.getHseActioners);
 
   const selected = templates.find(template => template.code === type);
   const sameType = record?.permit_type === type;
@@ -96,7 +94,7 @@ export function PermitForm({ templates, record: initial, type: initialType, phot
       permit_type: type, description: value("description"), location: value("location"), work_location: value("location"),
       responsible_person: supervisor || requester.trim() || "Not recorded", supervisor_name: supervisor,
       worker_count: workers, starts_at: `${starts}:00+05:30`, ends_at: `${ends}:00+05:30`, remarks: value("remarks"),
-      responses: answers, actioner_id: actioner || null, contractor_company: contractor, plant: site, zone, area,
+      responses: answers, contractor_company: contractor, plant: site, zone, area,
       high_risk_activity: activity, associated_equipment: value("associated_equipment"), required_ppe: value("required_ppe"),
       additional_controls: value("additional_controls"), requester_name: requester.trim(),
       requester_designation: value("requester_designation"), project_reference: value("project_reference"),
@@ -138,22 +136,15 @@ export function PermitForm({ templates, record: initial, type: initialType, phot
             </select>
           </label>
 
-          <ListSelect label="To Action / Attention Of" name="actioner" required autoFocus={assign} value={actioner} onChange={setActioner}
-            list={actioners} options={[
-              ...(record?.actioner_id && record.actioner_name && !actioners.data?.some(item => item.id === record.actioner_id)
-                ? [{ value: record.actioner_id, label: record.actioner_name }] : []),
-              ...(actioners.data ?? []).map(item => ({ value: item.id, label: `${item.name} · ${item.reference}` }))]}
-            empty="No other permit approver is set up. Ask your administrator to assign one." />
-
           <div className="grid gap-4 sm:grid-cols-2">
             <ListSelect label="Issued to (Contractor Name)" name="contractor" required value={contractor} onChange={setContractor}
-              list={master} options={names("contractor")} empty="No contractors yet. Add them in HSE Settings." />
+              list={master} options={names("contractor")} empty="No contractors yet. Ask the Safety Engineer to add them in HSE Settings." />
             <label className={field}>Work Location *<Input name="location" defaultValue={record?.location} required maxLength={180} /></label>
             <ListSelect label="Zone" name="zone" required value={zone} onChange={next => { setZone(next); setArea(""); }}
-              list={master} options={names("zone")} empty="No zones yet. Add them in HSE Settings." />
+              list={master} options={names("zone")} empty="No zones yet. Ask the Safety Engineer to add them in HSE Settings." />
             <ListSelect label="Area" name="area" required value={area} onChange={setArea} list={master}
               options={(master.data?.area ?? []).filter(item => item.parent === zone).map(({ name }) => ({ value: name, label: name }))}
-              empty={zone ? "No areas in this zone yet. Add them in HSE Settings." : "Select a zone first."} />
+              empty={zone ? "No areas in this zone yet. Ask the Safety Engineer to add them in HSE Settings." : "Select a zone first."} />
           </div>
 
           <p className="text-sm font-bold">Permits are only permitted to be live for no longer than {maxPermitHours} hours and will be subject to rejection</p>
@@ -168,7 +159,7 @@ export function PermitForm({ templates, record: initial, type: initialType, phot
             <label className={field}>Equipment used *<Input name="associated_equipment" required maxLength={4000}
               placeholder="Name or HSE tracking ID, separated by commas" defaultValue={record?.associated_equipment ?? ""} /></label>
             <ListSelect label="High Risk Activity" name="high_risk_activity" value={activity} onChange={setActivity}
-              list={master} options={names("high_risk_activity")} empty="No activities yet. Add them in HSE Settings." />
+              list={master} options={names("high_risk_activity")} empty="No activities yet. Ask the Safety Engineer to add them in HSE Settings." />
             <div className={field}><label htmlFor="hse-workers">No. of workers *</label>
               <div className="flex gap-2">
                 <Button type="button" size="icon" variant="outline" aria-label="Fewer workers" disabled={workers <= 1} onClick={() => setWorkers(value => value - 1)}><Minus /></Button>
@@ -241,7 +232,7 @@ export function PermitForm({ templates, record: initial, type: initialType, phot
 
           <details className="rounded-xl border p-4"><summary className="cursor-pointer text-sm font-semibold">More details (optional)</summary>
             <div className="mt-4 grid gap-4 sm:grid-cols-2">
-              <ListSelect label="Site" name="site" value={site} onChange={setSite} list={master} options={names("site")} empty="No sites yet. Add them in HSE Settings." />
+              <ListSelect label="Site" name="site" value={site} onChange={setSite} list={master} options={names("site")} empty="No sites yet. Ask the Safety Engineer to add them in HSE Settings." />
               <label className={field}>Project / unit reference<Input name="project_reference" maxLength={120} defaultValue={record?.project_reference ?? ""} /></label>
               <label className={field}>Risk assessment / RAMS reference<Input name="risk_assessment_reference" maxLength={180} defaultValue={record?.risk_assessment_reference ?? ""} /></label>
               <label className={field}>Supporting document<Input type="file" name="attachment" accept=".pdf,.png,.jpg,.jpeg" />

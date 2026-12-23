@@ -86,7 +86,6 @@ test("all 12 HSE workspace pages load through their existing routes", async ({ p
       return route.fulfill({ json: { modules: definitions, can_write: true } });
     }
     if (path.endsWith("/templates")) return route.fulfill({ json: templates });
-    if (path.endsWith("/permits")) return route.fulfill({ json: { items: [], counts: {}, total: 0, can_write: true } });
     if (path.endsWith("/reports")) return route.fulfill({ json: report });
     if (path.endsWith("/assigned-actions")) return route.fulfill({ json: [] });
     const module = path.split("/").at(-1) as keyof typeof modules;
@@ -95,7 +94,7 @@ test("all 12 HSE workspace pages load through their existing routes", async ({ p
   });
 
   const pages: [string, string][] = [
-    ["/hse", "HSE Dashboard"], ["/hse?tab=permits", "Work Permits"],
+    ["/hse", "HSE Dashboard"],
     ...Object.entries(modules).map(([module, [label]]) => [`/hse?tab=${module}`, label] as [string, string]),
     ["/hse?tab=reports", "HSE Reports & Analytics"],
   ];
@@ -103,7 +102,12 @@ test("all 12 HSE workspace pages load through their existing routes", async ({ p
     await page.goto(origin + url, { waitUntil: "domcontentloaded" });
     await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
   }
-  expect(pages).toHaveLength(12);
+  expect(pages).toHaveLength(11);
+  // Work permits belong to the site now: the Safety Engineer is sent back to the HSE dashboard.
+  for (const url of ["/hse?tab=permits", "/work-permits"]) {
+    await page.goto(origin + url, { waitUntil: "domcontentloaded" });
+    await expect(page.getByRole("heading", { name: "HSE Dashboard", exact: true })).toBeVisible();
+  }
 });
 
 test("assigned staff can open their corrective actions but not the HSE registers", async ({ page }) => {

@@ -21,6 +21,11 @@ def permits_managed_supplier_request(path: str, method: str, *, role: str, permi
         return True
     if path == TEAM_API or path.startswith(TEAM_API + "/"):
         return role == "SUPPLIER_ADMIN"
+    if path.startswith("/api/v1/hse/"):
+        # Supplier Admins follow every work permit on site, read-only.
+        from app.security.site_operations import permits_work_permit_request
+
+        return role == "SUPPLIER_ADMIN" and method in _READ and permits_work_permit_request(path, method)
 
     def granted(page: str) -> bool:
         access = permissions.get(page)

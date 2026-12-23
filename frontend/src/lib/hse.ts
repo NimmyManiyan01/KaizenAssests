@@ -82,6 +82,9 @@ export type PermitPage = {
   counts: Partial<Record<PermitStatus, number>>;
   total: number;
   can_write: boolean;
+  /** Who is looking: Site Engineers raise permits, the Site Manager decides and runs them, the rest watch. */
+  role: "SITE_ENGINEER" | "SITE_MANAGER" | "HEAD_ADMIN" | "SUPPLIER_ADMIN";
+  notices: { id: string; message: string; link: string | null }[];
 };
 
 export const hseModules = {

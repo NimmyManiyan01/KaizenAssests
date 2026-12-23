@@ -243,7 +243,8 @@ async def test_registers_and_reports_round_trip(monkeypatch):
                     assert (await create("hours", hours_data, headers=monitor)).status_code == 403
                     assert (await client.get(prefix + "/reports", headers={"x-role":"WAREHOUSE_MANAGER"})).status_code == 403
                     catalog = (await client.get(prefix + "/templates")).json()
-                    assert len(catalog) == 6 and all(template["demo_only"] is True for template in catalog)
+                    # The checklist lock is off for now, so no checklist reports itself as demonstration only.
+                    assert len(catalog) == 6 and not any(template["demo_only"] for template in catalog)
                     renewed = await record("inspections", {"agency": "Inspection Agency", "inspector": "Fixture Inspector",
                         "certificate_number": "CERT-2", "result": "Passed", "valid_from": day.isoformat(),
                         "expiry_date": (day + timedelta(days=60)).isoformat()},
@@ -260,7 +261,7 @@ async def test_registers_and_reports_round_trip(monkeypatch):
                     ))})
                     assert permit.status_code == 201, permit.text
                     permit_detail = (await client.get(prefix + f"/permits/{permit.json()['id']}")).json()
-                    assert permit_detail["demo_only"]
+                    assert permit_detail["demo_only"] is False
                     assert permit_detail["equipment_certifications"][0]["inspections"][0]["certificate_number"] == "CERT-2"
                     failed = await record("inspections", {"agency": "Inspection Agency", "inspector": "Fixture Inspector",
                         "result": "Failed"}, related=equipment["id"])

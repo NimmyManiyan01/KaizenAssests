@@ -112,6 +112,15 @@ export function isManagedSupplier(user = getUserInfo()): boolean {
     (user.supplierRole === "SUPPLIER_ADMIN" || user.supplierRole === "SUPPLIER_USER"));
 }
 
+/** Site Engineers raise permits, the Site Manager runs them, and Head Admin and Supplier Admins follow them. */
+export function canOpenWorkPermits(user = getUserInfo()): boolean {
+  if (!user) return false;
+  if (isHeadAdmin(user)) return true;
+  if (isManagedSupplier(user)) return user.supplierRole === "SUPPLIER_ADMIN";
+  return (user.accountRole === "SITE_MANAGER" && user.roles.includes("ASSEMBLY_MANAGER"))
+    || (user.accountRole === "SITE_ENGINEER" && user.roles.includes("ASSEMBLY"));
+}
+
 export const supplierTeamPages = [
   { path: "/supplier-dashboard", label: "Dashboard" },
   { path: "/supplier-materials", label: "Material Master" },
@@ -124,6 +133,7 @@ export const supplierTeamPages = [
 export function managedSupplierPageAccess(user: UserInfo | null, pathname: string): PageAccess | null {
   if (!isManagedSupplier(user)) return null;
   if (pathname === "/supplier/team") return user?.supplierRole === "SUPPLIER_ADMIN" ? "WRITE" : null;
+  if (pathname === "/work-permits") return canOpenWorkPermits(user) ? "READ" : null;
   const page = supplierTeamPages.find(({ path }) => pathname === path || (path === "/supplier/asns" && pathname.startsWith(path + "/")));
   const access = page ? user?.page_permissions?.[page.path] : undefined;
   if (pathname === "/supplier/asns/new" && access !== "WRITE") return null;
@@ -247,6 +257,7 @@ export function getStaffPageAccess(user: UserInfo | null, pathname: string, sear
       ? "READ" : null;
   }
   if (isSiteMonitoringPage(user, workspace)) return "READ";
+  if (workspace === "/work-permits") return canOpenWorkPermits(user) ? "WRITE" : null;
   return getPageAccess(user?.page_permissions, pathname, search);
 }
 
@@ -277,6 +288,11 @@ export function requireRouteAccess(pathname: string, search = ""): void {
   const assignedHseActions = isAssignedHseActionsPage(pathname, search);
   requireAuth(assignedHseActions ? assignedHseActionsPath : undefined);
   const user = getUserInfo();
+  if (pathname === "/work-permits") {
+    if (canOpenWorkPermits(user)) return;
+    // A Safety Engineer is sent back to HSE below; everyone else to their own start page.
+    if (!isSafetyEngineer(user)) redirectToDefault(user, pathname, search);
+  }
   if (isSafetyEngineer(user) || pathname === "/hse" && isHeadAdmin(user)) {
     if (pathname !== "/hse") throw redirect({ to: "/hse" });
     return;

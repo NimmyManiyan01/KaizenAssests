@@ -25,8 +25,11 @@ from app.modules.hse.models import (
 from app.modules.hse.reminders import generate_inspection_reminders
 from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel
 from app.modules.hse.phase2 import router as register_router
-from app.modules.hse.router import Action, Status, _available_actions, _read, _status, _write, router
+from app.modules.hse import router as permit_router
+from app.modules.hse.router import Action, Status, _available_actions, _permit_read, _permit_write, _read, _status, _write, router
 from app.security.dependencies import CurrentUser, get_current_user
+from app.security.site_operations import permits_site_request
+from app.security.supplier_scope import permits_managed_supplier_request
 from app.security.system_admin_scope import permits_head_admin_request, permits_safety_engineer_request
 
 DEMO_PERMIT_TYPES = {
@@ -39,10 +42,10 @@ DEMO_PERMIT_TYPES = {
 }
 
 
-ACTIONER_ID = uuid4()
+MANAGER_ID = uuid4()
 PNG = b"\x89PNG\r\n\x1a\nfixture"
 # Everything a permit needs before it can be submitted.
-COMPLETE = dict(actioner_id=str(ACTIONER_ID), contractor_company="Fixture", zone="Fixture", area="Fixture",
+COMPLETE = dict(contractor_company="Fixture", zone="Fixture", area="Fixture",
                 associated_equipment="Fixture", required_ppe="Fixture", supervisor_name="Fixture",
                 requester_name="Fixture", requester_designation="Fixture")
 
@@ -51,9 +54,18 @@ def images():
     return [("images", ("site.png", PNG, "image/png")), ("signature", ("signature.png", PNG, "image/png"))]
 
 
-def staff(role, account_id=None, permissions=(), username="fixture"):
-    return CurrentUser(subject="fixture", username=username, roles=[role], permissions=list(permissions), raw_claims={},
+def staff(role, account_id=None, permissions=(), username="fixture", claims=None):
+    return CurrentUser(subject="fixture", username=username, roles=[role], permissions=list(permissions), raw_claims=claims or {},
                        staff_account_id=str(account_id or uuid4()), session_id=str(uuid4()))
+
+
+def site(account_role, account_id=None, username="fixture"):
+    role = {"SITE_ENGINEER": "ASSEMBLY", "SITE_MANAGER": "ASSEMBLY_MANAGER"}[account_role]
+    return staff(role, account_id, username=username, claims={"account_role": account_role})
+
+
+def supplier(supplier_role="SUPPLIER_ADMIN"):
+    return staff("SUPPLIER", username="supplier", claims={"supplier_id": str(uuid4()), "supplier_role": supplier_role})
 
 
 @pytest.mark.parametrize("path", [
@@ -78,19 +90,51 @@ def test_hse_monitoring_and_write_authorization():
         _read(staff("WAREHOUSE_MANAGER"))
 
 
+def test_permits_belong_to_site_engineers_and_the_site_manager():
+    for user in (site("SITE_ENGINEER"), site("SITE_MANAGER"), staff("HEAD_ADMIN"), supplier()):
+        assert _permit_read(user) is user
+    for user in (staff("SAFETY_ENGINEER"), supplier("SUPPLIER_USER"), staff("ASSEMBLY"), staff("WAREHOUSE_MANAGER"),
+                 # A site role name alone is not enough: the session must carry the matching role.
+                 staff("ASSEMBLY", claims={"account_role": "SITE_MANAGER"})):
+        with pytest.raises(HTTPException):
+            _permit_read(user)
+    for user in (staff("HEAD_ADMIN"), supplier()):
+        with pytest.raises(HTTPException, match="read-only"):
+            _permit_write(user)
+
+
+def test_site_and_supplier_sessions_reach_only_permit_routes():
+    permit = f"/api/v1/hse/permits/{uuid4()}"
+    for role in ("SITE_ENGINEER", "SITE_MANAGER"):
+        for path, method in (("/api/v1/hse/permits", "GET"), ("/api/v1/hse/permits", "POST"), (permit, "GET"),
+                             (permit, "PATCH"), (f"{permit}/transition", "POST"), (f"{permit}/attachment", "GET"),
+                             ("/api/v1/hse/templates", "GET"), ("/api/v1/hse/master-data", "GET")):
+            assert permits_site_request(role, path, method), (role, path, method)
+        for path, method in (("/api/v1/hse/registers/incidents", "GET"), ("/api/v1/hse/reports", "GET"),
+                             ("/api/v1/hse/templates/COLD_WORK/approve", "POST"), ("/api/v1/hse/master-data", "POST"),
+                             (permit, "DELETE")):
+            assert not permits_site_request(role, path, method), (role, path, method)
+    for path in ("/api/v1/hse/permits", permit, "/api/v1/hse/templates"):
+        assert permits_managed_supplier_request(path, "GET", role="SUPPLIER_ADMIN", permissions={})
+        assert not permits_managed_supplier_request(path, "GET", role="SUPPLIER_USER", permissions={})
+    for path, method in (("/api/v1/hse/permits", "POST"), (f"{permit}/transition", "POST"), ("/api/v1/hse/reports", "GET")):
+        assert not permits_managed_supplier_request(path, method, role="SUPPLIER_ADMIN", permissions={})
+
+
 def test_expired_permits_cannot_transition_and_creators_cannot_approve():
     start = datetime.now(timezone.utc)
     creator_id = uuid4()
-    permit = WorkPermit(created_by_id=creator_id, status="Pending Approval",
+    permit = WorkPermit(created_by_id=creator_id, status="Submitted",
                         starts_at=start, ends_at=start + timedelta(hours=1))
-    creator = staff("SAFETY_ENGINEER", creator_id)
-    reviewer = staff("SAFETY_ENGINEER")
+    creator = site("SITE_ENGINEER", creator_id)
+    manager = site("SITE_MANAGER")
     assert _available_actions(permit, creator, start) == []
-    assert _available_actions(permit, reviewer, start) == []
-    assert _available_actions(permit, staff("HEAD_ADMIN"), start) == []
+    assert _available_actions(permit, manager, start) == ["approve", "reject", "return"]
+    for user in (staff("HEAD_ADMIN"), supplier(), staff("SAFETY_ENGINEER")):
+        assert _available_actions(permit, user, start) == []
     permit.status = "Active"
     assert _status(permit, permit.ends_at) == "Expired"
-    assert _available_actions(permit, reviewer, permit.ends_at) == []
+    assert _available_actions(permit, manager, permit.ends_at) == []
     permit.status = "Closed"
     assert _status(permit, permit.ends_at) == "Closed"
 
@@ -108,13 +152,17 @@ async def permit_api(monkeypatch):
         ])
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     now = datetime.now(timezone.utc)
-    owner_id = uuid4()
+    raiser_id = uuid4()
     grants = ("hse:permit:approve", "hse:permit:issue", "hse:sop:review")
     users = {
-        "owner": staff("SAFETY_ENGINEER", owner_id, grants, "owner"),
-        "reviewer": staff("SAFETY_ENGINEER", ACTIONER_ID, grants, "reviewer"),
-        "engineer": staff("SAFETY_ENGINEER"),
+        # The Safety Engineers run every HSE register except work permits.
+        "owner": staff("SAFETY_ENGINEER", uuid4(), grants, "owner"),
+        "reviewer": staff("SAFETY_ENGINEER", uuid4(), grants, "reviewer"),
+        "raiser": site("SITE_ENGINEER", raiser_id, "raiser"),
+        "colleague": site("SITE_ENGINEER", username="colleague"),
+        "manager": site("SITE_MANAGER", MANAGER_ID, "manager"),
         "head": staff("HEAD_ADMIN", permissions=grants),
+        "supplier": supplier(),
     }
     checks = [{"id": "1", "question": "Demo check", "mandatory": True}]
     async with sessions.begin() as db:
@@ -124,8 +172,8 @@ async def permit_api(monkeypatch):
     async with sessions.begin() as db:
         db.add_all(HseEquipmentCategory(name=name, name_key=name.casefold(), code=code, created_by="system")
                    for code, name in (("LFT", "Lifting Equipment"), ("MCH", "Machinery")))
-        db.add(UserAccountModel(id=ACTIONER_ID, username="reviewer", employee_id="actioner", full_name="A. Reviewer",
-                                email="reviewer@example.invalid", role="SAFETY_ENGINEER", password_hash="unusable"))
+        db.add(UserAccountModel(id=MANAGER_ID, username="manager", employee_id="manager", full_name="A. Manager",
+                                email="manager@example.invalid", role="SITE_MANAGER", password_hash="unusable"))
         template = await db.get(PermitTemplate, "HOT_WORK")
         template.field_schema = {"fields": [{"id": "fire_watch", "label": "Fire watch", "kind": "text"}]}
 
@@ -138,8 +186,8 @@ async def permit_api(monkeypatch):
                 status=status, checks=checks, responses={"1": "Yes"}, description="Fixture",
                 location="Fixture", responsible_person="Fixture", worker_count=1,
                 starts_at=starts, ends_at=now + timedelta(hours=-1 if expired else 1),
-                remarks="", created_by_id=owner_id, created_by="owner", requester_declaration=True,
-                demo_only=demo_only, **{**COMPLETE, "actioner_id": ACTIONER_ID},
+                remarks="", created_by_id=raiser_id, created_by="raiser", requester_declaration=True,
+                demo_only=demo_only, actioner_id=MANAGER_ID, **COMPLETE,
             )
             db.add(row)
             await db.flush()
@@ -170,28 +218,36 @@ async def permit_api(monkeypatch):
 @pytest.mark.parametrize("state", get_args(Status))
 async def test_transition_matrix(permit_api, state):
     client, seed, _ = permit_api
+    decision = {"approve": "Approved", "reject": "Rejected", "return": "Returned for Correction"}
     expected = {
         "Draft": {"submit": "Submitted", "cancel": "Cancelled"},
-        "Submitted": {"review": "Under Review", "reject": "Rejected", "return": "Returned for Correction"},
-        "Under Review": {"approve": "Approved", "reject": "Rejected", "return": "Returned for Correction"},
-        "Pending Approval": {"approve": "Approved", "reject": "Rejected"},
         "Returned for Correction": {"submit": "Submitted", "cancel": "Cancelled"},
-        "Active": {"suspend": "Suspended", "completion_review": "Completion Review"},
-        "Suspended": {"completion_review": "Completion Review", "cancel": "Cancelled"},
+        "Submitted": decision, "Under Review": decision, "Pending Approval": decision,
+        "Approved": {"activate": "Active", "cancel": "Cancelled"},
+        "Authorized Issue": {"activate": "Active", "cancel": "Cancelled"},
+        "Active": {"suspend": "Suspended", "close": "Closed"},
+        "Suspended": {"resume": "Active", "close": "Closed", "cancel": "Cancelled"},
         "Completion Review": {"close": "Closed"},
     }.get(state, {})
-    for actor in ("owner", "reviewer", "engineer", "head"):
+    engineer_state = state in ("Draft", "Returned for Correction")
+    for actor in ("raiser", "colleague", "manager", "head", "supplier", "owner"):
         headers = {"x-fixture-user": actor}
         permitted = set()
         for action in get_args(Action):
+            engineer_step = action == "submit" or action == "cancel" and engineer_state
             denied = (
-                actor == "head" or action in {"authorize", "activate", "resume"}
-                or (action in {"submit", "cancel"} and actor != "owner")
-                or (action in {"review", "approve", "reject", "return"} and actor != "reviewer")
+                actor in ("head", "supplier", "owner")
+                or (engineer_step and actor != "raiser")
+                or (not engineer_step and actor != "manager")
             )
             path = await seed(state)
-            before = (await client.get(path, headers=headers)).json()
+            before = await client.get(path, headers=headers)
             response = await client.post(f"{path}/transition", headers=headers, json={"action": action, "note": "Fixture"})
+            if actor == "owner":
+                # The Safety Engineer has no work permit access at all.
+                assert before.status_code == response.status_code == 403
+                continue
+            before = before.json()
             status = 403 if denied else 200 if action in expected else 409
             assert response.status_code == status, (state, actor, action, response.text)
             assert (action in before["actions"]) == (status == 200)
@@ -202,60 +258,69 @@ async def test_transition_matrix(permit_api, state):
             else:
                 after = (await client.get(path, headers=headers)).json()
                 assert after["status"] == state and after["history"] == []
-        assert set(before["actions"]) - {"edit"} == permitted
+        if actor != "owner":
+            assert set(before["actions"]) - {"edit"} == permitted
 
 
 async def test_isolated_permit_lifecycle(permit_api):
     client, seed, now = permit_api
-    owner = {"x-fixture-user": "owner"}
-    reviewer = {"x-fixture-user": "reviewer"}
+    raiser = {"x-fixture-user": "raiser"}
+    manager = {"x-fixture-user": "manager"}
     form = dict(permit_type="COLD_WORK", description="Fixture", location="Fixture", responsible_person="Fixture",
                 worker_count=1, starts_at=(now - timedelta(minutes=1)).isoformat(),
                 ends_at=(now + timedelta(hours=1)).isoformat(), requester_declaration=True, responses={}, **COMPLETE)
-    created = await client.post("/api/v1/hse/permits", headers=owner, data={"permit": dumps(form)}, files=images())
+    for actor in ("manager", "head", "supplier", "owner"):
+        refused = await client.post("/api/v1/hse/permits", headers={"x-fixture-user": actor}, data={"permit": dumps(form)})
+        assert refused.status_code == 403, actor
+    created = await client.post("/api/v1/hse/permits", headers=raiser, data={"permit": dumps(form)}, files=images())
     assert created.status_code == 201, created.text
     path = f"/api/v1/hse/permits/{created.json()['id']}"
+    assert (await client.patch(path, headers={"x-fixture-user": "colleague"}, data={"permit": dumps(form)})).status_code == 403
 
-    async def move(path, action, actor=reviewer, note=""):
+    async def move(path, action, actor=manager, note=""):
         return await client.post(f"{path}/transition", headers=actor, json={"action": action, "note": note})
 
-    assert (await move(path, "submit", owner)).status_code == 422
+    assert (await move(path, "submit", raiser)).status_code == 422
     form["responses"] = {"1": {"answer": "Yes"}}
-    assert (await client.patch(path, headers=owner, data={"permit": dumps(form)})).status_code == 200
-    assert (await move(path, "submit", owner)).json()["status"] == "Submitted"
-    assert (await move(path, "review")).json()["status"] == "Under Review"
-    assert (await move(path, "approve", owner)).status_code == 403
+    assert (await client.patch(path, headers=raiser, data={"permit": dumps(form)})).status_code == 200
+    submitted = (await move(path, "submit", raiser)).json()
+    # The permit goes to the Site Manager without anyone choosing an approver.
+    assert submitted["status"] == "Submitted" and submitted["actioner_name"] == "A. Manager"
+    assert (await move(path, "approve", raiser)).status_code == 403
     approved = (await move(path, "approve")).json()
-    assert approved["status"] == "Approved" and approved["approved_by"] == "reviewer"
-    assert [entry["action"] for entry in approved["history"]] == ["submit", "review", "approve"]
-    assert approved["demo_only"] is True
-    assert (await move(path, "authorize")).status_code == 403
-    assert (await move(await seed("Authorized Issue"), "activate")).status_code == 403
+    assert approved["status"] == "Approved" and approved["approved_by"] == "manager"
+    assert [entry["action"] for entry in approved["history"]] == ["submit", "approve"]
+    # The checklist lock is off, so the Site Manager can start the work straight away.
+    assert approved["demo_only"] is False
+    assert (await move(path, "activate", raiser)).status_code == 403
+    assert (await move(path, "activate")).json()["status"] == "Active"
 
     active = await seed("Active")
     assert (await move(active, "suspend")).status_code == 422
-    assert (await move(active, "close")).status_code == 409
+    assert (await move(active, "suspend", raiser, "Fixture hold")).status_code == 403
     assert (await move(active, "suspend", note="Fixture hold")).json()["status"] == "Suspended"
-    assert (await move(active, "resume")).status_code == 403
-    assert (await move(active, "completion_review")).json()["status"] == "Completion Review"
+    assert (await move(active, "resume")).json()["status"] == "Active"
     assert (await move(active, "close")).json()["status"] == "Closed"
     expired = await seed("Suspended", expired=True)
-    assert (await client.get(expired, headers=reviewer)).json()["status"] == "Expired"
-    assert (await move(expired, "completion_review")).status_code == 409
-    legacy = await client.get("/api/v1/hse/permits?status=Pending%20Approval", headers=reviewer)
-    assert legacy.status_code == 200
+    assert (await client.get(expired, headers=manager)).json()["status"] == "Expired"
+    assert (await move(expired, "close")).status_code == 409
+    for actor in ("head", "supplier", "raiser", "manager"):
+        listed = await client.get("/api/v1/hse/permits?status=Pending%20Approval", headers={"x-fixture-user": actor})
+        assert listed.status_code == 200
+        assert listed.json()["can_write"] is (actor == "raiser")
+    assert (await client.get("/api/v1/hse/permits", headers={"x-fixture-user": "owner"})).status_code == 403
 
 
 @pytest.mark.parametrize("permit_type", DEMO_PERMIT_TYPES)
-async def test_each_demo_template_remains_non_issuable(permit_api, permit_type):
+async def test_with_the_checklist_lock_on_demo_templates_stay_non_issuable(permit_api, permit_type, monkeypatch):
+    monkeypatch.setattr(permit_router, "CHECKLIST_LOCK", True)
     client, seed, _ = permit_api
     path = await seed("Approved", permit_type=permit_type)
-    reviewer = {"x-fixture-user": "reviewer"}
-    detail = (await client.get(path, headers=reviewer)).json()
+    manager = {"x-fixture-user": "manager"}
+    detail = (await client.get(path, headers=manager)).json()
     assert detail["demo_only"] is True
-    assert "authorize" not in detail["actions"]
-    response = await client.post(f"{path}/transition", headers=reviewer,
-                                 json={"action": "authorize", "note": "fixture"})
+    assert "activate" not in detail["actions"]
+    response = await client.post(f"{path}/transition", headers=manager, json={"action": "activate", "note": "fixture"})
     assert response.status_code == 403
 
 
@@ -264,41 +329,34 @@ async def test_reports_load_when_permits_exist(permit_api, query):
     client, seed, _ = permit_api
     await seed("Active")
     await seed("Active", expired=True)
-    for actor in ("owner", "head"):
-        response = await client.get(f"/api/v1/hse/reports{query}", headers={"x-fixture-user": actor})
-        assert response.status_code == 200, response.text
-        assert response.json()["metrics"]["permits:Expired"] == 1
+    response = await client.get(f"/api/v1/hse/reports{query}", headers={"x-fixture-user": "head"})
+    assert response.status_code == 200, response.text
+    assert response.json()["metrics"]["permits:Expired"] == 1
+    # The Safety Engineer's reports leave work permits out.
+    safety = await client.get(f"/api/v1/hse/reports{query}", headers={"x-fixture-user": "owner"})
+    if "permits" in query:
+        assert safety.status_code == 403
+    else:
+        assert safety.status_code == 200 and not any(key.startswith("permits") for key in safety.json()["metrics"])
 
 
 async def test_permit_specific_fields_are_saved_and_reported(permit_api):
     client, _, now = permit_api
-    owner = {"x-fixture-user": "owner"}
+    raiser = {"x-fixture-user": "raiser"}
     form = dict(permit_type="HOT_WORK", description="Fixture", location="Fixture", responsible_person="Fixture",
                 worker_count=1, starts_at=now.isoformat(), ends_at=(now + timedelta(hours=1)).isoformat(),
                 responses={"1": "Yes"}, requester_declaration=True, field_values={"fire_watch": "A. Fixture"}, **COMPLETE)
-    created = await client.post("/api/v1/hse/permits", headers=owner, data={"permit": dumps(form)}, files=images())
+    created = await client.post("/api/v1/hse/permits", headers=raiser, data={"permit": dumps(form)}, files=images())
     assert created.status_code == 201, created.text
     path = f"/api/v1/hse/permits/{created.json()['id']}"
-    detail = (await client.get(path, headers=owner)).json()
+    detail = (await client.get(path, headers=raiser)).json()
     assert detail["field_values"] == [{"id": "fire_watch", "label": "Fire watch", "value": "A. Fixture"}]
-    assert detail["responses"] == {"1": "Yes"} and detail["requester_signed_by"] == "owner"
+    assert detail["responses"] == {"1": "Yes"} and detail["requester_signed_by"] == "raiser"
     form["field_values"] = {"rescue_plan": "Wrong type"}
-    assert (await client.patch(path, headers=owner, data={"permit": dumps(form)})).status_code == 422
-    assert (await client.post(f"{path}/transition", headers=owner, json={"action": "submit"})).status_code == 200
-    attention = (await client.get("/api/v1/hse/reports?module=permits", headers=owner)).json()["attention"]
+    assert (await client.patch(path, headers=raiser, data={"permit": dumps(form)})).status_code == 422
+    assert (await client.post(f"{path}/transition", headers=raiser, json={"action": "submit"})).status_code == 200
+    attention = (await client.get("/api/v1/hse/reports?module=permits", headers={"x-fixture-user": "head"})).json()["attention"]
     assert [item["reason"] for item in attention] == ["Permit awaiting review"]
-
-
-def test_configured_approver_can_review_but_not_their_own_permit(monkeypatch):
-    now = datetime.now(timezone.utc)
-    creator_id = uuid4()
-    permit = WorkPermit(created_by_id=creator_id, status="Submitted", starts_at=now, ends_at=now + timedelta(hours=1))
-    reviewer = staff("SAFETY_ENGINEER")
-    assert _available_actions(permit, reviewer, now) == []
-    monkeypatch.setattr(get_settings(), "hse_permit_approver_ids", "other, fixture")
-    assert _available_actions(permit, reviewer, now) == ["review", "reject", "return"]
-    assert _available_actions(permit, staff("SAFETY_ENGINEER", creator_id), now) == []
-    assert _available_actions(permit, staff("HEAD_ADMIN"), now) == []
 
 
 async def test_sop_return_and_full_attendance(permit_api):
@@ -346,13 +404,15 @@ async def test_alerts_are_ranked_dated_and_counted(permit_api):
                     data={**data, "severity": severity, "target_date": target})
         assert (await client.post("/api/v1/hse/registers/observations", headers=owner,
                                   data={"payload": dumps(body)})).status_code == 201
-    snapshot = (await client.get("/api/v1/hse/reports?snapshot=true", headers=owner)).json()["snapshot"]
+    snapshot = (await client.get("/api/v1/hse/reports?snapshot=true", headers={"x-fixture-user": "head"})).json()["snapshot"]
     assert [(item["level"], item["reason"], bool(item["due"])) for item in snapshot["attention"]] == [
         ("critical", "Closure overdue", True), ("critical", "Critical severity case open", False),
         ("warning", "Expired", True), ("review", "Permit awaiting review", True),
     ]
     assert snapshot["alert_counts"] == {"critical": 2, "warning": 1, "review": 1}
     assert snapshot["alerts_by_module"]["permits"] == {"critical": 0, "warning": 1, "review": 1}
+    safety = (await client.get("/api/v1/hse/reports?snapshot=true", headers=owner)).json()["snapshot"]
+    assert safety["alert_counts"] == {"critical": 2, "warning": 0, "review": 0} and "permits" not in safety["alerts_by_module"]
 
 
 def permit_form(now, **changes):
@@ -373,94 +433,103 @@ async def test_permit_window_is_limited_to_nine_hours_from_now(permit_api, start
     client, _, now = permit_api
     begins = now + start
     form = permit_form(now, starts_at=begins.isoformat(), ends_at=(begins + length).isoformat())
-    response = await client.post("/api/v1/hse/permits", headers={"x-fixture-user": "owner"}, data={"permit": dumps(form)})
+    response = await client.post("/api/v1/hse/permits", headers={"x-fixture-user": "raiser"}, data={"permit": dumps(form)})
     assert response.status_code == expected, response.text
 
 
 async def test_submission_needs_every_required_field_image_and_signature(permit_api):
     client, _, now = permit_api
-    owner = {"x-fixture-user": "owner"}
+    raiser = {"x-fixture-user": "raiser"}
     form = permit_form(now, zone="", contractor_company="")
-    created = await client.post("/api/v1/hse/permits", headers=owner, data={"permit": dumps(form)})
+    created = await client.post("/api/v1/hse/permits", headers=raiser, data={"permit": dumps(form)})
     path = f"/api/v1/hse/permits/{created.json()['id']}"
 
     async def submit():
-        return await client.post(f"{path}/transition", headers=owner, json={"action": "submit"})
+        return await client.post(f"{path}/transition", headers=raiser, json={"action": "submit"})
 
     refused = await submit()
     assert refused.status_code == 422
     for label in ("Contractor Name", "Zone", "Image of the work area", "Requester signature"):
         assert label in refused.json()["detail"]
     data = {"permit": dumps(permit_form(now))}
-    bad = await client.patch(path, headers=owner, data=data, files=[("signature", ("s.pdf", b"%PDF-1", "application/pdf"))])
+    bad = await client.patch(path, headers=raiser, data=data, files=[("signature", ("s.pdf", b"%PDF-1", "application/pdf"))])
     assert bad.status_code == 422
-    saved = await client.patch(path, headers=owner, data=data, files=images())
+    saved = await client.patch(path, headers=raiser, data=data, files=images())
     assert saved.status_code == 200, saved.text
     stored = saved.json()["images"]
     assert sorted(item["purpose"] for item in stored) == ["signature", "site"]
-    file = await client.get(f"{path}/images/{stored[0]['id']}", headers=owner)
-    assert file.content == PNG and file.headers["content-type"] == "image/png"
+    for actor in ("raiser", "manager", "head", "supplier"):
+        file = await client.get(f"{path}/images/{stored[0]['id']}", headers={"x-fixture-user": actor})
+        assert file.content == PNG and file.headers["content-type"] == "image/png"
+    assert (await client.get(f"{path}/images/{stored[0]['id']}", headers={"x-fixture-user": "owner"})).status_code == 403
     assert (await submit()).json()["status"] == "Submitted"
 
 
-async def test_actioner_is_authorised_and_both_sides_are_notified(permit_api):
+async def test_site_manager_receives_permits_and_both_sides_are_notified(permit_api):
     client, _, now = permit_api
-    owner, reviewer = {"x-fixture-user": "owner"}, {"x-fixture-user": "reviewer"}
-    options = (await client.get("/api/v1/hse/permits/actioners", headers=owner)).json()
-    assert [item["name"] for item in options] == ["A. Reviewer"]
-    assert (await client.get("/api/v1/hse/permits/actioners", headers=reviewer)).json() == []
-    unknown = await client.post("/api/v1/hse/permits", headers=owner,
-                                data={"permit": dumps(permit_form(now, actioner_id=str(uuid4())))})
-    assert unknown.status_code == 422
-    created = await client.post("/api/v1/hse/permits", headers=owner, data={"permit": dumps(permit_form(now))}, files=images())
+    raiser, manager = {"x-fixture-user": "raiser"}, {"x-fixture-user": "manager"}
+    assert [item["name"] for item in (await client.get("/api/v1/hse/permits/actioners", headers=raiser)).json()] == ["A. Manager"]
+    created = await client.post("/api/v1/hse/permits", headers=raiser, data={"permit": dumps(permit_form(now))}, files=images())
     path = f"/api/v1/hse/permits/{created.json()['id']}"
 
     async def notices(headers):
-        return [item["message"] for item in (await client.get("/api/v1/hse/reports", headers=headers)).json()["permit_notices"]]
+        return [item["message"] for item in (await client.get("/api/v1/hse/permits", headers=headers)).json()["notices"]]
 
-    assert (await client.post(f"{path}/transition", headers=owner, json={"action": "submit"})).status_code == 200
-    assert len(await notices(reviewer)) == 1 and await notices(owner) == []
-    returned = await client.post(f"{path}/transition", headers=reviewer, json={"action": "return", "note": "Add PPE"})
+    assert (await client.post(f"{path}/transition", headers=raiser, json={"action": "submit"})).status_code == 200
+    assert len(await notices(manager)) == 1 and await notices(raiser) == []
+    returned = await client.post(f"{path}/transition", headers=manager, json={"action": "return", "note": "Add PPE"})
     assert returned.json()["status"] == "Returned for Correction"
-    assert "Add PPE" in (await notices(owner))[0]
+    assert "Add PPE" in (await notices(raiser))[0]
 
 
-async def test_approved_checklist_releases_the_full_lifecycle(permit_api, monkeypatch):
+async def test_submission_needs_an_active_site_manager(permit_api):
+    client, _, now = permit_api
+    raiser = {"x-fixture-user": "raiser"}
+    created = await client.post("/api/v1/hse/permits", headers=raiser, data={"permit": dumps(permit_form(now))}, files=images())
+    async for unit in client._transport.app.dependency_overrides[get_uow]():
+        (await unit.session.get(UserAccountModel, MANAGER_ID)).status = "INACTIVE"
+    refused = await client.post(f"/api/v1/hse/permits/{created.json()['id']}/transition", headers=raiser, json={"action": "submit"})
+    assert refused.status_code == 422 and "Site Manager" in refused.json()["detail"]
+
+
+async def test_with_the_checklist_lock_on_an_approved_checklist_releases_the_lifecycle(permit_api, monkeypatch):
+    monkeypatch.setattr(permit_router, "CHECKLIST_LOCK", True)
     client, seed, now = permit_api
-    owner, reviewer = {"x-fixture-user": "owner"}, {"x-fixture-user": "reviewer"}
+    raiser, manager, reviewer = ({"x-fixture-user": name} for name in ("raiser", "manager", "reviewer"))
     approve = "/api/v1/hse/templates/COLD_WORK/approve"
+    # Checklists are still approved by the Safety Engineer holding that authority.
     assert (await client.post(f"{approve}?version=1", headers=reviewer)).status_code == 403
     monkeypatch.setattr(get_settings(), "hse_template_approver_ids", "fixture")
     assert (await client.post(f"{approve}?version=1", headers=reviewer)).status_code == 409
+    assert (await client.post(f"{approve}?version=1", headers=manager)).status_code == 403
 
-    # Submitted before the checklist was approved, so it can never be issued.
+    # Submitted before the checklist was approved, so it can never be activated.
     earlier = await seed("Approved")
     from app.modules.hse.checklists import CHECKLISTS
     async for unit in client._transport.app.dependency_overrides[get_uow]():
         template = await unit.session.get(PermitTemplate, "COLD_WORK")
         template.version, template.checks = 2, CHECKLISTS["COLD_WORK"]["checks"]
     assert (await client.post(f"{approve}?version=2", headers=reviewer)).json()["demo_only"] is False
-    assert (await client.post(f"{earlier}/transition", headers=reviewer, json={"action": "authorize"})).status_code == 403
+    assert (await client.post(f"{earlier}/transition", headers=manager, json={"action": "activate"})).status_code == 403
 
     answers = {check["id"]: "Yes" for check in CHECKLISTS["COLD_WORK"]["checks"]}
     unanswered = {key: value for key, value in answers.items() if key != "4"}
-    created = await client.post("/api/v1/hse/permits", headers=owner, files=images(),
+    created = await client.post("/api/v1/hse/permits", headers=raiser, files=images(),
                                 data={"permit": dumps(permit_form(now, responses=unanswered))})
     path = f"/api/v1/hse/permits/{created.json()['id']}"
     assert created.json()["demo_only"] is False
 
-    async def move(action, actor=reviewer):
+    async def move(action, actor=manager):
         return await client.post(f"{path}/transition", headers=actor, json={"action": action, "note": "Fixture"})
 
-    assert "every checklist item" in (await move("submit", owner)).json()["detail"]
-    assert (await client.patch(path, headers=owner, data={"permit": dumps(permit_form(now, responses=answers))})).status_code == 200
+    assert "every checklist item" in (await move("submit", raiser)).json()["detail"]
+    assert (await client.patch(path, headers=raiser, data={"permit": dumps(permit_form(now, responses=answers))})).status_code == 200
     for action, actor, status in (
-        ("submit", owner, "Submitted"), ("review", reviewer, "Under Review"), ("approve", reviewer, "Approved"),
-        ("authorize", reviewer, "Authorized Issue"), ("activate", reviewer, "Active"),
-        ("completion_review", owner, "Completion Review"), ("close", reviewer, "Closed"),
+        ("submit", raiser, "Submitted"), ("approve", manager, "Approved"), ("activate", manager, "Active"),
+        ("suspend", manager, "Suspended"), ("resume", manager, "Active"), ("close", manager, "Closed"),
     ):
-        if action == "authorize":
-            assert (await move(action, owner)).status_code == 403
+        if actor is manager:
+            assert (await move(action, raiser)).status_code == 403
         response = await move(action, actor)
         assert response.status_code == 200 and response.json()["status"] == status, (action, response.text)
 
@@ -475,10 +544,12 @@ async def test_dashboard_counts_match_the_records(permit_api):
         body = dict(title="Fixture", location="Fixture", event_date="2020-01-01", data=data)
         assert (await client.post(f"/api/v1/hse/registers/{module}", headers={"x-fixture-user": "owner"},
                                   data={"payload": dumps(body)})).status_code == 201
-    snapshot = (await client.get("/api/v1/hse/reports?snapshot=true", headers={"x-fixture-user": "owner"})).json()["snapshot"]
+    snapshot = (await client.get("/api/v1/hse/reports?snapshot=true", headers={"x-fixture-user": "head"})).json()["snapshot"]
     assert snapshot["permits_by_type"] == {
         "Hot Work Permit": {"Active": 2, "Expired": 1, "Closed": 1}, "Lifting Work Permit": {"Submitted": 1}}
     assert (snapshot["metrics"]["near-misses"], snapshot["metrics"]["toolbox:Completed"]) == (1, 1)
+    counts = (await client.get("/api/v1/hse/permits", headers={"x-fixture-user": "supplier"})).json()["counts"]
+    assert counts == {"Active": 2, "Expired": 1, "Closed": 1, "Submitted": 1}
 
 
 async def test_master_data_is_managed_by_safety_engineers(permit_api):

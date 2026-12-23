@@ -1,6 +1,6 @@
 ﻿import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Camera, ChevronDown, ClipboardCheck, ClipboardList, Clock3, Download, Eye, MoreHorizontal, Plus, Printer, RefreshCw, Search, ShieldCheck, UserPlus } from "lucide-react";
+import { ArrowDown, ArrowUp, Bell, Camera, ChevronDown, ClipboardCheck, ClipboardList, Clock3, Download, Eye, MoreHorizontal, Plus, Printer, RefreshCw, Search, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AdminTablePagination } from "@/components/admin/admin-table-pagination";
 import { Badge } from "@/components/ui/badge";
@@ -22,8 +22,8 @@ const demoNotice = "Demonstration only. This checklist is pending HSE approval, 
 const field = "grid gap-1.5 text-sm font-semibold";
 const select = "h-10 w-full rounded-lg border border-input bg-background px-3 text-sm";
 const actionLabel: Record<PermitAction, string> = {
-  edit: "Edit draft", submit: "Submit for approval", review: "Start authorized review", approve: "Approve permit", authorize: "Authorize issue", reject: "Reject permit",
-  activate: "Activate permit", suspend: "Suspend permit", resume: "Resume permit", close: "Close permit",
+  edit: "Edit draft", submit: "Submit to Site Manager", review: "Start authorized review", approve: "Approve permit", authorize: "Authorize issue", reject: "Reject permit",
+  activate: "Start work (activate)", suspend: "Suspend permit", resume: "Resume permit", close: "Close permit",
   return: "Return for correction", completion_review: "Send to completion review", cancel: "Cancel permit",
 };
 const tones: Record<PermitStatus, string> = {
@@ -150,7 +150,7 @@ function PermitDetails({ record, close }: { record: PermitDetail; close: () => v
       <div className="min-h-0 space-y-4 overflow-y-auto px-6 py-5">
         <StatusBadge status={record.status} />
         {["Submitted", "Under Review", "Pending Approval"].includes(record.status) && !record.actions.length &&
-          <p className="text-sm text-muted-foreground">Awaiting another Safety Engineer with permit approval authority.</p>}
+          <p className="text-sm text-muted-foreground">Awaiting the Site Manager's decision.</p>}
         <dl className="grid gap-3 rounded-xl border bg-muted/30 p-4 text-sm sm:grid-cols-2">
           {permitFacts(record).map(([label, value]) => <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="whitespace-pre-wrap break-words font-semibold">{value}</dd></div>)}
         </dl>
@@ -163,8 +163,7 @@ function PermitDetails({ record, close }: { record: PermitDetail; close: () => v
           </p>)}
         </section>}
         {!!record.applicable_sops?.length && <section><h3 className="font-semibold">Applicable published SOP revisions</h3>
-          <ul>{record.applicable_sops.map(sop => <li key={sop.id}><Link className="text-primary underline"
-            to="/hse" search={{ tab: "sops", reference: sop.number }}>{sop.number} · {sop.title} · Revision {sop.revision}</Link></li>)}</ul>
+          <ul className="text-sm">{record.applicable_sops.map(sop => <li key={sop.id}>{sop.number} · {sop.title} · Revision {sop.revision}</li>)}</ul>
         </section>}
         <section><h3 className="font-semibold">Checklist responses</h3>
           <ul className="mt-2 divide-y rounded-xl border px-3">
@@ -215,10 +214,7 @@ function PermitTypeList({ templates, search, canWrite, start }: {
       <li key={code} className="flex items-center gap-1 rounded-lg border border-l-4 border-l-slate-800! bg-card pr-2">
         <button type="button" disabled={!canWrite} className="min-h-14 min-w-0 flex-1 px-4 text-left text-sm font-semibold"
           onClick={() => start({ type: code })}>{name}</button>
-        {canWrite && <>
-          <Button size="icon" variant="ghost" aria-label={`Assign ${name}`} onClick={() => start({ type: code, assign: true })}><UserPlus /></Button>
-          <Button size="icon" variant="ghost" aria-label={`Photo for ${name}`} onClick={() => { photoType.current = code; camera.current?.click(); }}><Camera /></Button>
-        </>}
+        {canWrite && <Button size="icon" variant="ghost" aria-label={`Photo for ${name}`} onClick={() => { photoType.current = code; camera.current?.click(); }}><Camera /></Button>}
       </li>)}</ul>}
   </section>;
 }
@@ -319,7 +315,7 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
   const rows = permitsPage ? result?.items : result?.items.slice(0, 5);
 
   return <AppShell title={permitsPage ? "Work Permits" : "HSE Dashboard"}
-    subtitle={permitsPage ? "Register, review, and track work permits." : "Monitor work permit approvals, active permits, and validity."}
+    subtitle={permitsPage ? "Site Engineers raise permits. The Site Manager approves them and runs the work to closure." : "Monitor work permit approvals, active permits, and validity."}
     actions={<div className="flex gap-2">
       <Button size="icon" variant="outline" aria-label="Refresh HSE" onClick={() => setRefresh((value) => value + 1)}><RefreshCw className={busy ? "animate-spin" : ""} /></Button>
       {result?.can_write && <Button onClick={() => setForm({})} disabled={!templates.length}><Plus /> Create Permit</Button>}
@@ -329,11 +325,14 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
         <Input className="pl-9" placeholder="Search permits" aria-label="Search permits" maxLength={180}
           value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
       </div>}
-      {result && !result.can_write &&
+      {(result?.role === "HEAD_ADMIN" || result?.role === "SUPPLIER_ADMIN") &&
         <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
-          <ShieldCheck className="mt-0.5 size-5 shrink-0" />
-          <span>Head Admin monitoring is read-only.</span>
+          <span>You can follow every work permit here, read-only.</span>
         </div>}
+      {!!result?.notices.length && <section aria-label="Permit notices" className="rounded-xl border bg-card p-4">
+        <h2 className="mb-2 flex items-center gap-2 font-semibold"><Bell className="size-4" /> Recent updates for you</h2>
+        <ul className="space-y-1 text-sm">{result.notices.map(notice => <li key={notice.id}>{notice.message}</li>)}</ul>
+      </section>}
       {permitsPage && <PermitTypeList templates={templates} search={search} canWrite={Boolean(result?.can_write)} start={setForm} />}
       {templateError && <p role="alert" className="text-sm text-destructive">{templateError}</p>}
       {!permitsPage && result && <div className="space-y-5">
@@ -372,7 +371,7 @@ export function HseWorkspace({ permitsPage, reference }: { permitsPage: boolean;
               <option value="">All permit types</option>
               {templates.map((template) => <option value={template.code} key={template.code}>{template.name}</option>)}
             </select>
-          </div> : <Button variant="outline" asChild><Link to="/hse" search={{ tab: "permits" }}>View Work Permits</Link></Button>}
+          </div> : <Button variant="outline" asChild><Link to="/work-permits">View Work Permits</Link></Button>}
         </div>
         {error ? <p className="p-5 text-sm text-destructive" role="alert">{error}</p>
           : busy && !result ? <p className="p-5 text-sm" role="status">Loading permits…</p>

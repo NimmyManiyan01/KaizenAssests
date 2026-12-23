@@ -7,6 +7,7 @@ import { StatCard } from "@/components/wms/primitives";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api-client";
+import { isSafetyEngineer } from "@/lib/auth-utils";
 import { hseModules, permitStatuses, type HseModule, type HseRecord, type HseReport, type HseRow } from "@/lib/hse";
 import { HseTable, RecordDetails, message, selectClass } from "./hse-register";
 import { hseIcon } from "./hse-icons";
@@ -64,8 +65,10 @@ function Chart({ title, points }: { title: string; points: { label: string; valu
 
 export function HseAnalytics({ initial = {} }: { initial?: Filters }) {
   const navigate = useNavigate();
+  // Work permits are run by the site. Head Admin reports on them; the Safety Engineer does not.
+  const [showPermits] = useState(() => !isSafetyEngineer());
   const [config, setConfig] = useState<Awaited<ReturnType<typeof api.getHseRegisters>>>();
-  const [module, setModule] = useState<"" | ReportModule>(initial.module ?? "");
+  const [module, setModule] = useState<"" | ReportModule>(initial.module === "permits" && !showPermits ? "" : initial.module ?? "");
   const [start, setStart] = useState(initial.start ?? "");
   const [end, setEnd] = useState(initial.end ?? "");
   const [status, setStatus] = useState(initial.status ?? "");
@@ -100,7 +103,7 @@ export function HseAnalytics({ initial = {} }: { initial?: Filters }) {
   }, [filters, offset, refresh]);
 
   function show(row: HseRow) {
-    if (row.module === "permits") void navigate({ to:"/hse", search:{ tab:"permits", reference:row.number } });
+    if (row.module === "permits") void navigate({ to:"/work-permits", search:{ reference:row.number } });
     else void api.getHseRecord(row.id).then(setDetail).catch(error => toast.error(message(error)));
   }
   async function exportReport(format: "pdf" | "xlsx", print = false) {
@@ -122,7 +125,7 @@ export function HseAnalytics({ initial = {} }: { initial?: Filters }) {
   }
   const options = [...new Set([
     ...(module === "permits" ? permitStatuses : module ? config?.modules[module].statuses ?? [] :
-      [...permitStatuses, ...Object.values(config?.modules ?? {}).flatMap(item => item.statuses)]),
+      [...showPermits ? permitStatuses : [], ...Object.values(config?.modules ?? {}).flatMap(item => item.statuses)]),
     ...[status].filter(Boolean),
   ])];
   const metricValue = (values: HseReport["metrics"], key: string) => {
@@ -130,7 +133,7 @@ export function HseAnalytics({ initial = {} }: { initial?: Filters }) {
     if (key === "near-misses-open") return ((values["near-misses"] ?? 0) - (values["near-misses:Closed"] ?? 0)).toLocaleString();
     return values[key] === null ? "N/A" : (values[key] ?? 0).toLocaleString();
   };
-  const shownGroups = groups.filter(group => !module || group.module === module);
+  const shownGroups = groups.filter(group => (!module || group.module === module) && (showPermits || group.module !== "permits"));
 
   return <AppShell title="HSE Reports & Analytics"
     subtitle="Review and export HSE records across the facility."
@@ -141,7 +144,7 @@ export function HseAnalytics({ initial = {} }: { initial?: Filters }) {
     <div className="space-y-5" aria-busy={busy}>
       <section className="grid gap-3 rounded-xl border bg-card p-4 sm:grid-cols-2 xl:grid-cols-5">
         <label className="text-sm">Report<select aria-label="Report" className={selectClass} value={module} onChange={event => { setModule(event.target.value as typeof module); setStatus(""); setAttention(""); setOffset(0); }}>
-          <option value="">General HSE Report — All Modules</option>{Object.entries(labels).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
+          <option value="">General HSE Report — All Modules</option>{Object.entries(labels).filter(([key]) => showPermits || key !== "permits").map(([key,label]) => <option key={key} value={key}>{label}</option>)}
         </select></label>
         <label className="text-sm">Record date from<Input type="date" value={start} onChange={event => {setStart(event.target.value);setOffset(0);}} /></label>
         <label className="text-sm">Record date to<Input type="date" value={end} onChange={event => {setEnd(event.target.value);setOffset(0);}} /></label>
@@ -174,7 +177,7 @@ export function HseAnalytics({ initial = {} }: { initial?: Filters }) {
         </p>}
         <div className="grid gap-4 lg:grid-cols-2">
           {!module && <>
-            <Chart title="Work permit status" points={statusBars(data,"permits")} />
+            {showPermits && <Chart title="Work permit status" points={statusBars(data,"permits")} />}
             <Chart title="Current equipment inspection validity" points={statusBars(data,"current-inspections")} />
             {series.map(chart => <Chart key={chart.title} title={chart.title} points={data.trend.slice(-12).flatMap(month =>
               chart.keys.map((key, index) => ({label:`${month.month} · ${chart.labels[index]}`,value:Number(month[key] ?? 0),tone:tones[index]})))} />)}

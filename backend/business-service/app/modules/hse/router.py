@@ -16,7 +16,7 @@ from app.database.session import UnitOfWork, get_uow
 from app.modules.admin.infrastructure.persistence.models import SystemAuditLogModel
 from app.modules.gate.application.asn_attachments import MAX_BYTES, attachment_format
 from app.modules.hse.models import PermitImage, PermitTemplate, WorkPermit, WorkPermitHistory
-from app.modules.hse.phase3 import PERMIT_APPROVE, PERMIT_ISSUE, TEMPLATE_APPROVE, granted_ids, hse_grant
+from app.modules.hse.phase3 import TEMPLATE_APPROVE, hse_grant
 from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel
 from app.security.dependencies import CurrentUser, get_current_user
 from app.security.system_admin_scope import HSE_API
@@ -25,28 +25,36 @@ router = APIRouter(prefix=HSE_API, tags=["HSE"])
 Status = Literal["Draft", "Submitted", "Under Review", "Approved", "Authorized Issue", "Active", "Completion Review", "Closed", "Returned for Correction", "Rejected", "Suspended", "Expired", "Cancelled", "Pending Approval"]
 Action = Literal["review", "submit", "approve", "authorize", "reject", "activate", "suspend", "resume", "close", "return", "completion_review", "cancel"]
 EXPIRING = ("Submitted", "Under Review", "Pending Approval", "Approved", "Authorized Issue", "Active", "Completion Review", "Suspended")
+# A Site Engineer raises and submits a permit. The Site Manager approves it and runs it to closure.
+# Under Review, Pending Approval, Authorized Issue and Completion Review belong to the earlier
+# Safety Engineer flow; permits saved in them can still move on.
+DECISION = {"approve": "Approved", "reject": "Rejected", "return": "Returned for Correction"}
 ALLOWED_TRANSITIONS = {
     "Draft": {"submit": "Submitted", "cancel": "Cancelled"},
-    "Submitted": {"review": "Under Review", "reject": "Rejected", "return": "Returned for Correction"},
-    "Pending Approval": {"approve": "Approved", "reject": "Rejected"},
-    "Under Review": {"approve": "Approved", "reject": "Rejected", "return": "Returned for Correction"},
     "Returned for Correction": {"submit": "Submitted", "cancel": "Cancelled"},
-    "Approved": {"authorize": "Authorized Issue"},
-    "Authorized Issue": {"activate": "Active"},
-    "Active": {"suspend": "Suspended", "completion_review": "Completion Review"},
-    "Suspended": {"resume": "Active", "completion_review": "Completion Review", "cancel": "Cancelled"},
+    "Submitted": DECISION,
+    "Under Review": DECISION,
+    "Pending Approval": DECISION,
+    "Approved": {"activate": "Active", "cancel": "Cancelled"},
+    "Authorized Issue": {"activate": "Active", "cancel": "Cancelled"},
+    "Active": {"suspend": "Suspended", "close": "Closed"},
+    "Suspended": {"resume": "Active", "close": "Closed", "cancel": "Cancelled"},
     "Completion Review": {"close": "Closed"},
 }
+ENGINEER_STATES = {"Draft", "Returned for Correction"}
 MAX_PERMIT_DURATION = timedelta(hours=9)
 START_GRACE = timedelta(minutes=5)  # Time to finish the form after choosing "now".
 WINDOW_RULE = "Permits can be live for no longer than 9 hours"
 MAX_IMAGES = 5
 PERMIT_NOTICE = "HSE_PERMIT"
-REVIEW_ACTIONS = {"review", "approve", "reject", "return"}
 # Permit-specific answers live beside the checklist answers, outside the check IDs.
 FIELD_VALUES = "_fields"
-OWNER_ACTIONS = {"edit", "submit", "cancel"}
-ISSUE_ACTIONS = {"authorize", "activate", "resume"}
+ISSUE_ACTIONS = {"activate", "resume"}
+# While True, a permit can only go live once a Safety Engineer has approved its checklist version.
+# Switched off for now: every checklist can be used for real work. Approval records are still kept.
+CHECKLIST_LOCK = False
+SITE_ENGINEER, SITE_MANAGER, HEAD_ADMIN, SUPPLIER_ADMIN = "SITE_ENGINEER", "SITE_MANAGER", "HEAD_ADMIN", "SUPPLIER_ADMIN"
+SITE_SESSION_ROLE = {SITE_ENGINEER: "ASSEMBLY", SITE_MANAGER: "ASSEMBLY_MANAGER"}
 
 
 class PermitInput(BaseModel):
@@ -110,6 +118,43 @@ def _write(user: CurrentUser = Depends(_read)) -> CurrentUser:
     return user
 
 
+def permit_role(user: CurrentUser) -> str | None:
+    """The work permit role of this session. Safety Engineers have none: permits belong to the site."""
+    if user.roles == [HEAD_ADMIN]:
+        return HEAD_ADMIN
+    if user.roles == ["SUPPLIER"] and (user.raw_claims or {}).get("supplier_role") == SUPPLIER_ADMIN:
+        return SUPPLIER_ADMIN
+    account_role = str((user.raw_claims or {}).get("account_role") or "").strip().upper().replace(" ", "_")
+    if account_role in SITE_SESSION_ROLE and user.roles == [SITE_SESSION_ROLE[account_role]]:
+        return account_role
+    return None
+
+
+def _permit_read(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+    if not permit_role(user) or not user.staff_account_id or not user.session_id:
+        raise HTTPException(403, "Work permits are open to Site Engineers, the Site Manager, Head Admin and Supplier Admins")
+    return user
+
+
+def _permit_write(user: CurrentUser = Depends(_permit_read)) -> CurrentUser:
+    if permit_role(user) not in SITE_SESSION_ROLE:
+        raise HTTPException(403, "Head Admin and Supplier Admins have read-only access to work permits")
+    return user
+
+
+def _raise_permit(user: CurrentUser = Depends(_permit_write)) -> CurrentUser:
+    if permit_role(user) != SITE_ENGINEER:
+        raise HTTPException(403, "Only a Site Engineer can raise or edit a work permit")
+    return user
+
+
+def checklist_reader(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+    """Checklists and plant lists are read by the HSE team and by everyone who works with permits."""
+    if user.roles == ["SAFETY_ENGINEER"]:
+        return _read(user)
+    return _permit_read(user)
+
+
 def _utc(value):
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
@@ -121,24 +166,18 @@ def _status(permit, now):
 
 
 def _action_denial(permit, user, action):
-    if user.roles != ["SAFETY_ENGINEER"]:
-        return "Only Safety Engineers can change permits"
-    creator = str(permit.created_by_id) == user.staff_account_id
-    if action in OWNER_ACTIONS and not creator:
-        return "Only the permit creator may perform this action"
-    if action in REVIEW_ACTIONS:
-        if creator:
-            return "A different Safety Engineer must review this permit"
-        if not hse_grant(user, PERMIT_APPROVE):
-            return "Explicit permit approval permission is required"
-    if action in ISSUE_ACTIONS:
-        if not hse_grant(user, PERMIT_ISSUE):
-            return "Explicit permit issue permission is required"
-        if creator:
-            return "A different Safety Engineer must issue this permit"
-        # Unset counts as demo: only an approved checklist releases a permit.
-        if permit.demo_only is not False:
-            return "DEMO ONLY permits cannot be issued, activated, or resumed"
+    role = permit_role(user)
+    if role not in SITE_SESSION_ROLE:
+        return "Only Site Engineers and the Site Manager can change permits"
+    if action in {"edit", "submit"} or action == "cancel" and permit.status in ENGINEER_STATES:
+        if role != SITE_ENGINEER or str(permit.created_by_id) != user.staff_account_id:
+            return "Only the Site Engineer who raised this permit can do this"
+        return None
+    if role != SITE_MANAGER:
+        return "Only the Site Manager can approve and run work permits"
+    # Unset counts as demo: only an approved checklist releases a permit.
+    if CHECKLIST_LOCK and action in ISSUE_ACTIONS and permit.demo_only is not False:
+        return "DEMO ONLY permits cannot be activated or resumed"
     return None
 
 
@@ -158,7 +197,8 @@ def _serialize(permit, user, now, *, detail=False):
         )
     }
     data.update({key: _utc(getattr(permit, key)) for key in ("starts_at", "ends_at", "created_at")})
-    data.update(status=_status(permit, now), actions=_available_actions(permit, user, now), demo_only=permit.demo_only is not False,
+    data.update(status=_status(permit, now), actions=_available_actions(permit, user, now),
+                demo_only=CHECKLIST_LOCK and permit.demo_only is not False,
                 template_version=permit.template_version)
     if detail:
         data.update(description=permit.description, remarks=permit.remarks, checks=permit.checks,
@@ -180,7 +220,7 @@ def _serialize(permit, user, now, *, detail=False):
 def _audit(request, uow, user, permit, action, status_code, previous=None):
     request.state.audit_written = True
     uow.session.add(SystemAuditLogModel(
-        actor_username=user.username, actor_employee_id=user.subject, actor_roles="SAFETY_ENGINEER",
+        actor_username=user.username, actor_employee_id=user.subject, actor_roles=permit_role(user) or ",".join(user.roles),
         module="HSE", action=action.upper(), request_path=request.url.path,
         target_reference=permit.number, status_code=status_code, result="SUCCESS",
         details={"previous_status": previous, "status": permit.status, "demo_only": permit.demo_only is not False},
@@ -232,7 +272,7 @@ async def _save_images(uow, permit, images, signature):
 
 
 REQUIRED = {
-    "actioner_id": "Actioner", "contractor_company": "Issued to (Contractor Name)", "location": "Work Location",
+    "contractor_company": "Issued to (Contractor Name)", "location": "Work Location",
     "zone": "Zone", "area": "Area", "associated_equipment": "Equipment used",
     "required_ppe": "Job specific PPE required", "supervisor_name": "Name of Competent Supervisor",
     "requester_name": "Requester Name", "requester_designation": "Requester Title",
@@ -269,24 +309,14 @@ def _notify(uow, permit, recipient_id, title, message):
     """Address a notice to one person through the existing notification table."""
     if recipient_id:
         uow.session.add(NotificationModel(
-            user_role="SAFETY_ENGINEER", title=title, message=message, notification_type=PERMIT_NOTICE,
-            link=f"/hse?tab=permits&reference={permit.number}", payload_json=dumps({"recipient": str(recipient_id)}),
+            user_role="WORK_PERMIT", title=title, message=message, notification_type=PERMIT_NOTICE,
+            link=f"/work-permits?reference={permit.number}", payload_json=dumps({"recipient": str(recipient_id)}),
         ))
 
 
 def _approver_query():
-    """Active Safety Engineers holding the configured permit approval authority."""
-    ids = granted_ids(PERMIT_APPROVE)
-    accounts = []
-    for value in ids:
-        try:
-            accounts.append(UUID(value))
-        except ValueError:
-            continue
-    return select(UserAccountModel).where(
-        UserAccountModel.status == "ACTIVE", UserAccountModel.role == "SAFETY_ENGINEER",
-        or_(UserAccountModel.employee_id.in_(ids), UserAccountModel.id.in_(accounts)),
-    )
+    """The active Site Manager. The plant has one, and every submitted permit goes to them."""
+    return select(UserAccountModel).where(UserAccountModel.status == "ACTIVE", UserAccountModel.role == SITE_MANAGER)
 
 
 async def _apply_form(uow, permit, permit_json, attachment):
@@ -316,16 +346,8 @@ async def _apply_form(uow, permit, permit_json, attachment):
     labels = {entry["id"]: entry["label"] for entry in (template.field_schema or {}).get("fields", [])}
     if values.field_values.keys() - labels.keys():
         raise HTTPException(422, "Permit-specific fields must belong to the selected permit type")
-    if values.actioner_id and values.actioner_id != permit.actioner_id:
-        if values.actioner_id == permit.created_by_id:
-            raise HTTPException(422, "Select a different person to action your permit")
-        actioner = await uow.session.scalar(_approver_query().where(UserAccountModel.id == values.actioner_id))
-        if actioner is None:
-            raise HTTPException(422, "Select an active Safety Engineer with permit approval authority")
-        permit.actioner_name = actioner.full_name
-    elif not values.actioner_id:
-        permit.actioner_name = None
-    for field, value in values.model_dump(exclude={"field_values"}).items():
+    # The approver is not chosen on the form: submitting sends the permit to the Site Manager.
+    for field, value in values.model_dump(exclude={"field_values", "actioner_id"}).items():
         setattr(permit, field, value)
     # Only the approved checklist version a permit carries can release it from DEMO ONLY.
     permit.demo_only = template.demo_only or template.version != permit.template_version
@@ -348,12 +370,12 @@ async def _apply_form(uow, permit, permit_json, attachment):
 
 
 @router.get("/templates")
-async def templates(user: CurrentUser = Depends(_read), uow: UnitOfWork = Depends(get_uow)):
+async def templates(user: CurrentUser = Depends(checklist_reader), uow: UnitOfWork = Depends(get_uow)):
     rows = (await uow.session.scalars(select(PermitTemplate).order_by(PermitTemplate.name))).all()
     return [{"code": row.code, "name": row.name, "checks": row.checks, "version": row.version,
              "field_schema": {key: value for key, value in row.field_schema.items() if key != "sop_references"},
-             "demo_only": row.demo_only, "approved_by": row.approved_by,
-             "can_approve": row.demo_only and row.version >= 2 and hse_grant(user, TEMPLATE_APPROVE)} for row in rows]
+             "demo_only": CHECKLIST_LOCK and row.demo_only, "approved_by": row.approved_by,
+             "can_approve": CHECKLIST_LOCK and row.demo_only and row.version >= 2 and hse_grant(user, TEMPLATE_APPROVE)} for row in rows]
 
 
 @router.post("/templates/{code}/approve")
@@ -381,9 +403,8 @@ async def approve_template(
 
 
 @router.get("/permits/actioners")
-async def actioners(user: CurrentUser = Depends(_read), uow: UnitOfWork = Depends(get_uow)):
-    rows = await uow.session.scalars(_approver_query().where(
-        UserAccountModel.id != UUID(user.staff_account_id)).order_by(UserAccountModel.full_name))
+async def actioners(user: CurrentUser = Depends(_permit_read), uow: UnitOfWork = Depends(get_uow)):
+    rows = await uow.session.scalars(_approver_query().order_by(UserAccountModel.full_name))
     return [{"id": row.id, "name": row.full_name, "reference": row.employee_id} for row in rows]
 
 
@@ -397,7 +418,7 @@ async def list_permits(
     status: Status | None = None,
     permit_type: Annotated[str | None, Query(max_length=32)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
-    user: CurrentUser = Depends(_read), uow: UnitOfWork = Depends(get_uow),
+    user: CurrentUser = Depends(_permit_read), uow: UnitOfWork = Depends(get_uow),
 ):
     now = datetime.now(timezone.utc)
     effective = _effective_status(now)
@@ -416,15 +437,21 @@ async def list_permits(
     permits = (await uow.session.scalars(
         query.order_by(WorkPermit.created_at.desc(), WorkPermit.id).offset(offset).limit(15)
     )).all()
-    return {"items": [_serialize(row, user, now) for row in permits], "total": total,
-            "counts": counts, "can_write": user.roles == ["SAFETY_ENGINEER"]}
+    # A permit notice names its one recipient in the payload.
+    notices = (await uow.session.scalars(select(NotificationModel).where(
+        NotificationModel.notification_type == PERMIT_NOTICE,
+        NotificationModel.payload_json == dumps({"recipient": user.staff_account_id}),
+    ).order_by(NotificationModel.created_at.desc()).limit(5))).all()
+    return {"items": [_serialize(row, user, now) for row in permits], "total": total, "counts": counts,
+            "role": permit_role(user), "can_write": permit_role(user) == SITE_ENGINEER,
+            "notices": [dict(id=row.id, message=f"{row.title}. {row.message}", link=row.link) for row in notices]}
 
 
 @router.post("/permits", status_code=201)
 async def create_permit(
     request: Request, permit: Annotated[str, Form()], attachment: Annotated[UploadFile | None, File()] = None,
     images: Annotated[list[UploadFile] | None, File()] = None, signature: Annotated[UploadFile | None, File()] = None,
-    user: CurrentUser = Depends(_write), uow: UnitOfWork = Depends(get_uow),
+    user: CurrentUser = Depends(_raise_permit), uow: UnitOfWork = Depends(get_uow),
 ):
     now = datetime.now(timezone.utc)
     permit_id = uuid4()
@@ -439,7 +466,7 @@ async def create_permit(
 
 
 @router.get("/permits/{permit_id}")
-async def permit_detail(permit_id: UUID, user: CurrentUser = Depends(_read), uow: UnitOfWork = Depends(get_uow)):
+async def permit_detail(permit_id: UUID, user: CurrentUser = Depends(_permit_read), uow: UnitOfWork = Depends(get_uow)):
     record = await _permit(uow, permit_id)
     result = await _detail(uow, record, user, datetime.now(timezone.utc))
     if record.associated_equipment:
@@ -475,7 +502,7 @@ async def edit_permit(
     request: Request, permit_id: UUID, permit: Annotated[str, Form()],
     attachment: Annotated[UploadFile | None, File()] = None,
     images: Annotated[list[UploadFile] | None, File()] = None, signature: Annotated[UploadFile | None, File()] = None,
-    user: CurrentUser = Depends(_write), uow: UnitOfWork = Depends(get_uow),
+    user: CurrentUser = Depends(_raise_permit), uow: UnitOfWork = Depends(get_uow),
 ):
     record = await _permit(uow, permit_id, lock=True)
     now = datetime.now(timezone.utc)
@@ -488,7 +515,7 @@ async def edit_permit(
 
 
 @router.get("/permits/{permit_id}/images/{image_id}")
-async def download_image(permit_id: UUID, image_id: UUID, user: CurrentUser = Depends(_read), uow: UnitOfWork = Depends(get_uow)):
+async def download_image(permit_id: UUID, image_id: UUID, user: CurrentUser = Depends(_permit_read), uow: UnitOfWork = Depends(get_uow)):
     image = await uow.session.scalar(select(PermitImage).options(undefer(PermitImage.content)).where(
         PermitImage.id == image_id, PermitImage.permit_id == permit_id))
     if image is None:
@@ -500,7 +527,7 @@ async def download_image(permit_id: UUID, image_id: UUID, user: CurrentUser = De
 
 
 @router.get("/permits/{permit_id}/attachment")
-async def download_attachment(permit_id: UUID, user: CurrentUser = Depends(_read), uow: UnitOfWork = Depends(get_uow)):
+async def download_attachment(permit_id: UUID, user: CurrentUser = Depends(_permit_read), uow: UnitOfWork = Depends(get_uow)):
     record = await _permit(uow, permit_id, include_attachment=True)
     if not record.attachment_name or not record.attachment:
         raise HTTPException(404, "No attachment on this permit")
@@ -513,7 +540,7 @@ async def download_attachment(permit_id: UUID, user: CurrentUser = Depends(_read
 @router.post("/permits/{permit_id}/transition")
 async def transition_permit(
     request: Request, permit_id: UUID, payload: TransitionInput,
-    user: CurrentUser = Depends(_write), uow: UnitOfWork = Depends(get_uow),
+    user: CurrentUser = Depends(_permit_write), uow: UnitOfWork = Depends(get_uow),
 ):
     record = await _permit(uow, permit_id, lock=True)
     now = datetime.now(timezone.utc)
@@ -523,7 +550,7 @@ async def transition_permit(
     target = ALLOWED_TRANSITIONS.get(_status(record, now), {}).get(payload.action)
     if target is None:
         raise HTTPException(409, "This action is unavailable for the current permit status or validity period")
-    if payload.action in {"submit", "review", "approve"}:
+    if payload.action in {"submit", "approve"}:
         if _utc(record.ends_at) <= now:
             raise HTTPException(422, "Update the validity period before proceeding")
         if not record.requester_declaration and payload.action == "submit":
@@ -532,6 +559,10 @@ async def transition_permit(
             raise HTTPException(422, "Resolve all mandatory checklist items with Yes before proceeding")
         if payload.action == "submit":
             await _check_submission(uow, record, now)
+            manager = await uow.session.scalar(_approver_query())
+            if manager is None:
+                raise HTTPException(422, "No active Site Manager is set up to approve permits")
+            record.actioner_id, record.actioner_name = manager.id, manager.full_name
     if payload.action in {"reject", "suspend", "return", "cancel"} and not payload.note:
         raise HTTPException(422, "Enter a reason")
     previous = record.status

@@ -19,6 +19,7 @@ import {
   Sun,
   LogOut,
   Building2,
+  ClipboardCheck,
   ClipboardList,
   FileBadge,
   Loader2,
@@ -163,7 +164,6 @@ type NavItem = {
 
 const hseNav: NavItem[] = [
   { label: "Dashboard", to: "/hse", icon: LayoutDashboard },
-  { label: "Work Permits", to: "/hse?tab=permits", icon: ClipboardList },
   { label: hseModules.observations, to: "/hse?tab=observations", icon: ShieldAlert },
   { label: hseModules.equipment, to: "/hse?tab=equipment", icon: Factory },
   { label: hseModules.inspections, to: "/hse?tab=inspections", icon: FileCheck2 },
@@ -176,6 +176,9 @@ const hseNav: NavItem[] = [
   { label: "Reports & Analytics", to: "/hse?tab=reports", icon: BarChart3 },
   { label: "Settings", to: "/hse?tab=settings", icon: Settings },
 ];
+
+/** Raised by Site Engineers, run by the Site Manager, followed by Head Admin and Supplier Admins. */
+const workPermitsNav: NavItem = { label: "Work Permits", to: "/work-permits", icon: ClipboardCheck };
 
 const grnNav: NavItem[] = [
   { label: "Dashboard", to: "/grn?tab=dashboard", icon: LayoutDashboard },
@@ -213,6 +216,7 @@ const siteManagerNav: NavItem[] = [
   { label: "Assembly Units", to: "/site-manager/units", icon: Boxes, section: "Management" },
   { label: "Site Engineers", to: "/site-manager/engineers", icon: Users, section: "Management" },
   { label: "Assignments", to: "/site-manager/assignments", icon: GitFork, section: "Management" },
+  { label: "Work Permits", to: "/work-permits", icon: ClipboardCheck, section: "Management" },
   { label: "Material Requests", to: "/assembly/material-requests", icon: Boxes, section: "Operational Monitoring" },
   { label: "Production", to: "/assembly/production", icon: Factory, section: "Operational Monitoring" },
   { label: "Quality Check", to: "/assembly/quality", icon: ShieldCheck, section: "Operational Monitoring" },
@@ -223,6 +227,7 @@ const siteManagerNav: NavItem[] = [
 
 const siteEngineerNav = [
   { label: "My Projects & Units", to: "/site-engineer", icon: LayoutDashboard },
+  { label: "Work Permits", to: "/work-permits", icon: ClipboardCheck },
   { label: "Requisitions", to: "/assembly/material-requests", icon: Boxes },
   { label: "Assembly", to: "/assembly/production", icon: Factory },
   { label: "Quality", to: "/assembly/quality", icon: ShieldCheck },
@@ -620,11 +625,11 @@ export function AppShell({
   const navigationPending = !mounted && isSharedOperationsRoute;
   const staffOnHse = hseWorkspace && mounted && !safetyEngineer && !headAdmin;
   const nav: NavItem[] = hseWorkspace && !staffOnHse
-    ? headAdmin ? [...hseNav, { label: "Head Admin", to: "/head-admin", icon: ArrowLeft }] : hseNav
+    ? headAdmin ? [...hseNav, workPermitsNav, { label: "Head Admin", to: "/head-admin", icon: ArrowLeft }] : hseNav
     : systemAdmin ? systemAdminNav : headAdmin
-      ? [...headAdminNav, { label: "HSE Monitoring", to: "/hse", icon: ShieldCheck }]
+      ? [...headAdminNav, { label: "HSE Monitoring", to: "/hse", icon: ShieldCheck }, workPermitsNav]
       : managedSupplier
-    ? [...supplierNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 },
+    ? [...supplierNav, { label: "Reports & Analytics", to: "/reports", icon: BarChart3 }, workPermitsNav,
         { label: "Team Management", to: "/supplier/team", icon: Users }]
       .filter((item) => managedSupplierPageAccess(user, item.to))
     : navigationPending
@@ -650,7 +655,7 @@ export function AppShell({
   // These pages gate their own mutations so read-only users can still use filters and lookup.
   // Assembly monitoring screens hide mutation controls themselves so filters,
   // pagination and detail dialogs remain interactive.
-  const isReadOnlyPage = path !== "/reports" && path !== "/supplier-materials" &&
+  const isReadOnlyPage = path !== "/reports" && path !== "/supplier-materials" && path !== "/work-permits" &&
     !isSiteDashboard && !isSiteMonitoringPage(user, path) && currentPageAccess === "READ";
   useEffect(() => {
     setMobileSidebarOpen(false);

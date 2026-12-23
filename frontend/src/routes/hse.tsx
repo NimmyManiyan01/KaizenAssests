@@ -1,5 +1,4 @@
-﻿import { createFileRoute } from "@tanstack/react-router";
-import { HseWorkspace } from "@/components/hse/hse-workspace";
+﻿import { createFileRoute, redirect } from "@tanstack/react-router";
 import { HseRegister } from "@/components/hse/hse-register";
 import { HseAnalytics } from "@/components/hse/hse-analytics";
 import { HseDashboard } from "@/components/hse/hse-dashboard";
@@ -28,7 +27,11 @@ export const Route = createFileRoute("/hse")({
     }
     return {};
   },
-  beforeLoad: ({ search }) => requireRouteAccess("/hse", search.tab === "assigned" ? "?tab=assigned" : ""),
+  beforeLoad: ({ search }) => {
+    // Work permits moved to the site: old links open the shared permit page.
+    if (search.tab === "permits") throw redirect({ to: "/work-permits", search: search.reference ? { reference: search.reference } : {} });
+    requireRouteAccess("/hse", search.tab === "assigned" ? "?tab=assigned" : "");
+  },
   component: HsePage,
 });
 
@@ -37,8 +40,8 @@ function HsePage() {
   const { tab, reference } = search;
   if (tab === "assigned") return <HseAssignedActions />;
   if (tab === "settings") return <HseSettings />;
-  if (tab === "permits") return <HseWorkspace key={reference || "permits"} permitsPage reference={reference} />;
   if (tab === "reports") return <HseAnalytics key={JSON.stringify(search)} initial={search} />;
+  if (tab === "permits") return null; // Redirected to /work-permits before loading.
   if (tab) return <HseRegister key={tab + (reference ?? "")} module={tab} reference={reference} />;
   return <HseDashboard />;
 }

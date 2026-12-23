@@ -27,7 +27,7 @@ from app.modules.hse.models import HseAttachment, HseEquipmentCategory, HseEquip
 from app.modules.hse.registers import REGISTERS, validate_data
 from app.modules.hse.phase3 import ATTENDANCE_MODULES, EXTERNAL_ROLES, Participant, attendance, next_sop_status, visible_sop
 from app.modules.hse.exports import excel_report, pdf_report
-from app.modules.hse.router import PERMIT_NOTICE, _read, _write, _status as permit_status
+from app.modules.hse.router import PERMIT_NOTICE, _read, _write, checklist_reader, _status as permit_status
 from app.security.dependencies import CurrentUser, get_current_user
 from app.modules.warehouse.infrastructure.persistence.models import UserAccountModel
 
@@ -707,7 +707,7 @@ def master_audit(request, db, user, row, action, code):
 
 
 @router.get("/master-data")
-async def master_data(user: CurrentUser = Depends(_read), uow: UnitOfWork = Depends(get_uow)):
+async def master_data(user: CurrentUser = Depends(checklist_reader), uow: UnitOfWork = Depends(get_uow)):
     rows = await uow.session.scalars(select(HseMasterData).where(HseMasterData.active).order_by(HseMasterData.name))
     result = {kind: [] for kind in get_args(MasterKind)}
     for row in rows:
@@ -882,7 +882,7 @@ def public(item):
     return {key: value for key, value in item.items() if key != "record"}
 
 
-async def filtered_records(db, module, start, end, status, location, search=""):
+async def filtered_records(db, module, start, end, status, location, search="", *, permits=True):
     if start and end and start > end:
         raise HTTPException(422, "Start date must be on or before end date")
     today = ist_today()
@@ -904,7 +904,7 @@ async def filtered_records(db, module, start, end, status, location, search=""):
             query = query.where(or_(*(field.icontains(search, autoescape=True) for field in fields)))
         for row in (await db.scalars(query)).all():
             items.append(dict(summary(row, today), record=row))
-    if module in (None, "permits"):
+    if permits and module in (None, "permits"):
         for row in (await db.scalars(select(WorkPermit))).all():
             day = in_ist(row.starts_at).date()
             if (start and day < start) or (end and day > end) or location.casefold() not in row.location.casefold():
@@ -1075,6 +1075,10 @@ async def report(module: str | None = None, start: date | None = None, end: date
                  offset: Annotated[int, Query(ge=0)] = 0, export: bool = False,
                  format: Literal["csv", "pdf", "xlsx"] = "csv", snapshot: bool = False,
                  user: CurrentUser = Depends(_read), uow: UnitOfWork = Depends(get_uow)):
+    # Work permits are run by the site, so the Safety Engineer's reports leave them out.
+    permits = user.roles != ["SAFETY_ENGINEER"]
+    if module == "permits" and not permits:
+        raise HTTPException(403, "Work permits are managed by the Site Engineers and the Site Manager")
     if module and module != "permits":
         definition(module)
     def scope(items):
@@ -1091,7 +1095,7 @@ async def report(module: str | None = None, start: date | None = None, end: date
                 result.append(restricted_summary(item, user))
         return result
 
-    items = scope(await filtered_records(uow.session, module, start, end, status, location))
+    items = scope(await filtered_records(uow.session, module, start, end, status, location, permits=permits))
     if attention:
         latest = latest_completed_inspections(scope(await filtered_records(uow.session, "inspections", None, None, "", location)))
         items = [item for item in items if report_attention(item, latest, ist_today()) == attention
@@ -1156,7 +1160,7 @@ async def report(module: str | None = None, start: date | None = None, end: date
         NotificationModel.notification_type == PERMIT_NOTICE,
         NotificationModel.payload_json == dumps({"recipient": user.staff_account_id}),
     ).order_by(NotificationModel.created_at.desc()).limit(10))).all()
-    current = report_metrics(scope(await filtered_records(uow.session, module, None, None, "", location)), []) if snapshot else {}
+    current = report_metrics(scope(await filtered_records(uow.session, module, None, None, "", location, permits=permits)), []) if snapshot else {}
     return dict(report_metrics(items, closures), snapshot=current, total=len(items), items=[public(item) for item in items[offset:offset+15]],
                 recent=[public(item) for item in recent[:6]],
                 permit_notices=[dict(id=row.id, message=f"{row.title}. {row.message}", link=row.link) for row in permit_notices],

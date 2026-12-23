@@ -154,12 +154,15 @@ export function HseDashboard() {
     ({ tab: "reports" as const, location: location || undefined, plant: plant || undefined, area: area || undefined, ...extra });
   const notices = [...(data?.permit_notices ?? []), ...(data?.overdue_action_reminders ?? []), ...(data?.inspection_reminders ?? [])].slice(0, 5);
   const overdue = count(now, "observations:Overdue", "incidents:Overdue", "near-misses:Overdue");
+  // Work permits are run by the site. Head Admin follows them here; the Safety Engineer does not.
+  const showPermits = !isSafetyEngineer();
+  const modules = (Object.keys(labels) as ReportModule[]).filter(module => showPermits || module !== "permits");
   const unsafeCertificates = count(now, "current-inspections:Expired", "current-inspections:Failed");
 
   const kpis: { label: string; value: number; note: string; icon: LucideIcon; alert?: boolean; search: ReturnType<typeof report> }[] = [
-    { label: "Permits awaiting review", value: count(now, ...pendingPermits), icon: ClipboardList,
+    ...!showPermits ? [] : [{ label: "Permits awaiting review", value: count(now, ...pendingPermits), icon: ClipboardList,
       note: `${count(now, "permits:Active")} active · ${count(now, "permits:Expiring soon")} expiring soon`,
-      search: report({ module: "permits", status: "Pending review" }) },
+      search: report({ module: "permits", status: "Pending review" }) }],
     { label: "Open incidents", value: count(now, "incidents") - count(now, "incidents:Closed"), icon: Siren,
       note: `${count(now, "incidents:Under Investigation")} under investigation`, search: report({ module: "incidents" }) },
     { label: "Overdue actions", value: overdue, icon: Timer, alert: overdue > 0,
@@ -263,7 +266,7 @@ export function HseDashboard() {
           </Panel></div>
           <div className="space-y-5">
             {isSafetyEngineer() && <Panel title="Go to register"><div className="grid gap-2">
-              {([["permits", "Work permits"], ["incidents", "Incidents and accidents"], ["near-misses", "Near misses"], ["observations", "Plant observations"]] as const).map(([tab, label]) =>
+              {([["incidents", "Incidents and accidents"], ["near-misses", "Near misses"], ["observations", "Plant observations"]] as const).map(([tab, label]) =>
                 <Button key={tab} asChild variant="outline" className="justify-between"><Link to="/hse" search={{ tab }}>{label} <ArrowRight className="size-4" /></Link></Button>)}
             </div></Panel>}
             <Panel title="Notifications" note="Latest automatic reminders">
@@ -279,28 +282,28 @@ export function HseDashboard() {
           <MonthlyChart title="Incidents and near misses" note={periods[period]} rows={rows} series={[["incidents", "Incidents and accidents"], ["near-misses", "Near misses"]]} />
           <MonthlyChart title="Observations reported and closed" note={periods[period]} rows={rows} series={[["observations", "Reported"], ["observation-closures", "Closed"]]} />
           <MonthlyChart title="Person-hours worked" note={periods[period]} rows={rows} series={[["person-hours", "Person-hours"]]} />
-          <Panel title="Work permits by stage" note="Current status">
+          {showPermits && <Panel title="Work permits by stage" note="Current status">
             <ul className="space-y-2.5 [--series-1:#257de0] dark:[--series-1:#338ced]">{stages.map(([label, keys]) => {
               const value = count(now, ...keys);
               return <li key={label} className="grid grid-cols-[9.5rem_1fr_2.5rem] items-center gap-3 text-sm"><span>{label}</span>
                 <span className="h-3" aria-hidden="true"><span className="block h-full rounded-r bg-[var(--series-1)]" style={{ width: `${value / largestStage * 100}%` }} /></span>
                 <strong className="text-right tabular-nums">{value.toLocaleString()}</strong></li>;
             })}</ul>
-          </Panel>
+          </Panel>}
         </div>
 
-        <Panel title="Work permit status by type" note="Current status across all dates">
+        {showPermits && <Panel title="Work permit status by type" note="Current status across all dates">
           {permitTypes.length ? <div className="overflow-x-auto"><table className="w-full min-w-[560px] text-left text-sm">
             <thead><tr><th scope="col" className="px-3 py-2.5">Permit type</th>{typeColumns.map(([label]) => <th scope="col" className="px-3 py-2.5" key={label}>{label}</th>)}</tr></thead>
             <tbody className="divide-y">{permitTypes.map(([name, statuses]) => <tr key={name}><td className="px-3 py-2.5 font-semibold">{name}</td>
               {typeColumns.map(([label, states]) => <td className="px-3 py-2.5 tabular-nums" key={label}>{states.reduce((sum, state) => sum + (statuses[state] ?? 0), 0)}</td>)}</tr>)}</tbody>
           </table></div> : <p className="text-sm text-muted-foreground">No work permits recorded yet.</p>}
-        </Panel>
+        </Panel>}
 
         <Panel title="Module overview" note="Current status across all dates">
           <div className="overflow-x-auto"><table className="w-full min-w-[640px] text-left text-sm">
             <thead><tr>{["Module", "Records", "Current work", "Alerts", "Status"].map(label => <th scope="col" className="px-3 py-2.5" key={label}>{label}</th>)}</tr></thead>
-            <tbody className="divide-y">{(Object.keys(labels) as ReportModule[]).map(module => {
+            <tbody className="divide-y">{modules.map(module => {
               const counts = data.snapshot?.alerts_by_module?.[module];
               const worst = (["critical", "warning", "review"] as const).find(key => counts?.[key]);
               // Table rows keep a light background in both themes, so the badge does too.

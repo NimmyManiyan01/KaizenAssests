@@ -4,6 +4,7 @@ import re
 
 
 ASSEMBLY_API = "/api/v1/assembly"
+HSE_API = "/api/v1/hse"
 HIERARCHY_API = "/api/v1/admin/site-hierarchy"
 SAFE_METHODS = {"GET", "HEAD"}
 AUTH_WRITES = {"change-password", "logout", "logout-all", "logout-others", "refresh"}
@@ -24,9 +25,21 @@ ENGINEER_DISPATCH_OPERATIONS = {
 }
 
 
+def permits_work_permit_request(path: str, method: str) -> bool:
+    """Work permit routes for site and supplier sessions. The HSE router decides who may do what."""
+    if method in SAFE_METHODS:
+        return path in {HSE_API + "/templates", HSE_API + "/master-data"} or re.fullmatch(
+            HSE_API + r"/permits(?:/actioners|/[0-9a-fA-F-]{36}(?:/attachment|/images/[0-9a-fA-F-]{36})?)?", path,
+        ) is not None
+    return (method == "POST" and re.fullmatch(HSE_API + r"/permits(?:/[0-9a-fA-F-]{36}/transition)?", path) is not None
+            or method == "PATCH" and re.fullmatch(HSE_API + r"/permits/[0-9a-fA-F-]{36}", path) is not None)
+
+
 def permits_site_request(role: str, path: str, method: str) -> bool:
     path = path.rstrip("/")
     if path == "/api/v1/hse/assigned-actions" and method in SAFE_METHODS:
+        return True
+    if permits_work_permit_request(path, method):
         return True
     if method == "POST" and re.fullmatch(r"/api/v1/hse/assigned-actions/[0-9a-fA-F-]{36}/evidence", path):
         return True

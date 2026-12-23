@@ -39,7 +39,7 @@ test("filters legacy statuses and submits only the action advertised for complet
     } as const;
     vi.mocked(api.getHseTemplates).mockResolvedValue([]);
     vi.mocked(api.getHsePermits).mockResolvedValue({
-      items: [{ ...row, actions: ["close"] }], total: 1, counts: {}, can_write: true,
+      items: [{ ...row, actions: ["close"] }], total: 1, counts: {}, can_write: false, role: "SITE_MANAGER", notices: [],
     });
     vi.mocked(api.transitionHsePermit).mockResolvedValue({
       ...row, status: "Closed", actions: [], description: "Fixture", remarks: "", decision_note: null,
