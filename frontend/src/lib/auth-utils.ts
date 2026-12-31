@@ -93,17 +93,15 @@ export function getUserInfo(): UserInfo | null {
 const reservedAdministrativeRoles = new Set(["SYSTEM_ADMIN", "HEAD_ADMIN", "SUPPLIER_ADMIN", "SUPPLIER_USER", "SAFETY_ENGINEER"]);
 
 export function isSafetyEngineer(user = getUserInfo()) {
-  return Boolean(user?.roles.length === 1 && user.roles[0] === "SAFETY_ENGINEER" && user.token.startsWith("safety-engineer-db-"));
+  return Boolean(user?.roles.length === 1 && user.roles[0] === "SAFETY_ENGINEER");
 }
 
 export function isSystemAdmin(user = getUserInfo()): boolean {
-  return Boolean(
-    user?.roles.length === 1 && user.roles[0] === "SYSTEM_ADMIN" && user.token.startsWith("system-admin-db-"),
-  );
+  return Boolean(user?.roles.length === 1 && user.roles[0] === "SYSTEM_ADMIN");
 }
 
 export function isHeadAdmin(user = getUserInfo()): boolean {
-  return Boolean(user?.roles.length === 1 && user.roles[0] === "HEAD_ADMIN" && user.token.startsWith("head-admin-db-"));
+  return Boolean(user?.roles.length === 1 && user.roles[0] === "HEAD_ADMIN");
 }
 
 export function isManagedSupplier(user = getUserInfo()): boolean {
