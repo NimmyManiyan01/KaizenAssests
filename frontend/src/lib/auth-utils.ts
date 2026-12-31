@@ -97,10 +97,10 @@ export function isSafetyEngineer(user = getUserInfo()) {
 }
 
 export function isSystemAdmin(user = getUserInfo()): boolean {
-  if (!user?.roles || user.roles.length === 0) return false;
-  const roles = user.roles.map(normalizeRole);
-  if (roles.includes("SYSTEM_ADMIN")) return true;
-  if (user.employee_id === "EMP-ADMIN-001" && roles.includes("ADMIN")) return true;
+  if (!user?.roles || user.roles.length !== 1) return false;
+  const role = normalizeRole(user.roles[0]);
+  if (role === "SYSTEM_ADMIN") return true;
+  if (user.employee_id === "EMP-ADMIN-001" && role === "ADMIN") return true;
   return false;
 }
 
