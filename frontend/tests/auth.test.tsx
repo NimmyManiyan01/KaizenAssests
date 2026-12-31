@@ -29,7 +29,7 @@ describe("Frontend Authentication Utils", () => {
     expect(getDefaultRouteForUser()).toBe("/hse");
     expect(() => requireRouteAccess("/hse")).not.toThrow();
     expectRouteDenied(() => requireRouteAccess("/inventory"));
-    storeAuthSession({ ...user, token: "mock-jwt-db-user-fixture" }, false);
+    storeAuthSession({ ...user, token: "mock-jwt-fixture" }, false);
     expect(isAuthenticated()).toBe(false);
   });
 
@@ -137,7 +137,7 @@ describe("Frontend Authentication Utils", () => {
     expect(resolveHeadAdminTab("operations")).toBe("inbound");
     expectRouteDenied(() => requireRouteAccess("/admin/audit"));
     expectRouteDenied(() => requireRouteAccess("/inventory"));
-    expect(getDefaultRouteForUser({ ...user, token: "mock-jwt-db-user-head" })).toBe("/login");
+    expect(getDefaultRouteForUser({ ...user, token: "mock-jwt-head" })).toBe("/login");
   });
 
   it("preserves the warehouse dashboard and route guard for existing staff", () => {
