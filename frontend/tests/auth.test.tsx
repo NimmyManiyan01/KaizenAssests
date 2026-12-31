@@ -137,7 +137,7 @@ describe("Frontend Authentication Utils", () => {
     expect(resolveHeadAdminTab("operations")).toBe("inbound");
     expectRouteDenied(() => requireRouteAccess("/admin/audit"));
     expectRouteDenied(() => requireRouteAccess("/inventory"));
-    expect(getDefaultRouteForUser({ ...user, token: "mock-jwt-head" })).toBe("/login");
+    expect(getDefaultRouteForUser({ ...user, token: "mock-jwt-head" })).toBe("/head-admin");
   });
 
   it("preserves the warehouse dashboard and route guard for existing staff", () => {
