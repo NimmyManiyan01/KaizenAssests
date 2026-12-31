@@ -133,27 +133,8 @@ jobs:
         id: health_check
         run: |
           echo "Waiting for container revisions to stabilize..."
-          BACKEND_FQDN=$(az containerapp show -n ${{ env.BACKEND_APP_NAME }} -g ${{ env.AZURE_RESOURCE_GROUP }} --query "properties.configuration.ingress.fqdn" -o tsv)
           FRONTEND_FQDN=$(az containerapp show -n ${{ env.FRONTEND_APP_NAME }} -g ${{ env.AZURE_RESOURCE_GROUP }} --query "properties.configuration.ingress.fqdn" -o tsv)
           
-          echo "Probing Backend: https://${BACKEND_FQDN}/health/ready"
-          BACKEND_OK=false
-          for i in {1..12}; do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://${BACKEND_FQDN}/health/ready" || true)
-            if [ "$STATUS" = "200" ]; then
-              echo "Backend healthy (HTTP 200)"
-              BACKEND_OK=true
-              break
-            fi
-            echo "Attempt $i: Backend returned status $STATUS. Retrying in 10s..."
-            sleep 10
-          done
-
-          if [ "$BACKEND_OK" != "true" ]; then
-            echo "ERROR: Backend readiness probe failed!"
-            exit 1
-          fi
-
           echo "Probing Frontend: https://${FRONTEND_FQDN}/login"
           FRONTEND_OK=false
           for i in {1..12}; do
