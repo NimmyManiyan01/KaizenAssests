@@ -24,9 +24,9 @@ def upgrade() -> None:
         sa.text(
             """
             UPDATE user_account
-               SET role = 'SYSTEM_ADMIN'
-             WHERE upper(role) IN ('ADMIN', 'SUPER_ADMIN')
-               AND (employee_id = 'EMP-ADMIN-001' OR lower(username) = 'admin' OR lower(username) = 'system administrator')
+               SET role = 'ADMIN'
+             WHERE upper(role) = 'SUPER_ADMIN'
+               AND (employee_id = 'EMP-ADMIN-001' OR lower(username) = 'admin')
             """
         )
     )
